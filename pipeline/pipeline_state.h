@@ -62,10 +62,24 @@ typedef enum { ST_IF, ST_ID, ST_EX, ST_MEM, ST_WB, NUM_STAGES } StageId;
 typedef struct {
     bool valid;
     bool faulted; /* carries a fault (fetch/decode/memory) */
+    uint64_t seq; /* 0: not a fetched instruction (a frozen fetch) */
     uint32_t pc;
     uint32_t raw;
     char note[24]; /* "stall: raw", "squashed", ... */
 } StageView;
+
+/* The classic instruction x cycle chart, recorded for --diagram
+ * (pipeline_diagram.c): which stage each of the first DIAGRAM_ROWS fetched
+ * instructions was in, cycle by cycle. */
+#define DIAGRAM_ROWS 32
+#define DIAGRAM_CYCLES 64
+
+typedef struct {
+    int rows; /* instructions recorded, in fetch order */
+    uint32_t pc[DIAGRAM_ROWS], raw[DIAGRAM_ROWS];
+    bool squashed[DIAGRAM_ROWS];
+    uint8_t stage[DIAGRAM_ROWS][DIAGRAM_CYCLES]; /* StageId + 1, 0 = none */
+} PipelineDiagram;
 
 typedef struct {
     uint64_t stalls[NUM_STALL_KINDS]; /* cycles ID held an instruction */
@@ -102,6 +116,7 @@ typedef struct Pipeline {
 
     StageView view[NUM_STAGES];
     uint64_t last_commit_cycle; /* for the deadlock watchdog */
+    PipelineDiagram* diagram;   /* NULL unless --diagram was given */
 } Pipeline;
 
 typedef struct {
@@ -128,6 +143,13 @@ static inline bool slot_ok(const PipeSlot* s) {
 /* True if `s` will write (cls, reg) through the normal writeback path.
  * x0 is never "written", and serializing instructions write at commit. */
 bool slot_writes(const PipeSlot* s, RegClass cls, uint32_t reg);
+
+/* --diagram recording (pipeline_diagram.c) */
+void pipeline_enable_diagram(Pipeline* p);
+void diagram_record(Pipeline* p, uint64_t seq, uint32_t pc, uint32_t raw,
+                    StageId stage);
+void diagram_squash(Pipeline* p, uint64_t seq);
+void pipeline_print_diagram(const Pipeline* p, FILE* out);
 
 /* Pretty-printing (pipeline_state.c) */
 void pipeline_print_state(const Pipeline* p, FILE* out);

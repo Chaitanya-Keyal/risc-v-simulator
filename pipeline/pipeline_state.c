@@ -39,12 +39,14 @@ Pipeline* pipeline_create(const PipelineConfig* cfg, uint32_t entry_pc,
     p->predictor = predictor;
     memcpy(p->units, cfg->units, sizeof(p->units));
     p->fetch_pc = entry_pc;
+    p->next_seq = 1; /* seq 0 means "no instruction" in stage views */
     return p;
 }
 
 void pipeline_destroy(Pipeline* p) {
     if (!p) return;
     p->predictor->destroy(p->predictor);
+    free(p->diagram);
     free(p);
 }
 

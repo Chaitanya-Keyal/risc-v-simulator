@@ -14,6 +14,7 @@ static void set_view(Pipeline* p, StageId stage, const PipeSlot* s,
     StageView* v = &p->view[stage];
     v->valid = s && s->valid;
     v->faulted = v->valid && s->fault.status != CPU_RUNNING;
+    v->seq = v->valid ? s->seq : 0;
     v->pc = v->valid ? s->pc : 0;
     v->raw = v->valid ? s->raw : 0;
     snprintf(v->note, sizeof(v->note), "%s", note ? note : "");
@@ -26,12 +27,14 @@ static void squash_younger(Pipeline* p, uint64_t seq) {
         if (latches[i]->valid && latches[i]->seq > seq) {
             latches[i]->valid = false;
             p->stats.squashed++;
+            diagram_squash(p, latches[i]->seq);
         }
     }
     int kept = 0;
     for (int i = 0; i < p->nfu; i++) {
         if (p->fu[i].seq > seq) {
             p->stats.squashed++;
+            diagram_squash(p, p->fu[i].seq);
         } else {
             p->fu[kept++] = p->fu[i];
         }
@@ -156,6 +159,9 @@ static void stage_ex(Pipeline* p) {
         e.ex_done = p->cycle + e.latency - 1;
         p->fu[p->nfu++] = e;
     }
+    for (int i = 0; i < p->nfu; i++) { /* everything in a unit is in EX */
+        diagram_record(p, p->fu[i].seq, p->fu[i].pc, p->fu[i].raw, ST_EX);
+    }
 
     /* The instruction finishing EX this cycle moves on to EX/MEM. ID never
      * issues two instructions that would finish in the same cycle, so there
@@ -181,6 +187,7 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
     if (!s->valid) return;
     if (p->redirect) { /* fetched down the wrong path */
         p->stats.squashed++;
+        diagram_squash(p, s->seq);
         set_view(p, ST_ID, s, "squashed");
         return;
     }
@@ -277,6 +284,18 @@ static void stage_if(Pipeline* p, const Memory* mem) {
 /* One clock cycle                                                    */
 /* ------------------------------------------------------------------ */
 
+/* The stages (other than EX, recorded in stage_ex) held these this cycle */
+static void record_views(Pipeline* p) {
+    if (!p->diagram) return;
+    const StageId stages[] = {ST_IF, ST_ID, ST_MEM, ST_WB};
+    for (int i = 0; i < 4; i++) {
+        const StageView* v = &p->view[stages[i]];
+        if (v->valid && v->seq) {
+            diagram_record(p, v->seq, v->pc, v->raw, stages[i]);
+        }
+    }
+}
+
 static bool pipeline_empty(const Pipeline* p) {
     return !p->next.if_id.valid && !p->next.id_ex.valid &&
            !p->next.ex_mem.valid && !p->next.mem_wb.valid && p->nfu == 0;
@@ -292,6 +311,7 @@ CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem) {
     if (cpu->status != CPU_RUNNING) { /* the program ended in WB */
         p->cur.mem_wb.valid = false;
         for (int s = ST_IF; s < ST_WB; s++) set_view(p, (StageId)s, NULL, NULL);
+        record_views(p);
         cpu->cycle_count = p->cycle;
         return cpu->status;
     }
@@ -299,6 +319,7 @@ CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem) {
     stage_ex(p);
     stage_id(p, cpu);
     stage_if(p, mem);
+    record_views(p);
 
     p->cur = p->next; /* the clock edge: every latch loads at once */
     cpu->cycle_count = p->cycle;

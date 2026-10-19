@@ -298,6 +298,9 @@ void run_batch(Machine* m, const BatchOptions* opts) {
     }
     if (cpu->fp_used) print_fp_registers(cpu);
     if (m->model == MODEL_PIPELINE || opts->stats) print_stats(m);
+    if (opts->diagram && m->model == MODEL_PIPELINE) {
+        pipeline_print_diagram(m->pipeline, stdout);
+    }
     for (int i = 0; i < opts->n_dumps; i++) {
         print_memory_range(m->mem, opts->dump_addr[i], opts->dump_len[i]);
     }

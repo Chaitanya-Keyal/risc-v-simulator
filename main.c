@@ -37,6 +37,8 @@ static void usage(const char* prog) {
         "  --trace              print every cycle (batch mode)\n"
         "  --stats              print statistics (always on for the "
         "pipeline)\n"
+        "  --diagram            print the pipeline diagram of the first 32 "
+        "instructions\n"
         "  --dump-mem ADDR LEN  print a memory range after a batch run\n",
         prog, (unsigned long long)DEFAULT_MAX_CYCLES, DEFAULT_MEM_SIZE);
 }
@@ -75,6 +77,8 @@ static bool parse_args(int argc, char** argv, Options* o) {
             o->opts.trace = true;
         } else if (strcmp(a, "--stats") == 0) {
             o->opts.stats = true;
+        } else if (strcmp(a, "--diagram") == 0) {
+            o->opts.diagram = true;
         } else if (strcmp(a, "--single-cycle") == 0) {
             o->model = MODEL_SINGLE_CYCLE;
         } else if (strcmp(a, "--pipeline") == 0) {
@@ -176,6 +180,7 @@ int main(int argc, char** argv) {
             memory_free(&mem);
             return 1;
         }
+        if (o.opts.diagram) pipeline_enable_diagram(m.pipeline);
     }
 
     if (o.batch) {

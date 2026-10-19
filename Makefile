@@ -29,6 +29,7 @@ SRCS := \
 	assembler/asm_instr.c \
 	pipeline/pipeline_state.c \
 	pipeline/pipeline_stages.c \
+	pipeline/pipeline_diagram.c \
 	pipeline/functional_units.c \
 	pipeline/hazard_common.c \
 	pipeline/hazard_naive.c \
