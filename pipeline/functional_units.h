@@ -22,6 +22,9 @@
 
 #include "isa_registry.h"
 
+/* Upper bound for --latency: keeps the in-flight list (Pipeline.fu) small */
+#define MAX_LATENCY 32
+
 typedef struct {
     const char* name;
     unsigned latency;

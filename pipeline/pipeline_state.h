@@ -75,7 +75,7 @@ typedef struct {
     uint64_t forwarded;               /* operands taken from EX/MEM, MEM/WB */
 } PipelineStats;
 
-#define MAX_FU_SLOTS 64
+#define MAX_FU_SLOTS 64 /* > total latency of all units */
 
 typedef struct Pipeline {
     PipelineLatches cur;       /* latch contents at the start of this cycle */

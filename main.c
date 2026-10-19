@@ -98,7 +98,9 @@ static bool parse_args(int argc, char** argv, Options* o) {
             o->pipeline.predictor = v;
         } else if ((v = option_value(argc, argv, &i, "--latency"))) {
             if (!functional_units_parse(o->pipeline.units, v)) {
-                fprintf(stderr, "bad --latency '%s' (e.g. div=10,mul=3)\n", v);
+                fprintf(stderr,
+                        "bad --latency '%s' (e.g. div=10,mul=3; 1..%d)\n", v,
+                        MAX_LATENCY);
                 return false;
             }
         } else if (strcmp(a, "--dump-mem") == 0 && i + 2 < argc) {

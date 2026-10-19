@@ -61,6 +61,7 @@ StallKind hazard_check_common(const Pipeline* p, const PipeSlot* id) {
      * unit accepts nothing new until its current instruction is done. */
     uint64_t finish = p->cycle + id->latency;
     FuncUnit unit = ok && id->h->compute ? id->h->unit : UNIT_INT;
+    if (p->nfu >= MAX_FU_SLOTS - 1) return STALL_STRUCTURAL; /* all full */
     for (int i = 0; i < p->nfu; i++) {
         const PipeSlot* f = &p->fu[i];
         if (f->ex_done == finish) return STALL_STRUCTURAL;

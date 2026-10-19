@@ -20,7 +20,7 @@ bool functional_units_parse(FuncUnitConfig units[NUM_UNITS], const char* spec) {
         *eq = '\0';
         char* end;
         long latency = strtol(eq + 1, &end, 10);
-        if (*end != '\0' || latency < 1 || latency > 1000) return false;
+        if (*end != '\0' || latency < 1 || latency > MAX_LATENCY) return false;
         bool found = false;
         for (int u = 0; u < NUM_UNITS; u++) {
             if (strcmp(item, units[u].name) == 0) {

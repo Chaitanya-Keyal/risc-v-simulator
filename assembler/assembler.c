@@ -105,15 +105,16 @@ static int define_symbol(Assembler* as, const char* name, uint32_t value,
         return asm_error(as, ASM_ERR_SYNTAX, "symbol name too long: '%s'",
                          name);
     }
-    if (!constant && as->npending == (int)(sizeof(as->pending) /
-                                           sizeof(as->pending[0]))) {
+    if (!constant &&
+        as->npending == (int)(sizeof(as->pending) / sizeof(as->pending[0]))) {
         int st = asm_bind_labels(as);
         if (st != ASM_OK) return st;
     }
     Symbol* s = asm_find_symbol(as, name);
     if (as->pass == 2) {
         if (s && s->is_constant) s->value = value;
-        if (s && !s->is_constant) as->pending[as->npending++] = (int)(s - as->symbols);
+        if (s && !s->is_constant)
+            as->pending[as->npending++] = (int)(s - as->symbols);
         return ASM_OK;
     }
     if (s) {
@@ -437,9 +438,13 @@ AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,
     }
 
     if (status == ASM_OK) {
-        Symbol* main_label = asm_find_symbol(&as, "main");
-        if (main_label && !main_label->is_constant) {
-            result->entry_point = main_label->value;
+        /* entry: main, else _start (the GNU convention), else the first
+         * instruction in a .text section, else address 0 */
+        Symbol* entry = asm_find_symbol(&as, "main");
+        if (!entry || entry->is_constant)
+            entry = asm_find_symbol(&as, "_start");
+        if (entry && !entry->is_constant) {
+            result->entry_point = entry->value;
         } else {
             result->entry_point = as.have_text_start ? as.text_start : 0;
         }

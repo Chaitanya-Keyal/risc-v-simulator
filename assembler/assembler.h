@@ -23,7 +23,7 @@ typedef struct {
 } AsmError;
 
 typedef struct {
-    uint32_t entry_point; /* "main", else the first .text instruction, else 0 */
+    uint32_t entry_point; /* main, else _start, else first .text insn, else 0 */
     uint32_t end;         /* one past the last byte the program occupies */
 } AsmResult;
 

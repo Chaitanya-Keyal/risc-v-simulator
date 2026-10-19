@@ -702,6 +702,7 @@ static const Pseudo pseudos[] = {
     {"sltz", p_sltz},
     {"sgtz", p_sgtz},
     {"li", p_li},
+    {"lla", p_la}, /* "load local address": the same expansion as la */
     {"la", p_la},
     {"j", p_j},
     {"jr", p_jr},
