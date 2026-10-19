@@ -1,0 +1,759 @@
+#include <stdio.h>
+#include <string.h>
+
+#include "asm_internal.h"
+#include "cpu_state.h"
+#include "csr.h"
+
+/* ------------------------------------------------------------------ */
+/* Generic encoder -- mirrors decoder.c exactly, in reverse.          */
+/* Works for ANY registered instruction (base or extension), since it */
+/* only depends on the handler's fields and format.                   */
+/* ------------------------------------------------------------------ */
+
+static uint32_t encode(const InstructionHandler* h, const Fields* f) {
+    uint32_t opcode = h->opcode;
+    uint32_t funct3 = h->has_rm        ? f->rm
+                      : h->funct3 >= 0 ? (uint32_t)h->funct3
+                                       : 0;
+    uint32_t funct7 = h->funct7 >= 0 ? (uint32_t)h->funct7 : 0;
+    uint32_t rs2 = h->match_rs2 ? h->rs2 : f->rs2;
+    uint32_t imm = (uint32_t)f->imm;
+    uint32_t rd = f->rd & 0x1F, rs1 = f->rs1 & 0x1F;
+    funct3 &= 0x7;
+    rs2 &= 0x1F;
+
+    switch (h->format) {
+        case FMT_R:
+        case FMT_R2:
+            return (funct7 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) |
+                   (rd << 7) | opcode;
+        case FMT_R4: /* bits 26:25 = 00 selects single precision */
+            return ((f->rs3 & 0x1F) << 27) | (rs2 << 20) | (rs1 << 15) |
+                   (funct3 << 12) | (rd << 7) | opcode;
+        case FMT_I:
+        case FMT_I_LOAD:
+        case FMT_I_JALR:
+        case FMT_FENCE:
+            return ((imm & 0xFFF) << 20) | (rs1 << 15) | (funct3 << 12) |
+                   (rd << 7) | opcode;
+        case FMT_I_SHAMT:
+            return (funct7 << 25) | ((imm & 0x1F) << 20) | (rs1 << 15) |
+                   (funct3 << 12) | (rd << 7) | opcode;
+        case FMT_I_SYS: /* ecall/ebreak: only funct7, the rs2 field differ */
+            return (funct7 << 25) | (rs2 << 20) | (funct3 << 12) | opcode;
+        case FMT_CSR:
+        case FMT_CSR_I: /* CSR_I keeps its 5-bit immediate in rs1 */
+            return ((imm & 0xFFF) << 20) | (rs1 << 15) | (funct3 << 12) |
+                   (rd << 7) | opcode;
+        case FMT_S: {
+            uint32_t imm11_5 = (imm >> 5) & 0x7F, imm4_0 = imm & 0x1F;
+            return (imm11_5 << 25) | (rs2 << 20) | (rs1 << 15) |
+                   (funct3 << 12) | (imm4_0 << 7) | opcode;
+        }
+        case FMT_B: {
+            uint32_t b12 = (imm >> 12) & 0x1, b11 = (imm >> 11) & 0x1;
+            uint32_t b10_5 = (imm >> 5) & 0x3F, b4_1 = (imm >> 1) & 0xF;
+            return (b12 << 31) | (b10_5 << 25) | (rs2 << 20) | (rs1 << 15) |
+                   (funct3 << 12) | (b4_1 << 8) | (b11 << 7) | opcode;
+        }
+        case FMT_U:
+            return ((imm & 0xFFFFF) << 12) | (rd << 7) | opcode;
+        case FMT_J: {
+            uint32_t b20 = (imm >> 20) & 0x1, b19_12 = (imm >> 12) & 0xFF;
+            uint32_t b11 = (imm >> 11) & 0x1, b10_1 = (imm >> 1) & 0x3FF;
+            return (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) |
+                   (rd << 7) | opcode;
+        }
+    }
+    return 0;
+}
+
+/* Immediates that do not fit their field are truncated (as the original
+ * assembler always did), but now with a warning. */
+static void check_immediate(Assembler* as, const InstructionHandler* h,
+                            int32_t imm) {
+    int64_t lo = 0, hi = 0;
+    switch (h->format) {
+        case FMT_I:
+        case FMT_I_LOAD:
+        case FMT_I_JALR:
+        case FMT_S:
+            lo = -2048, hi = 2047;
+            break;
+        case FMT_I_SHAMT:
+            lo = 0, hi = 31;
+            break;
+        case FMT_B:
+            lo = -4096, hi = 4094;
+            break;
+        case FMT_J:
+            lo = -(1 << 20), hi = (1 << 20) - 2;
+            break;
+        case FMT_U:
+            lo = -(1 << 19), hi = (1 << 20) - 1;
+            break;
+        default:
+            return;
+    }
+    if (imm < lo || imm > hi) {
+        asm_warn(as, "immediate %d out of range for '%s' (truncated)", imm,
+                 h->mnemonic);
+    } else if ((h->format == FMT_B || h->format == FMT_J) && (imm & 1)) {
+        asm_warn(as, "odd branch offset %d for '%s'", imm, h->mnemonic);
+    }
+}
+
+/* Encodes one machine instruction at the location counter (pass 2 only)
+ * and advances it by 4. */
+static int emit(Assembler* as, const InstructionHandler* h, Fields f) {
+    if (as->in_text && !as->have_text_start) {
+        as->have_text_start = true;
+        as->text_start = as->addr;
+    }
+    if (as->pass == 2) {
+        check_immediate(as, h, f.imm);
+        if (memory_write_word(as->mem, as->addr, encode(h, &f)) != MEM_OK) {
+            return asm_error(as, ASM_ERR_MEMORY,
+                             "program too large for memory");
+        }
+    }
+    as->addr += 4;
+    if (as->addr > as->end) as->end = as->addr;
+    return ASM_OK;
+}
+
+/* emit() by mnemonic, for pseudo-instruction expansions */
+static int emit_named(Assembler* as, const char* mnemonic, Fields f) {
+    const InstructionHandler* h = isa_find_by_mnemonic(mnemonic);
+    if (!h) {
+        return asm_error(as, ASM_ERR_UNKNOWN_MNEMONIC,
+                         "pseudo-instruction needs '%s', which is not "
+                         "registered",
+                         mnemonic);
+    }
+    return emit(as, h, f);
+}
+
+static Fields fields(uint32_t rd, uint32_t rs1, uint32_t rs2, int32_t imm) {
+    Fields f = {rd, rs1, rs2, 0, imm, RM_DYN};
+    return f;
+}
+
+/* ------------------------------------------------------------------ */
+/* Operand helpers                                                    */
+/* ------------------------------------------------------------------ */
+
+#define TRY(expr)                      \
+    do {                               \
+        int st_ = (expr);              \
+        if (st_ != ASM_OK) return st_; \
+    } while (0)
+
+static int expect_count(Assembler* as, int n, int want, const char* syntax) {
+    if (n != want) {
+        return asm_error(as, ASM_ERR_SYNTAX, "expected '%s'", syntax);
+    }
+    return ASM_OK;
+}
+
+static int value(Assembler* as, const char* text, int32_t* out) {
+    ExprValue v;
+    TRY(asm_eval(as, text, &v));
+    *out = (int32_t)v.value;
+    return ASM_OK;
+}
+
+/* A branch/jump target: a label becomes an offset from the instruction;
+ * a plain number is taken as the offset itself (as the original assembler
+ * did). */
+static int target_offset(Assembler* as, const char* text, int32_t* out) {
+    ExprValue v;
+    TRY(asm_eval(as, text, &v));
+    *out = v.uses_label ? (int32_t)(v.value - as->addr) : (int32_t)v.value;
+    return ASM_OK;
+}
+
+/* Optional trailing rounding-mode operand of FP instructions. */
+static int rounding_mode(Assembler* as, const char* text, uint32_t* rm) {
+    int mode = rounding_mode_from_name(text);
+    if (mode < 0) {
+        return asm_error(as, ASM_ERR_BAD_OPERAND,
+                         "'%s' is not a rounding mode (rne, rtz, rdn, rup, "
+                         "rmm, dyn)",
+                         text);
+    }
+    *rm = (uint32_t)mode;
+    return ASM_OK;
+}
+
+static int csr_operand(Assembler* as, const char* text, int32_t* out) {
+    int csr = csr_from_name(text);
+    if (csr >= 0) {
+        *out = csr;
+        return ASM_OK;
+    }
+    TRY(value(as, text, out));
+    if (*out < 0 || *out > 0xFFF) {
+        return asm_error(as, ASM_ERR_BAD_OPERAND, "'%s' is not a CSR", text);
+    }
+    return ASM_OK;
+}
+
+/* Splits pc-relative distance `delta` for auipc (hi) + a 12-bit lo part. */
+static void split_pcrel(int32_t delta, int32_t* hi, int32_t* lo) {
+    uint32_t upper = (((uint32_t)delta + 0x800) >> 12) & 0xFFFFF;
+    *hi = (int32_t)upper;
+    *lo = (int32_t)((uint32_t)delta - (upper << 12));
+}
+
+/* Distance from the location counter to an address expression. */
+static int pcrel_distance(Assembler* as, const char* text, int32_t* delta) {
+    ExprValue v;
+    TRY(asm_eval(as, text, &v));
+    *delta = (int32_t)((uint32_t)v.value - as->addr);
+    return ASM_OK;
+}
+
+/* "auipc tmp, %pcrel_hi(sym)" followed by the load/store `h` addressing
+ * %pcrel_lo(sym)(tmp): reaches any address with two instructions. */
+static int symbol_access(Assembler* as, const InstructionHandler* h,
+                         uint32_t data_reg, uint32_t tmp, const char* sym) {
+    int32_t delta, hi, lo;
+    TRY(pcrel_distance(as, sym, &delta));
+    split_pcrel(delta, &hi, &lo);
+    TRY(emit_named(as, "auipc", fields(tmp, 0, 0, hi)));
+    if (h->mem == MEM_STORE) return emit(as, h, fields(0, tmp, data_reg, lo));
+    return emit(as, h, fields(data_reg, tmp, 0, lo));
+}
+
+/* ------------------------------------------------------------------ */
+/* Registered (real) instructions                                     */
+/* ------------------------------------------------------------------ */
+
+static int real_instruction(Assembler* as, const InstructionHandler* h,
+                            char** op, int n) {
+    Fields f = fields(0, 0, 0, 0);
+    bool is_mem;
+
+    switch (h->format) {
+        case FMT_R:
+        case FMT_R2:
+        case FMT_R4: {
+            int regs = h->format == FMT_R2 ? 2 : h->format == FMT_R ? 3 : 4;
+            const char* syntax = regs == 2   ? "rd, rs1"
+                                 : regs == 3 ? "rd, rs1, rs2"
+                                             : "rd, rs1, rs2, rs3";
+            if (n != regs && !(h->has_rm && n == regs + 1)) {
+                return asm_error(as, ASM_ERR_SYNTAX, "expected '%s%s'", syntax,
+                                 h->has_rm ? "[, rm]" : "");
+            }
+            TRY(asm_parse_register(as, op[0], h->rd_class, &f.rd));
+            TRY(asm_parse_register(as, op[1], h->rs1_class, &f.rs1));
+            if (regs >= 3) {
+                TRY(asm_parse_register(as, op[2], h->rs2_class, &f.rs2));
+            }
+            if (regs == 4) {
+                TRY(asm_parse_register(as, op[3], h->rs3_class, &f.rs3));
+            }
+            if (n == regs + 1) TRY(rounding_mode(as, op[regs], &f.rm));
+            return emit(as, h, f);
+        }
+
+        case FMT_I:
+        case FMT_I_SHAMT:
+            TRY(expect_count(as, n, 3, "rd, rs1, imm"));
+            TRY(asm_parse_register(as, op[0], h->rd_class, &f.rd));
+            TRY(asm_parse_register(as, op[1], h->rs1_class, &f.rs1));
+            TRY(value(as, op[2], &f.imm));
+            return emit(as, h, f);
+
+        case FMT_I_LOAD:
+            if (n == 2) {
+                TRY(asm_parse_register(as, op[0], h->rd_class, &f.rd));
+                TRY(asm_parse_mem_operand(as, op[1], &f.imm, &f.rs1, &is_mem));
+                if (is_mem) return emit(as, h, f);
+                if (h->rd_class == REG_INT) { /* lw rd, symbol */
+                    return symbol_access(as, h, f.rd, f.rd, op[1]);
+                }
+            } else if (n == 3) { /* flw fd, symbol, tmp */
+                TRY(asm_parse_register(as, op[0], h->rd_class, &f.rd));
+                uint32_t tmp;
+                TRY(asm_parse_register(as, op[2], REG_INT, &tmp));
+                return symbol_access(as, h, f.rd, tmp, op[1]);
+            }
+            return asm_error(as, ASM_ERR_SYNTAX, "expected 'rd, offset(rs1)'");
+
+        case FMT_S:
+            if (n == 2) {
+                TRY(asm_parse_register(as, op[0], h->rs2_class, &f.rs2));
+                TRY(asm_parse_mem_operand(as, op[1], &f.imm, &f.rs1, &is_mem));
+                if (is_mem) return emit(as, h, f);
+            } else if (n == 3) { /* sw rs2, symbol, tmp */
+                TRY(asm_parse_register(as, op[0], h->rs2_class, &f.rs2));
+                uint32_t tmp;
+                TRY(asm_parse_register(as, op[2], REG_INT, &tmp));
+                return symbol_access(as, h, f.rs2, tmp, op[1]);
+            }
+            return asm_error(as, ASM_ERR_SYNTAX, "expected 'rs2, offset(rs1)'");
+
+        case FMT_I_JALR:
+            if (n == 1) { /* jalr rs1  ==  jalr ra, 0(rs1) */
+                f.rd = 1;
+                TRY(asm_parse_register(as, op[0], REG_INT, &f.rs1));
+                return emit(as, h, f);
+            }
+            if (n == 3) { /* jalr rd, rs1, imm */
+                TRY(asm_parse_register(as, op[0], REG_INT, &f.rd));
+                TRY(asm_parse_register(as, op[1], REG_INT, &f.rs1));
+                TRY(value(as, op[2], &f.imm));
+                return emit(as, h, f);
+            }
+            TRY(expect_count(as, n, 2, "rd, offset(rs1)"));
+            TRY(asm_parse_register(as, op[0], REG_INT, &f.rd));
+            if (asm_is_register(op[1], REG_INT)) { /* jalr rd, rs1 */
+                TRY(asm_parse_register(as, op[1], REG_INT, &f.rs1));
+                return emit(as, h, f);
+            }
+            TRY(asm_parse_mem_operand(as, op[1], &f.imm, &f.rs1, &is_mem));
+            if (!is_mem) {
+                return asm_error(as, ASM_ERR_SYNTAX,
+                                 "expected 'rd, offset(rs1)'");
+            }
+            return emit(as, h, f);
+
+        case FMT_B:
+            TRY(expect_count(as, n, 3, "rs1, rs2, label"));
+            TRY(asm_parse_register(as, op[0], h->rs1_class, &f.rs1));
+            TRY(asm_parse_register(as, op[1], h->rs2_class, &f.rs2));
+            TRY(target_offset(as, op[2], &f.imm));
+            return emit(as, h, f);
+
+        case FMT_U:
+            TRY(expect_count(as, n, 2, "rd, imm"));
+            TRY(asm_parse_register(as, op[0], h->rd_class, &f.rd));
+            TRY(value(as, op[1], &f.imm));
+            return emit(as, h, f);
+
+        case FMT_J:
+            if (n == 1) { /* jal label  ==  jal ra, label */
+                f.rd = 1;
+                TRY(target_offset(as, op[0], &f.imm));
+                return emit(as, h, f);
+            }
+            TRY(expect_count(as, n, 2, "rd, label"));
+            TRY(asm_parse_register(as, op[0], h->rd_class, &f.rd));
+            TRY(target_offset(as, op[1], &f.imm));
+            return emit(as, h, f);
+
+        case FMT_I_SYS:
+            TRY(expect_count(as, n, 0, h->mnemonic));
+            return emit(as, h, f);
+
+        case FMT_CSR:
+        case FMT_CSR_I:
+            TRY(expect_count(
+                as, n, 3,
+                h->format == FMT_CSR ? "rd, csr, rs1" : "rd, csr, uimm"));
+            TRY(asm_parse_register(as, op[0], REG_INT, &f.rd));
+            TRY(csr_operand(as, op[1], &f.imm));
+            if (h->format == FMT_CSR) {
+                TRY(asm_parse_register(as, op[2], REG_INT, &f.rs1));
+            } else {
+                int32_t uimm;
+                TRY(value(as, op[2], &uimm));
+                if (uimm < 0 || uimm > 31) {
+                    return asm_error(as, ASM_ERR_BAD_OPERAND,
+                                     "CSR immediate %d is not in 0..31", uimm);
+                }
+                f.rs1 = (uint32_t)uimm;
+            }
+            return emit(as, h, f);
+
+        case FMT_FENCE:
+            /* operands such as "rw, rw" are accepted and ignored: fence
+             * orders everything (pred = succ = iorw) */
+            f.imm = h->funct3 == 0 ? 0x0FF : 0;
+            return emit(as, h, f);
+    }
+    return asm_error(as, ASM_ERR_SYNTAX, "unhandled instruction format");
+}
+
+/* ------------------------------------------------------------------ */
+/* Pseudo-instructions                                                */
+/* ------------------------------------------------------------------ */
+/* Every expansion has a size that depends only on the syntax, never on
+ * operand values, so pass 1 (which may not know a label yet) and pass 2
+ * always agree on addresses. In particular li is always lui + addi (8
+ * bytes), exactly as in the original assembler. */
+
+/* "op rd, rs" -> real rd, a, b with rs placed by the caller's pattern */
+static int pseudo_unary(Assembler* as, char** op, int n, const char* real,
+                        const char* syntax, int pattern) {
+    TRY(expect_count(as, n, 2, syntax));
+    uint32_t rd, rs;
+    TRY(asm_parse_register(as, op[0], REG_INT, &rd));
+    TRY(asm_parse_register(as, op[1], REG_INT, &rs));
+    switch (pattern) {
+        case 0: /* real rd, rs, 0 / imm */
+            return emit_named(as, real, fields(rd, rs, 0, 0));
+        case 1: /* real rd, x0, rs */
+            return emit_named(as, real, fields(rd, 0, rs, 0));
+        default: /* real rd, rs, x0 */
+            return emit_named(as, real, fields(rd, rs, 0, 0));
+    }
+}
+
+static int p_nop(Assembler* as, char** op, int n) {
+    (void)op;
+    TRY(expect_count(as, n, 0, "nop"));
+    return emit_named(as, "addi", fields(0, 0, 0, 0));
+}
+static int p_mv(Assembler* as, char** op, int n) {
+    return pseudo_unary(as, op, n, "addi", "mv rd, rs", 0);
+}
+static int p_not(Assembler* as, char** op, int n) {
+    TRY(expect_count(as, n, 2, "not rd, rs"));
+    uint32_t rd, rs;
+    TRY(asm_parse_register(as, op[0], REG_INT, &rd));
+    TRY(asm_parse_register(as, op[1], REG_INT, &rs));
+    return emit_named(as, "xori", fields(rd, rs, 0, -1));
+}
+static int p_neg(Assembler* as, char** op, int n) {
+    return pseudo_unary(as, op, n, "sub", "neg rd, rs", 1);
+}
+static int p_seqz(Assembler* as, char** op, int n) {
+    TRY(expect_count(as, n, 2, "seqz rd, rs"));
+    uint32_t rd, rs;
+    TRY(asm_parse_register(as, op[0], REG_INT, &rd));
+    TRY(asm_parse_register(as, op[1], REG_INT, &rs));
+    return emit_named(as, "sltiu", fields(rd, rs, 0, 1));
+}
+static int p_snez(Assembler* as, char** op, int n) {
+    return pseudo_unary(as, op, n, "sltu", "snez rd, rs", 1);
+}
+static int p_sltz(Assembler* as, char** op, int n) {
+    return pseudo_unary(as, op, n, "slt", "sltz rd, rs", 2);
+}
+static int p_sgtz(Assembler* as, char** op, int n) {
+    return pseudo_unary(as, op, n, "slt", "sgtz rd, rs", 1);
+}
+
+/* li rd, value  ->  lui rd, upper ; addi rd, rd, lower  (value may also
+ * be a label: it then loads that label's absolute address) */
+static int p_li(Assembler* as, char** op, int n) {
+    TRY(expect_count(as, n, 2, "li rd, imm"));
+    uint32_t rd;
+    int32_t v;
+    TRY(asm_parse_register(as, op[0], REG_INT, &rd));
+    TRY(value(as, op[1], &v));
+    uint32_t upper = (((uint32_t)v + 0x800) >> 12) & 0xFFFFF;
+    int32_t lower = (int32_t)((uint32_t)v - (upper << 12));
+    TRY(emit_named(as, "lui", fields(rd, 0, 0, (int32_t)upper)));
+    return emit_named(as, "addi", fields(rd, rd, 0, lower));
+}
+
+/* la rd, symbol  ->  auipc rd, %pcrel_hi ; addi rd, rd, %pcrel_lo */
+static int p_la(Assembler* as, char** op, int n) {
+    TRY(expect_count(as, n, 2, "la rd, symbol"));
+    uint32_t rd;
+    int32_t delta, hi, lo;
+    TRY(asm_parse_register(as, op[0], REG_INT, &rd));
+    TRY(pcrel_distance(as, op[1], &delta));
+    split_pcrel(delta, &hi, &lo);
+    TRY(emit_named(as, "auipc", fields(rd, 0, 0, hi)));
+    return emit_named(as, "addi", fields(rd, rd, 0, lo));
+}
+
+static int jump_to(Assembler* as, char** op, int n, uint32_t link,
+                   const char* syntax) {
+    TRY(expect_count(as, n, 1, syntax));
+    int32_t off;
+    TRY(target_offset(as, op[0], &off));
+    return emit_named(as, "jal", fields(link, 0, 0, off));
+}
+static int p_j(Assembler* as, char** op, int n) {
+    return jump_to(as, op, n, 0, "j label");
+}
+/* call/tail use a single jal: the whole 1 MB address space is reachable */
+static int p_call(Assembler* as, char** op, int n) {
+    return jump_to(as, op, n, 1, "call label");
+}
+static int p_tail(Assembler* as, char** op, int n) {
+    return jump_to(as, op, n, 0, "tail label");
+}
+static int p_jr(Assembler* as, char** op, int n) {
+    TRY(expect_count(as, n, 1, "jr rs"));
+    uint32_t rs;
+    TRY(asm_parse_register(as, op[0], REG_INT, &rs));
+    return emit_named(as, "jalr", fields(0, rs, 0, 0));
+}
+static int p_ret(Assembler* as, char** op, int n) {
+    (void)op;
+    TRY(expect_count(as, n, 0, "ret"));
+    return emit_named(as, "jalr", fields(0, 1, 0, 0));
+}
+
+/* Branch pseudos. swap: compare in the other order (bgt a, b == blt b, a);
+ * zero: compare with x0, on the side given by zero_first. */
+static int branch(Assembler* as, char** op, int n, const char* real, bool zero,
+                  bool zero_first, bool swap, const char* syntax) {
+    TRY(expect_count(as, n, zero ? 2 : 3, syntax));
+    uint32_t a, b = 0;
+    int32_t off;
+    TRY(asm_parse_register(as, op[0], REG_INT, &a));
+    if (!zero) TRY(asm_parse_register(as, op[1], REG_INT, &b));
+    TRY(target_offset(as, op[zero ? 1 : 2], &off));
+    if (zero && zero_first) {
+        b = a;
+        a = 0;
+    }
+    if (swap) {
+        uint32_t t = a;
+        a = b;
+        b = t;
+    }
+    return emit_named(as, real, fields(0, a, b, off));
+}
+static int p_beqz(Assembler* as, char** op, int n) {
+    return branch(as, op, n, "beq", true, false, false, "beqz rs, label");
+}
+static int p_bnez(Assembler* as, char** op, int n) {
+    return branch(as, op, n, "bne", true, false, false, "bnez rs, label");
+}
+static int p_blez(Assembler* as, char** op, int n) {
+    return branch(as, op, n, "bge", true, true, false, "blez rs, label");
+}
+static int p_bgez(Assembler* as, char** op, int n) {
+    return branch(as, op, n, "bge", true, false, false, "bgez rs, label");
+}
+static int p_bltz(Assembler* as, char** op, int n) {
+    return branch(as, op, n, "blt", true, false, false, "bltz rs, label");
+}
+static int p_bgtz(Assembler* as, char** op, int n) {
+    return branch(as, op, n, "blt", true, true, false, "bgtz rs, label");
+}
+static int p_bgt(Assembler* as, char** op, int n) {
+    return branch(as, op, n, "blt", false, false, true, "bgt rs, rt, label");
+}
+static int p_ble(Assembler* as, char** op, int n) {
+    return branch(as, op, n, "bge", false, false, true, "ble rs, rt, label");
+}
+static int p_bgtu(Assembler* as, char** op, int n) {
+    return branch(as, op, n, "bltu", false, false, true, "bgtu rs, rt, label");
+}
+static int p_bleu(Assembler* as, char** op, int n) {
+    return branch(as, op, n, "bgeu", false, false, true, "bleu rs, rt, label");
+}
+
+/* fmv.s / fabs.s / fneg.s fd, fs  ->  fsgnj[x|n].s fd, fs, fs */
+static int fp_sign(Assembler* as, char** op, int n, const char* real,
+                   const char* syntax) {
+    TRY(expect_count(as, n, 2, syntax));
+    uint32_t rd, rs;
+    TRY(asm_parse_register(as, op[0], REG_FP, &rd));
+    TRY(asm_parse_register(as, op[1], REG_FP, &rs));
+    return emit_named(as, real, fields(rd, rs, rs, 0));
+}
+static int p_fmv_s(Assembler* as, char** op, int n) {
+    return fp_sign(as, op, n, "fsgnj.s", "fmv.s fd, fs");
+}
+static int p_fabs_s(Assembler* as, char** op, int n) {
+    return fp_sign(as, op, n, "fsgnjx.s", "fabs.s fd, fs");
+}
+static int p_fneg_s(Assembler* as, char** op, int n) {
+    return fp_sign(as, op, n, "fsgnjn.s", "fneg.s fd, fs");
+}
+
+/* CSR shorthands -------------------------------------------------------- */
+
+static int csr_insn(Assembler* as, const char* real, uint32_t rd, int32_t csr,
+                    uint32_t rs1) {
+    Fields f = fields(rd, rs1, 0, csr);
+    return emit_named(as, real, f);
+}
+
+/* csrr rd, csr */
+static int p_csrr(Assembler* as, char** op, int n) {
+    TRY(expect_count(as, n, 2, "csrr rd, csr"));
+    uint32_t rd;
+    int32_t csr;
+    TRY(asm_parse_register(as, op[0], REG_INT, &rd));
+    TRY(csr_operand(as, op[1], &csr));
+    return csr_insn(as, "csrrs", rd, csr, 0);
+}
+
+/* csrw/csrs/csrc csr, rs and csrwi/csrsi/csrci csr, uimm */
+static int csr_write_form(Assembler* as, char** op, int n, const char* real,
+                          bool immediate) {
+    TRY(expect_count(as, n, 2, immediate ? "csr, uimm" : "csr, rs"));
+    int32_t csr;
+    uint32_t src;
+    TRY(csr_operand(as, op[0], &csr));
+    if (immediate) {
+        int32_t v;
+        TRY(value(as, op[1], &v));
+        src = (uint32_t)v & 0x1F;
+    } else {
+        TRY(asm_parse_register(as, op[1], REG_INT, &src));
+    }
+    return csr_insn(as, real, 0, csr, src);
+}
+static int p_csrw(Assembler* as, char** op, int n) {
+    return csr_write_form(as, op, n, "csrrw", false);
+}
+static int p_csrs(Assembler* as, char** op, int n) {
+    return csr_write_form(as, op, n, "csrrs", false);
+}
+static int p_csrc(Assembler* as, char** op, int n) {
+    return csr_write_form(as, op, n, "csrrc", false);
+}
+static int p_csrwi(Assembler* as, char** op, int n) {
+    return csr_write_form(as, op, n, "csrrwi", true);
+}
+static int p_csrsi(Assembler* as, char** op, int n) {
+    return csr_write_form(as, op, n, "csrrsi", true);
+}
+static int p_csrci(Assembler* as, char** op, int n) {
+    return csr_write_form(as, op, n, "csrrci", true);
+}
+
+/* rdcycle rd etc., and frcsr/frrm/frflags rd: read a CSR */
+static int read_csr(Assembler* as, char** op, int n, int32_t csr,
+                    const char* syntax) {
+    TRY(expect_count(as, n, 1, syntax));
+    uint32_t rd;
+    TRY(asm_parse_register(as, op[0], REG_INT, &rd));
+    return csr_insn(as, "csrrs", rd, csr, 0);
+}
+static int p_rdcycle(Assembler* as, char** op, int n) {
+    return read_csr(as, op, n, 0xC00, "rdcycle rd");
+}
+static int p_rdtime(Assembler* as, char** op, int n) {
+    return read_csr(as, op, n, 0xC01, "rdtime rd");
+}
+static int p_rdinstret(Assembler* as, char** op, int n) {
+    return read_csr(as, op, n, 0xC02, "rdinstret rd");
+}
+static int p_rdcycleh(Assembler* as, char** op, int n) {
+    return read_csr(as, op, n, 0xC80, "rdcycleh rd");
+}
+static int p_rdtimeh(Assembler* as, char** op, int n) {
+    return read_csr(as, op, n, 0xC81, "rdtimeh rd");
+}
+static int p_rdinstreth(Assembler* as, char** op, int n) {
+    return read_csr(as, op, n, 0xC82, "rdinstreth rd");
+}
+static int p_frcsr(Assembler* as, char** op, int n) {
+    return read_csr(as, op, n, CSR_FCSR, "frcsr rd");
+}
+static int p_frrm(Assembler* as, char** op, int n) {
+    return read_csr(as, op, n, CSR_FRM, "frrm rd");
+}
+static int p_frflags(Assembler* as, char** op, int n) {
+    return read_csr(as, op, n, CSR_FFLAGS, "frflags rd");
+}
+
+/* fscsr/fsrm/fsflags [rd,] rs and fsrmi/fsflagsi [rd,] uimm: swap a CSR */
+static int swap_csr(Assembler* as, char** op, int n, int32_t csr,
+                    bool immediate, const char* syntax) {
+    if (n != 1 && n != 2) {
+        return asm_error(as, ASM_ERR_SYNTAX, "expected '%s'", syntax);
+    }
+    uint32_t rd = 0, src;
+    if (n == 2) TRY(asm_parse_register(as, op[0], REG_INT, &rd));
+    if (immediate) {
+        int32_t v;
+        TRY(value(as, op[n - 1], &v));
+        src = (uint32_t)v & 0x1F;
+    } else {
+        TRY(asm_parse_register(as, op[n - 1], REG_INT, &src));
+    }
+    return csr_insn(as, immediate ? "csrrwi" : "csrrw", rd, csr, src);
+}
+static int p_fscsr(Assembler* as, char** op, int n) {
+    return swap_csr(as, op, n, CSR_FCSR, false, "fscsr [rd,] rs");
+}
+static int p_fsrm(Assembler* as, char** op, int n) {
+    return swap_csr(as, op, n, CSR_FRM, false, "fsrm [rd,] rs");
+}
+static int p_fsflags(Assembler* as, char** op, int n) {
+    return swap_csr(as, op, n, CSR_FFLAGS, false, "fsflags [rd,] rs");
+}
+static int p_fsrmi(Assembler* as, char** op, int n) {
+    return swap_csr(as, op, n, CSR_FRM, true, "fsrmi [rd,] uimm");
+}
+static int p_fsflagsi(Assembler* as, char** op, int n) {
+    return swap_csr(as, op, n, CSR_FFLAGS, true, "fsflagsi [rd,] uimm");
+}
+
+typedef struct {
+    const char* name;
+    int (*expand)(Assembler* as, char** op, int n);
+} Pseudo;
+
+static const Pseudo pseudos[] = {
+    {"nop", p_nop},
+    {"mv", p_mv},
+    {"not", p_not},
+    {"neg", p_neg},
+    {"seqz", p_seqz},
+    {"snez", p_snez},
+    {"sltz", p_sltz},
+    {"sgtz", p_sgtz},
+    {"li", p_li},
+    {"la", p_la},
+    {"j", p_j},
+    {"jr", p_jr},
+    {"ret", p_ret},
+    {"call", p_call},
+    {"tail", p_tail},
+    {"beqz", p_beqz},
+    {"bnez", p_bnez},
+    {"blez", p_blez},
+    {"bgez", p_bgez},
+    {"bltz", p_bltz},
+    {"bgtz", p_bgtz},
+    {"bgt", p_bgt},
+    {"ble", p_ble},
+    {"bgtu", p_bgtu},
+    {"bleu", p_bleu},
+    {"fmv.s", p_fmv_s},
+    {"fabs.s", p_fabs_s},
+    {"fneg.s", p_fneg_s},
+    {"csrr", p_csrr},
+    {"csrw", p_csrw},
+    {"csrs", p_csrs},
+    {"csrc", p_csrc},
+    {"csrwi", p_csrwi},
+    {"csrsi", p_csrsi},
+    {"csrci", p_csrci},
+    {"rdcycle", p_rdcycle},
+    {"rdtime", p_rdtime},
+    {"rdinstret", p_rdinstret},
+    {"rdcycleh", p_rdcycleh},
+    {"rdtimeh", p_rdtimeh},
+    {"rdinstreth", p_rdinstreth},
+    {"frcsr", p_frcsr},
+    {"frrm", p_frrm},
+    {"frflags", p_frflags},
+    {"fscsr", p_fscsr},
+    {"fsrm", p_fsrm},
+    {"fsflags", p_fsflags},
+    {"fsrmi", p_fsrmi},
+    {"fsflagsi", p_fsflagsi},
+};
+
+int asm_instruction(Assembler* as, const char* mnemonic, char** ops, int n) {
+    for (size_t i = 0; i < sizeof(pseudos) / sizeof(pseudos[0]); i++) {
+        if (strcmp(mnemonic, pseudos[i].name) == 0) {
+            return pseudos[i].expand(as, ops, n);
+        }
+    }
+    const InstructionHandler* h = isa_find_by_mnemonic(mnemonic);
+    if (!h) {
+        return asm_error(as, ASM_ERR_UNKNOWN_MNEMONIC,
+                         "unknown instruction or directive '%s'", mnemonic);
+    }
+    return real_instruction(as, h, ops, n);
+}

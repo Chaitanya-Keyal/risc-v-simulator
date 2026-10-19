@@ -1,0 +1,305 @@
+#include <stdio.h>
+#include <string.h>
+
+#include "decoder.h"
+#include "exec.h"
+#include "pipeline_state.h"
+
+/* A cycle with no commit for this long means the pipeline is stuck: that
+ * would be a simulator bug, so stop instead of spinning forever. */
+#define WATCHDOG_CYCLES 100000
+
+static void set_view(Pipeline* p, StageId stage, const PipeSlot* s,
+                     const char* note) {
+    StageView* v = &p->view[stage];
+    v->valid = s && s->valid;
+    v->faulted = v->valid && s->fault.status != CPU_RUNNING;
+    v->pc = v->valid ? s->pc : 0;
+    v->raw = v->valid ? s->raw : 0;
+    snprintf(v->note, sizeof(v->note), "%s", note ? note : "");
+}
+
+/* Squashes every instruction younger than `seq` that has not reached WB. */
+static void squash_younger(Pipeline* p, uint64_t seq) {
+    PipeSlot* latches[] = {&p->cur.if_id, &p->cur.id_ex, &p->cur.ex_mem};
+    for (int i = 0; i < 3; i++) {
+        if (latches[i]->valid && latches[i]->seq > seq) {
+            latches[i]->valid = false;
+            p->stats.squashed++;
+        }
+    }
+    int kept = 0;
+    for (int i = 0; i < p->nfu; i++) {
+        if (p->fu[i].seq > seq) {
+            p->stats.squashed++;
+        } else {
+            p->fu[kept++] = p->fu[i];
+        }
+    }
+    p->nfu = kept;
+}
+
+/* ------------------------------------------------------------------ */
+/* WB: commit                                                         */
+/* ------------------------------------------------------------------ */
+
+static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
+    PipeSlot* s = &p->cur.mem_wb;
+    set_view(p, ST_WB, s, NULL);
+    if (!s->valid) return;
+
+    if (s->fault.status != CPU_RUNNING) {
+        /* The fault becomes architectural only now that the instruction is
+         * known to be on the correct path. Everything younger is thrown
+         * away; anything older still in a functional unit may finish. */
+        if (!p->draining || s->seq < p->halting.seq) {
+            p->draining = true;
+            p->halting = *s;
+            squash_younger(p, s->seq);
+            p->fetch_blocked = true;
+        }
+        set_view(p, ST_WB, s, "fault");
+        return;
+    }
+
+    if (isa_is_serializing(s->h)) {
+        /* ecall / CSR access: every older instruction has committed and no
+         * younger one has started (see hazard_common.c), so the handler
+         * sees exactly the state the single-cycle model would show it. */
+        cpu->pc = s->pc;
+        exec_commit_serializing(cpu, mem, s->h, &s->d);
+        if (cpu->status != CPU_RUNNING) return; /* exit, ebreak or fault */
+        if (cpu->next_pc != s->predicted_next) {
+            p->redirect = true;
+            p->redirect_pc = cpu->next_pc;
+        }
+        cpu->pc = cpu->next_pc;
+    } else {
+        exec_commit(cpu, s->h, &s->d, &s->x);
+        cpu->pc = s->x.taken ? s->x.target : s->pc + 4;
+    }
+    p->last_commit_cycle = p->cycle;
+}
+
+/* ------------------------------------------------------------------ */
+/* MEM: loads and stores                                              */
+/* ------------------------------------------------------------------ */
+
+static void stage_mem(Pipeline* p, Memory* mem) {
+    PipeSlot* s = &p->cur.ex_mem;
+    set_view(p, ST_MEM, s, NULL);
+    if (!s->valid) return;
+    PipeSlot out = *s;
+    if (slot_ok(&out) && out.h->mem != MEM_NONE &&
+        exec_memory_access(mem, out.h, &out.x) != MEM_OK) {
+        fault_memory(&out.fault, out.h->mnemonic, out.x.addr);
+    }
+    p->next.mem_wb = out;
+}
+
+/* ------------------------------------------------------------------ */
+/* EX: functional units, forwarding, branch resolution                */
+/* ------------------------------------------------------------------ */
+
+/* An operand's value after the forwarding multiplexer. */
+static uint32_t forward(Pipeline* p, const PipeSlot* e, RegClass cls,
+                        uint32_t reg, uint32_t from_id) {
+    if (cls == REG_NONE) return from_id;
+    switch (p->hazard->forward(p, e, cls, reg)) {
+        case FWD_EX_MEM:
+            p->stats.forwarded++;
+            return p->cur.ex_mem.x.result;
+        case FWD_MEM_WB:
+            p->stats.forwarded++;
+            return p->cur.mem_wb.x.result;
+        case FWD_NONE:
+            break;
+    }
+    return from_id;
+}
+
+/* Branches and jumps resolve here: compare where execution really goes with
+ * where IF guessed, and on a mismatch flush the two younger instructions
+ * (in IF and ID) and restart fetch at the right address. */
+static void resolve_control(Pipeline* p, PipeSlot* e) {
+    uint32_t actual = e->x.taken ? e->x.target : e->pc + 4;
+    bool wrong = actual != e->predicted_next;
+    if (e->h->ctrl == CTRL_BRANCH) {
+        p->stats.branches++;
+        p->stats.branch_mispredicts += wrong;
+        p->predictor->update(p->predictor, e->pc, e->x.target, e->x.taken,
+                             e->prediction);
+    } else {
+        p->stats.jumps++;
+        p->stats.jump_mispredicts += wrong;
+    }
+    if (wrong && !p->draining) {
+        p->redirect = true;
+        p->redirect_pc = actual;
+    }
+}
+
+static void stage_ex(Pipeline* p) {
+    PipeSlot* s = &p->cur.id_ex;
+    set_view(p, ST_EX, s, NULL);
+    if (s->valid) {
+        PipeSlot e = *s;
+        if (slot_ok(&e) && e.h->compute) {
+            e.x.src1 = forward(p, &e, e.h->rs1_class, e.d.rs1, e.x.src1);
+            e.x.src2 = forward(p, &e, e.h->rs2_class, e.d.rs2, e.x.src2);
+            e.x.src3 = forward(p, &e, e.h->rs3_class, e.d.rs3, e.x.src3);
+            e.h->compute(&e.x);
+            if (e.h->ctrl != CTRL_NONE) resolve_control(p, &e);
+        }
+        /* the result is known now, but released only after `latency`
+         * cycles: that is what makes a functional unit multi-cycle */
+        e.ex_done = p->cycle + e.latency - 1;
+        p->fu[p->nfu++] = e;
+    }
+
+    /* The instruction finishing EX this cycle moves on to EX/MEM. ID never
+     * issues two instructions that would finish in the same cycle, so there
+     * is at most one. */
+    int kept = 0;
+    for (int i = 0; i < p->nfu; i++) {
+        if (p->fu[i].ex_done <= p->cycle && !p->next.ex_mem.valid) {
+            p->next.ex_mem = p->fu[i];
+        } else {
+            p->fu[kept++] = p->fu[i];
+        }
+    }
+    p->nfu = kept;
+}
+
+/* ------------------------------------------------------------------ */
+/* ID: decode, hazard detection, register read                        */
+/* ------------------------------------------------------------------ */
+
+static void stage_id(Pipeline* p, const CPUState* cpu) {
+    PipeSlot* s = &p->cur.if_id;
+    set_view(p, ST_ID, s, NULL);
+    if (!s->valid) return;
+    if (p->redirect) { /* fetched down the wrong path */
+        p->stats.squashed++;
+        set_view(p, ST_ID, s, "squashed");
+        return;
+    }
+
+    PipeSlot out = *s;
+    /* The dynamic rounding mode is read at issue: frm only changes in a
+     * CSR instruction, and nothing issues while one is in flight. */
+    if (slot_ok(&out) && out.h->has_rm &&
+        !exec_rounding_mode(cpu, out.h, &out.d, &out.x.rm)) {
+        fault_rounding_mode(&out.fault, out.raw, out.pc);
+    }
+    out.latency =
+        slot_ok(&out) && out.h->compute ? p->units[out.h->unit].latency : 1;
+
+    StallKind why = p->hazard->check(p, &out);
+    if (why != STALL_NONE) {
+        p->stats.stalls[why]++;
+        char note[24];
+        snprintf(note, sizeof(note), "stall: %s", stall_kind_name(why));
+        set_view(p, ST_ID, s, note);
+        p->next.if_id = *s; /* stay in ID; IF stalls too */
+        return;
+    }
+    if (slot_ok(&out) && out.h->compute) {
+        exec_read_operands(cpu, out.h, &out.d, &out.x);
+    }
+    p->next.id_ex = out;
+}
+
+/* ------------------------------------------------------------------ */
+/* IF: fetch and predict                                              */
+/* ------------------------------------------------------------------ */
+
+/* Where to fetch after `s`. Targets of branches and jal come straight from
+ * the instruction bits; only jalr's target (a register) is unknown here. */
+static uint32_t predict_next(Pipeline* p, PipeSlot* s) {
+    uint32_t target = s->pc + (uint32_t)s->d.imm;
+    switch (s->h->ctrl) {
+        case CTRL_JAL:
+            return target;
+        case CTRL_BRANCH:
+            s->prediction = p->predictor->predict(p->predictor, s->pc, target);
+            return s->prediction.taken ? target : s->pc + 4;
+        default:
+            return s->pc + 4;
+    }
+}
+
+static void stage_if(Pipeline* p, const Memory* mem) {
+    if (p->redirect) {
+        /* the instruction fetched this cycle was on the wrong path too */
+        p->fetch_pc = p->redirect_pc;
+        p->fetch_blocked = false;
+        set_view(p, ST_IF, NULL, "redirect");
+        return;
+    }
+    if (p->fetch_blocked || p->next.if_id.valid) { /* stopped / ID stalled */
+        set_view(p, ST_IF, p->next.if_id.valid ? &p->next.if_id : NULL,
+                 p->fetch_blocked ? "" : "stall");
+        return;
+    }
+
+    PipeSlot s;
+    memset(&s, 0, sizeof(s));
+    s.valid = true;
+    s.seq = p->next_seq++;
+    s.pc = p->fetch_pc;
+    s.predicted_next = s.pc + 4;
+    if (memory_read_word(mem, s.pc, &s.raw) != MEM_OK) {
+        fault_fetch(&s.fault, s.pc);
+        p->fetch_blocked = true; /* nothing to fetch until a redirect */
+    } else if (decode_instruction(s.raw, &s.d, &s.h) != DECODE_OK) {
+        fault_illegal(&s.fault, s.raw, s.pc);
+    } else {
+        s.x = exec_begin(&s.d, s.pc, RM_RNE);
+        s.predicted_next = predict_next(p, &s);
+    }
+    p->fetch_pc = s.predicted_next;
+    p->next.if_id = s;
+    set_view(p, ST_IF, &s, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* One clock cycle                                                    */
+/* ------------------------------------------------------------------ */
+
+static bool pipeline_empty(const Pipeline* p) {
+    return !p->next.if_id.valid && !p->next.id_ex.valid &&
+           !p->next.ex_mem.valid && !p->next.mem_wb.valid && p->nfu == 0;
+}
+
+CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem) {
+    if (cpu->status != CPU_RUNNING) return cpu->status;
+    p->cycle = cpu->cycle_count + 1;
+    memset(&p->next, 0, sizeof(p->next));
+    p->redirect = false;
+
+    stage_wb(p, cpu, mem);
+    if (cpu->status != CPU_RUNNING) { /* the program ended in WB */
+        p->cur.mem_wb.valid = false;
+        cpu->cycle_count = p->cycle;
+        return cpu->status;
+    }
+    stage_mem(p, mem);
+    stage_ex(p);
+    stage_id(p, cpu);
+    stage_if(p, mem);
+
+    p->cur = p->next; /* the clock edge: every latch loads at once */
+    cpu->cycle_count = p->cycle;
+
+    if (p->draining && pipeline_empty(p)) {
+        fault_apply(cpu, &p->halting.fault);
+        cpu->pc = p->halting.pc;
+    } else if (p->cycle - p->last_commit_cycle > WATCHDOG_CYCLES) {
+        cpu->status = CPU_HALTED;
+        snprintf(cpu->fault_msg, sizeof(cpu->fault_msg),
+                 "internal error: pipeline made no progress for %d cycles",
+                 WATCHDOG_CYCLES);
+    }
+    return cpu->status;
+}

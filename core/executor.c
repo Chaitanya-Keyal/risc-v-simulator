@@ -1,41 +1,58 @@
 #include "executor.h"
+
 #include "decoder.h"
+#include "exec.h"
 #include "isa_registry.h"
-#include <stdio.h>
 
-CPUStatus execute_cycle(CPUState *cpu, Memory *mem) {
+CPUStatus execute_cycle(CPUState* cpu, Memory* mem) {
     if (cpu->status != CPU_RUNNING) return cpu->status;
+    Fault fault;
 
+    /* 1. Fetch */
     uint32_t raw;
     if (memory_read_word(mem, cpu->pc, &raw) != MEM_OK) {
-        cpu->status = CPU_MEM_FAULT;
-        cpu->fault_addr = cpu->pc;
-        snprintf(cpu->fault_msg, sizeof(cpu->fault_msg),
-                 "instruction fetch out of bounds at pc=0x%08x", cpu->pc);
+        fault_fetch(&fault, cpu->pc);
+        fault_apply(cpu, &fault);
         return cpu->status;
     }
 
+    /* 2. Decode (an unknown word or an invalid rounding mode is illegal) */
     DecodedInstr instr;
-    const InstructionHandler *handler;
-    if (decode_instruction(raw, &instr, &handler) != DECODE_OK) {
-        cpu->status = CPU_ILLEGAL_INSTRUCTION;
-        cpu->fault_addr = cpu->pc;
-        snprintf(cpu->fault_msg, sizeof(cpu->fault_msg),
-                 "unknown instruction 0x%08x at pc=0x%08x (no handler registered)",
-                 raw, cpu->pc);
+    const InstructionHandler* h;
+    if (decode_instruction(raw, &instr, &h) != DECODE_OK) {
+        fault_illegal(&fault, raw, cpu->pc);
+        fault_apply(cpu, &fault);
+        return cpu->status;
+    }
+    uint32_t rm;
+    if (!exec_rounding_mode(cpu, h, &instr, &rm)) {
+        fault_rounding_mode(&fault, raw, cpu->pc);
+        fault_apply(cpu, &fault);
         return cpu->status;
     }
 
-    /* Default: fall through to the next instruction. Branch/jump handlers
-     * overwrite cpu->next_pc themselves when they're taken. */
+    /* Default: fall through to the next instruction. Taken branches and
+     * jumps overwrite cpu->next_pc. */
     cpu->next_pc = cpu->pc + 4;
 
-    handler->execute(cpu, mem, &instr);
-
-    if (cpu->status == CPU_RUNNING) {
-        cpu->pc = cpu->next_pc;
+    if (isa_is_serializing(h)) {
+        /* ecall, CSR accesses: the handler does all the work itself */
+        exec_commit_serializing(cpu, mem, h, &instr);
+    } else {
+        /* 3. Execute, 4. memory access, 5. write back */
+        ExecCtx x = exec_begin(&instr, cpu->pc, rm);
+        exec_read_operands(cpu, h, &instr, &x);
+        h->compute(&x);
+        if (exec_memory_access(mem, h, &x) != MEM_OK) {
+            fault_memory(&fault, h->mnemonic, x.addr);
+            fault_apply(cpu, &fault);
+        } else {
+            exec_commit(cpu, h, &instr, &x);
+            if (x.taken) cpu->next_pc = x.target;
+        }
     }
-    cpu->cycle_count++;
 
+    if (cpu->status == CPU_RUNNING) cpu->pc = cpu->next_pc;
+    cpu->cycle_count++;
     return cpu->status;
 }

@@ -2,65 +2,151 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "cpu_state.h"
-#include "memory.h"
-#include "isa_registry.h"
-#include "rv32i_base.h"
 #include "assembler.h"
 #include "cli_display.h"
+#include "cpu_state.h"
+#include "isa_registry.h"
+#include "machine.h"
+#include "memory.h"
+#include "pipeline_state.h"
+#include "rv32f.h"
+#include "rv32i_base.h"
+#include "rv32m.h"
+#include "zicsr.h"
 
-#define DEFAULT_MEM_SIZE   (1u << 20)   /* 1 MB */
+#define DEFAULT_MEM_SIZE (1u << 20) /* 1 MB */
 #define DEFAULT_MAX_CYCLES 1000000ull
 
-static void usage(const char *prog) {
-    fprintf(stderr,
+static void usage(const char* prog) {
+    fprintf(
+        stderr,
         "usage: %s <program.s> [options]\n"
-        "  --batch              run to completion with no interaction, then dump state\n"
+        "  --batch              run to completion with no interaction, then "
+        "dump state\n"
         "  --max-cycles N       cycle limit for --batch mode (default %llu)\n"
-        "  --mem-size N         memory size in bytes (default %u)\n",
+        "  --mem-size N         memory size in bytes (default %u)\n"
+        "  --model M            execution model: pipeline (default) or "
+        "single\n"
+        "  --single-cycle       same as --model single\n"
+        "  --pipeline           same as --model pipeline\n"
+        "  --hazard H           pipeline hazard unit: forwarding (default) or "
+        "naive\n"
+        "  --bp P               branch predictor: " BRANCH_PREDICTOR_NAMES
+        " (default 2bit)\n"
+        "  --latency U=N,...    EX latency of a unit: int, fpadd, mul, div\n"
+        "  --trace              print every cycle (batch mode)\n"
+        "  --stats              print statistics (always on for the "
+        "pipeline)\n"
+        "  --dump-mem ADDR LEN  print a memory range after a batch run\n",
         prog, (unsigned long long)DEFAULT_MAX_CYCLES, DEFAULT_MEM_SIZE);
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) {
+typedef struct {
+    const char* program;
+    bool batch;
+    SimModel model;
+    uint32_t mem_size;
+    PipelineConfig pipeline;
+    BatchOptions opts;
+} Options;
+
+/* Value of an option given as "--name value" or "--name=value". */
+static const char* option_value(int argc, char** argv, int* i,
+                                const char* name) {
+    size_t len = strlen(name);
+    if (strncmp(argv[*i], name, len) != 0) return NULL;
+    if (argv[*i][len] == '=') return argv[*i] + len + 1;
+    if (argv[*i][len] == '\0' && *i + 1 < argc) return argv[++*i];
+    return NULL;
+}
+
+static bool parse_args(int argc, char** argv, Options* o) {
+    memset(o, 0, sizeof(*o));
+    o->model = MODEL_PIPELINE;
+    o->mem_size = DEFAULT_MEM_SIZE;
+    o->opts.max_cycles = DEFAULT_MAX_CYCLES;
+    pipeline_default_config(&o->pipeline);
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i], *v;
+        if (strcmp(a, "--batch") == 0) {
+            o->batch = true;
+        } else if (strcmp(a, "--trace") == 0) {
+            o->opts.trace = true;
+        } else if (strcmp(a, "--stats") == 0) {
+            o->opts.stats = true;
+        } else if (strcmp(a, "--single-cycle") == 0) {
+            o->model = MODEL_SINGLE_CYCLE;
+        } else if (strcmp(a, "--pipeline") == 0) {
+            o->model = MODEL_PIPELINE;
+        } else if ((v = option_value(argc, argv, &i, "--max-cycles"))) {
+            o->opts.max_cycles = strtoull(v, NULL, 0);
+        } else if ((v = option_value(argc, argv, &i, "--mem-size"))) {
+            o->mem_size = (uint32_t)strtoul(v, NULL, 0);
+        } else if ((v = option_value(argc, argv, &i, "--model"))) {
+            if (strcmp(v, "single") == 0 || strcmp(v, "single-cycle") == 0) {
+                o->model = MODEL_SINGLE_CYCLE;
+            } else if (strcmp(v, "pipeline") == 0) {
+                o->model = MODEL_PIPELINE;
+            } else {
+                fprintf(stderr, "unknown model '%s'\n", v);
+                return false;
+            }
+        } else if ((v = option_value(argc, argv, &i, "--hazard"))) {
+            o->pipeline.hazard = v;
+        } else if ((v = option_value(argc, argv, &i, "--bp"))) {
+            o->pipeline.predictor = v;
+        } else if ((v = option_value(argc, argv, &i, "--latency"))) {
+            if (!functional_units_parse(o->pipeline.units, v)) {
+                fprintf(stderr, "bad --latency '%s' (e.g. div=10,mul=3)\n", v);
+                return false;
+            }
+        } else if (strcmp(a, "--dump-mem") == 0 && i + 2 < argc) {
+            if (o->opts.n_dumps < MAX_MEMORY_DUMPS) {
+                o->opts.dump_addr[o->opts.n_dumps] =
+                    (uint32_t)strtoul(argv[i + 1], NULL, 0);
+                o->opts.dump_len[o->opts.n_dumps] =
+                    (uint32_t)strtoul(argv[i + 2], NULL, 0);
+                o->opts.n_dumps++;
+            }
+            i += 2;
+        } else if (a[0] != '-' && !o->program) {
+            o->program = a;
+        } else {
+            fprintf(stderr, "unrecognized option '%s'\n", a);
+            return false;
+        }
+    }
+    return o->program != NULL;
+}
+
+int main(int argc, char** argv) {
+    Options o;
+    if (!parse_args(argc, argv, &o)) {
         usage(argv[0]);
         return 1;
     }
 
-    const char *program_path = argv[1];
-    int batch_mode = 0;
-    uint64_t max_cycles = DEFAULT_MAX_CYCLES;
-    uint32_t mem_size = DEFAULT_MEM_SIZE;
-
-    for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--batch") == 0) {
-            batch_mode = 1;
-        } else if (strcmp(argv[i], "--max-cycles") == 0 && i + 1 < argc) {
-            max_cycles = strtoull(argv[++i], NULL, 0);
-        } else if (strcmp(argv[i], "--mem-size") == 0 && i + 1 < argc) {
-            mem_size = (uint32_t)strtoul(argv[++i], NULL, 0);
-        } else {
-            fprintf(stderr, "unrecognized option '%s'\n", argv[i]);
-            usage(argv[0]);
-            return 1;
-        }
-    }
-
-    /* 1. Bring up the ISA. Later labs add their own register_rv32m(),
-     *    register_rv32f(), register_custom_ext(), etc. right here. */
+    /* 1. Bring up the ISA: base integer set plus the M, F and Zicsr
+     *    extensions. A new extension is one more register_...() call. */
     isa_registry_init();
     register_rv32i_base();
+    register_rv32m();
+    register_rv32f();
+    register_zicsr();
 
     /* 2. Set up memory and assemble the program into it. */
     Memory mem;
-    if (memory_init(&mem, mem_size) != 0) {
-        fprintf(stderr, "error: could not allocate %u bytes of simulated memory\n", mem_size);
+    if (memory_init(&mem, o.mem_size) != 0) {
+        fprintf(stderr,
+                "error: could not allocate %u bytes of simulated memory\n",
+                o.mem_size);
         return 1;
     }
 
-    uint32_t entry_point = 0;
+    AsmResult program;
     AsmError err;
-    AsmStatus asm_status = assemble_file(program_path, &mem, &entry_point, &err);
+    AsmStatus asm_status = assemble_file(o.program, &mem, &program, &err);
     if (asm_status != ASM_OK) {
         fprintf(stderr, "assembly error");
         if (err.line_number > 0) fprintf(stderr, " (line %d)", err.line_number);
@@ -68,19 +154,35 @@ int main(int argc, char **argv) {
         memory_free(&mem);
         return 1;
     }
+    /* the sbrk heap starts just after the program image */
+    mem.heap_break = (program.end + 15) & ~15u;
 
-    printf("assembled '%s' ok. entry point = 0x%08x\n", program_path, entry_point);
+    printf("assembled '%s' ok. entry point = 0x%08x\n", o.program,
+           program.entry_point);
 
     /* 3. Reset the CPU at the program's entry point and run it. */
     CPUState cpu;
-    cpu_reset(&cpu, entry_point);
+    cpu_reset(&cpu, program.entry_point);
 
-    if (batch_mode) {
-        run_batch(&cpu, &mem, max_cycles);
-    } else {
-        run_repl(&cpu, &mem);
+    Machine m = {o.model, &cpu, &mem, NULL};
+    if (o.model == MODEL_PIPELINE) {
+        char msg[160];
+        m.pipeline =
+            pipeline_create(&o.pipeline, program.entry_point, msg, sizeof(msg));
+        if (!m.pipeline) {
+            fprintf(stderr, "error: %s\n", msg);
+            memory_free(&mem);
+            return 1;
+        }
     }
 
+    if (o.batch) {
+        run_batch(&m, &o.opts);
+    } else {
+        run_repl(&m);
+    }
+
+    pipeline_destroy(m.pipeline);
     memory_free(&mem);
     return 0;
 }

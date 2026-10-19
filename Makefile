@@ -1,7 +1,11 @@
 CC      := gcc
-CFLAGS  := -std=c11 -Wall -Wextra -g -O0 \
-           -Icore -Iisa -Iassembler -Iui
-LDFLAGS :=
+# -frounding-math: the F extension changes the host rounding mode at run
+# time, so the compiler must not fold or reorder floating-point operations.
+# -Wno-missing-field-initializers: registry tables leave optional trailing
+# fields of InstructionHandler zero on purpose.
+CFLAGS  := -std=c11 -Wall -Wextra -Wno-missing-field-initializers -O2 -g \
+           -frounding-math -I. -Icore -Iisa -Iassembler -Iui -Ipipeline
+LDLIBS  := -lm
 
 BIN := rvsim
 
@@ -10,33 +14,60 @@ SRCS := \
 	core/memory.c \
 	core/isa_registry.c \
 	core/decoder.c \
+	core/exec.c \
 	core/executor.c \
+	core/csr.c \
+	core/disasm.c \
+	core/float_text.c \
 	isa/rv32i_base.c \
+	isa/rv32m.c \
+	isa/rv32f.c \
+	isa/zicsr.c \
+	isa/syscalls.c \
 	assembler/assembler.c \
+	assembler/asm_lex.c \
+	assembler/asm_instr.c \
+	pipeline/pipeline_state.c \
+	pipeline/pipeline_stages.c \
+	pipeline/functional_units.c \
+	pipeline/hazard_common.c \
+	pipeline/hazard_naive.c \
+	pipeline/hazard_forwarding.c \
+	pipeline/branch_predictor.c \
+	pipeline/branch_predictor_static.c \
+	pipeline/branch_predictor_1bit.c \
+	pipeline/branch_predictor_2bit.c \
+	pipeline/branch_predictor_gshare.c \
 	ui/cli_display.c \
+	machine.c \
 	main.c
 
 OBJS := $(SRCS:.c=.o)
+DEPS := $(OBJS:.o=.d)
+HDRS := $(wildcard *.h */*.h)
 
-.PHONY: all clean run memcheck test
+.PHONY: all clean run memcheck test check fuzz format format-check
 
 all: $(BIN)
 
 $(BIN): $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDLIBS)
 
+# -MMD -MP: also write a .d file listing the headers each object depends on
 %.o: %.c
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-# Example: make run PROG=tests/sample1.s
+-include $(DEPS)
+
+# Example: make run PROG=tests/sample1_sum_loop.s
 run: $(BIN)
 	./$(BIN) $(PROG) --batch
 
-# Requires valgrind installed. Example: make memcheck PROG=tests/sample1.s
+# Requires valgrind installed. Example: make memcheck PROG=tests/sample1_sum_loop.s
 memcheck: $(BIN)
 	valgrind --error-exitcode=1 --leak-check=full ./$(BIN) $(PROG) --batch
 
-# Runs every .s file under tests/ in batch mode, just to smoke-test the build.
+# Runs every .s file directly under tests/ in batch mode (smoke test).
 test: $(BIN)
 	@for f in tests/*.s; do \
 		echo "=== $$f ==="; \
@@ -44,5 +75,22 @@ test: $(BIN)
 		echo; \
 	done
 
+# The full regression suite: every program under tests/programs/, checked
+# against its expected results under every execution model.
+check: $(BIN)
+	python3 tests/run_tests.py
+
+# Random programs, compared across all models (and against RARS if present).
+fuzz: $(BIN)
+	python3 tests/fuzz.py --count 200
+
+format:
+	clang-format -i $(SRCS) $(HDRS)
+	ruff format tests
+
+format-check:
+	clang-format --dry-run --Werror $(SRCS) $(HDRS)
+	ruff format --check tests
+
 clean:
-	rm -f $(OBJS) $(BIN)
+	rm -f $(OBJS) $(DEPS) $(BIN)

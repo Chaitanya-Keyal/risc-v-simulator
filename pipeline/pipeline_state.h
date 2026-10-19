@@ -1,0 +1,137 @@
+#ifndef PIPELINE_STATE_H
+#define PIPELINE_STATE_H
+
+/*
+ * The classic 5-stage in-order pipeline:
+ *
+ *     IF -> [IF/ID] -> ID -> [ID/EX] -> EX -> [EX/MEM] -> MEM -> [MEM/WB] -> WB
+ *
+ * Each [latch] is a PipeSlot: the instruction travelling between two stages
+ * plus everything later stages need (decoded fields, operand values,
+ * results, the branch prediction, a pending fault). EX holds the
+ * functional units of functional_units.h; instructions that need more than
+ * one EX cycle wait inside their unit (Pipeline.fu) until they finish.
+ *
+ * One call to pipeline_cycle() simulates one clock cycle. The stages run in
+ * reverse order (WB, MEM, EX, ID, IF): each reads the latch in front of it
+ * as it was at the start of the cycle (cur) and writes the latch behind it
+ * (next), which becomes cur when the cycle ends -- exactly like the
+ * registers between hardware stages, which all load on the same clock edge.
+ * Running WB first also models the register file being written in the
+ * first half of a cycle and read in the second half, so ID sees what WB
+ * writes in the same cycle.
+ *
+ * pipeline_stages.c has the stages; hazard_*.c decide stalls and
+ * forwarding; branch_predictor_*.c predict branches.
+ */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "branch_predictor_interface.h"
+#include "cpu_state.h"
+#include "exec.h"
+#include "functional_units.h"
+#include "hazard_interface.h"
+#include "isa_registry.h"
+#include "memory.h"
+
+typedef struct PipeSlot {
+    bool valid;   /* false = bubble */
+    uint64_t seq; /* fetch order, i.e. program order */
+    uint32_t pc;
+    uint32_t raw;
+    DecodedInstr d;
+    const InstructionHandler* h; /* NULL if the fetch or decode failed */
+    uint32_t predicted_next;     /* where IF went after this instruction */
+    BranchPrediction prediction; /* conditional branches only */
+    Fault fault;      /* status != CPU_RUNNING: raise it when it reaches WB */
+    ExecCtx x;        /* operands (from ID), results (from EX and MEM) */
+    unsigned latency; /* EX cycles this instruction needs */
+    uint64_t ex_done; /* cycle in which it finishes EX */
+} PipeSlot;
+
+typedef struct {
+    PipeSlot if_id, id_ex, ex_mem, mem_wb;
+} PipelineLatches;
+
+/* What each stage held during the last simulated cycle (for traces) */
+typedef enum { ST_IF, ST_ID, ST_EX, ST_MEM, ST_WB, NUM_STAGES } StageId;
+
+typedef struct {
+    bool valid;
+    bool faulted; /* carries a fault (fetch/decode/memory) */
+    uint32_t pc;
+    uint32_t raw;
+    char note[24]; /* "stall: raw", "squashed", ... */
+} StageView;
+
+typedef struct {
+    uint64_t stalls[NUM_STALL_KINDS]; /* cycles ID held an instruction */
+    uint64_t squashed;                /* wrong-path instructions flushed */
+    uint64_t branches, branch_mispredicts;
+    uint64_t jumps, jump_mispredicts; /* jal + jalr */
+    uint64_t forwarded;               /* operands taken from EX/MEM, MEM/WB */
+} PipelineStats;
+
+#define MAX_FU_SLOTS 64
+
+typedef struct Pipeline {
+    PipelineLatches cur;       /* latch contents at the start of this cycle */
+    PipelineLatches next;      /* being filled in during this cycle */
+    PipeSlot fu[MAX_FU_SLOTS]; /* instructions inside EX functional units */
+    int nfu;
+
+    uint64_t cycle; /* number of the cycle being simulated (1-based) */
+    uint32_t fetch_pc;
+    uint64_t next_seq;
+    bool fetch_blocked;   /* a fetch faulted: wait for a redirect */
+    bool redirect;        /* this cycle: flush IF/ID and fetch from ... */
+    uint32_t redirect_pc; /* ... here (set by EX or WB) */
+
+    const HazardDetector* hazard;
+    BranchPredictor* predictor;
+    FuncUnitConfig units[NUM_UNITS];
+    PipelineStats stats;
+
+    /* A fault reached WB: squash everything younger, let older
+     * long-latency instructions finish, then stop with this fault. */
+    bool draining;
+    PipeSlot halting;
+
+    StageView view[NUM_STAGES];
+    uint64_t last_commit_cycle; /* for the deadlock watchdog */
+} Pipeline;
+
+typedef struct {
+    const char* hazard;    /* "naive" or "forwarding" */
+    const char* predictor; /* one of BRANCH_PREDICTOR_NAMES */
+    FuncUnitConfig units[NUM_UNITS];
+} PipelineConfig;
+
+void pipeline_default_config(PipelineConfig* cfg);
+
+/* Returns NULL (with a message in err) if the configuration is invalid. */
+Pipeline* pipeline_create(const PipelineConfig* cfg, uint32_t entry_pc,
+                          char* err, size_t err_size);
+void pipeline_destroy(Pipeline* p);
+
+/* Simulates one clock cycle. */
+CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem);
+
+/* True if `s` holds an instruction (not a bubble) that did not fault. */
+static inline bool slot_ok(const PipeSlot* s) {
+    return s->valid && s->fault.status == CPU_RUNNING;
+}
+
+/* True if `s` will write (cls, reg) through the normal writeback path.
+ * x0 is never "written", and serializing instructions write at commit. */
+bool slot_writes(const PipeSlot* s, RegClass cls, uint32_t reg);
+
+/* Pretty-printing (pipeline_state.c) */
+void pipeline_print_state(const Pipeline* p, FILE* out);
+void pipeline_print_trace_line(const Pipeline* p, FILE* out);
+void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out);
+
+#endif /* PIPELINE_STATE_H */
