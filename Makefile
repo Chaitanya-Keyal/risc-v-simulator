@@ -47,7 +47,7 @@ OBJS := $(SRCS:.c=.o)
 DEPS := $(OBJS:.o=.d)
 HDRS := $(wildcard *.h */*.h)
 
-.PHONY: all clean run memcheck test check fuzz format format-check
+.PHONY: all clean run memcheck test check fuzz format format-check dist
 
 all: $(BIN)
 
@@ -92,6 +92,12 @@ format:
 format-check:
 	clang-format --dry-run --Werror $(SRCS) $(HDRS)
 	ruff format --check tests
+
+# Submission tarball: every file tracked by git at HEAD (sources, tests,
+# docs), without build outputs.
+dist:
+	git archive --format=tar.gz --prefix=risc-v-simulator/ \
+	    -o risc-v-simulator.tar.gz HEAD
 
 clean:
 	rm -f $(OBJS) $(DEPS) $(BIN)
