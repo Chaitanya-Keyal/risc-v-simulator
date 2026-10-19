@@ -35,6 +35,11 @@ typedef struct {
     uint32_t text_start; /* address of the first instruction in .text */
     Symbol* symbols;
     int nsymbols, symbol_capacity;
+    /* Labels seen since the last byte was emitted. They are bound to the
+     * address of the next byte, so a label on its own line followed by an
+     * instruction gets the instruction's (aligned) address. */
+    int pending[64];
+    int npending;
 } Assembler;
 
 /* Result of evaluating an expression */
@@ -75,6 +80,13 @@ Symbol* asm_find_symbol(Assembler* as, const char* name);
 int asm_error(Assembler* as, int status, const char* fmt, ...);
 /* Prints a warning to stderr (pass 2 only, so each is reported once). */
 void asm_warn(Assembler* as, const char* fmt, ...);
+
+/* ---- assembler.c ---- */
+/* Binds pending labels to the current address. */
+int asm_bind_labels(Assembler* as);
+/* Pads the location counter to a multiple of 4 (instructions must be
+ * word-aligned) and binds pending labels there. */
+int asm_align_code(Assembler* as);
 
 /* ---- asm_instr.c ---- */
 /* Assembles one instruction or pseudo-instruction at as->addr. */

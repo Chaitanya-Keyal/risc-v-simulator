@@ -745,6 +745,9 @@ static const Pseudo pseudos[] = {
 };
 
 int asm_instruction(Assembler* as, const char* mnemonic, char** ops, int n) {
+    /* Instructions are word-aligned even after odd-sized data, and the
+     * alignment happens before any pc-relative operand is computed. */
+    TRY(asm_align_code(as));
     for (size_t i = 0; i < sizeof(pseudos) / sizeof(pseudos[0]); i++) {
         if (strcmp(mnemonic, pseudos[i].name) == 0) {
             return pseudos[i].expand(as, ops, n);

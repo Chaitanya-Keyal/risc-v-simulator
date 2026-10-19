@@ -65,24 +65,55 @@ static AsmStatus read_source(const char* filename, SrcLine** out, int* count,
     return ASM_OK;
 }
 
-/* Labels are recorded in pass 1 and only checked in pass 2 (if a label's
- * address differs between the passes, the layout depended on a value that
- * was not known yet). Constants are (re)evaluated in both passes. */
+int asm_bind_labels(Assembler* as) {
+    for (int i = 0; i < as->npending; i++) {
+        Symbol* s = &as->symbols[as->pending[i]];
+        if (as->pass == 1) {
+            s->value = as->addr;
+        } else if (s->value != as->addr) {
+            /* the layout depended on a value that pass 1 did not know */
+            as->npending = 0;
+            return asm_error(as, ASM_ERR_SYNTAX,
+                             "label '%s' moved between passes (a size or "
+                             "alignment uses a symbol defined later)",
+                             s->name);
+        }
+    }
+    as->npending = 0;
+    return ASM_OK;
+}
+
+int asm_align_code(Assembler* as) {
+    while (as->addr % 4 != 0) {
+        if (as->pass == 2 &&
+            memory_write_byte(as->mem, as->addr, 0) != MEM_OK) {
+            return asm_error(as, ASM_ERR_MEMORY,
+                             "program too large for memory");
+        }
+        as->addr++;
+    }
+    if (as->addr > as->end) as->end = as->addr;
+    return asm_bind_labels(as);
+}
+
+/* Labels are created in pass 1; in both passes they wait in `pending` until
+ * the next byte is emitted (pass 2 then checks they land where pass 1 put
+ * them). Constants are (re)evaluated in both passes. */
 static int define_symbol(Assembler* as, const char* name, uint32_t value,
                          bool constant) {
     if (strlen(name) >= sizeof(as->symbols[0].name)) {
         return asm_error(as, ASM_ERR_SYNTAX, "symbol name too long: '%s'",
                          name);
     }
+    if (!constant && as->npending == (int)(sizeof(as->pending) /
+                                           sizeof(as->pending[0]))) {
+        int st = asm_bind_labels(as);
+        if (st != ASM_OK) return st;
+    }
     Symbol* s = asm_find_symbol(as, name);
     if (as->pass == 2) {
         if (s && s->is_constant) s->value = value;
-        if (s && !s->is_constant && s->value != value) {
-            return asm_error(as, ASM_ERR_SYNTAX,
-                             "label '%s' moved between passes (a size or "
-                             "alignment uses a symbol defined later)",
-                             name);
-        }
+        if (s && !s->is_constant) as->pending[as->npending++] = (int)(s - as->symbols);
         return ASM_OK;
     }
     if (s) {
@@ -103,6 +134,7 @@ static int define_symbol(Assembler* as, const char* name, uint32_t value,
     snprintf(s->name, sizeof(s->name), "%s", name);
     s->value = value;
     s->is_constant = constant;
+    if (!constant) as->pending[as->npending++] = as->nsymbols - 1;
     return ASM_OK;
 }
 
@@ -111,6 +143,10 @@ static int define_symbol(Assembler* as, const char* name, uint32_t value,
 /* ------------------------------------------------------------------ */
 
 static int emit_byte(Assembler* as, uint8_t b) {
+    if (as->npending) {
+        int st = asm_bind_labels(as);
+        if (st != ASM_OK) return st;
+    }
     if (as->pass == 2 && memory_write_byte(as->mem, as->addr, b) != MEM_OK) {
         return asm_error(as, ASM_ERR_MEMORY,
                          "data directive writes past end of memory");
@@ -397,6 +433,7 @@ AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,
             as.lineno = lines[i].lineno;
             status = (AsmStatus)assemble_line(&as, lines[i].text);
         }
+        if (status == ASM_OK) status = (AsmStatus)asm_bind_labels(&as);
     }
 
     if (status == ASM_OK) {
