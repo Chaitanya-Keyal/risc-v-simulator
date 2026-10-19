@@ -13,35 +13,57 @@ static bool reads_back_as(float x, long long mantissa, int exp10) {
     return strtof(text, NULL) == x;
 }
 
-/* Shortest decimal digits for x > 0: on return digits holds d1 d2 ... dn
- * (no trailing zeros) with x == d1.d2...dn * 10^(*point). For each length p
- * the nearest p-digit decimal is tried first, then its two neighbours,
- * because next to a power of two the round-trip interval is lopsided. */
+/* The p-digit decimal mantissa * 10^exp10 nearest to x that still reads
+ * back as x: the nearest one is tried first, then its two neighbours,
+ * because next to a power of two the round-trip interval is lopsided.
+ * Returns false if no p-digit decimal reads back as x. */
+static bool best_candidate(float x, int p, long long* mantissa_out,
+                           int* exp10_out, double* error_out) {
+    char text[48];
+    snprintf(text, sizeof(text), "%.*e", p - 1, (double)x);
+    /* text is "d.ddd...e+XX": collect the digits and the exponent */
+    long long mantissa = 0;
+    const char* s = text;
+    for (; *s && *s != 'e'; s++) {
+        if (*s >= '0' && *s <= '9') mantissa = mantissa * 10 + (*s - '0');
+    }
+    int exp10 = atoi(s + 1) - (p - 1); /* value = mantissa * 10^exp10 */
+
+    bool found = false;
+    for (long long delta = -1; delta <= 1; delta++) {
+        long long m = mantissa + delta;
+        if (m <= 0 || !reads_back_as(x, m, exp10)) continue;
+        double err = fabs((double)m * pow(10, exp10) - (double)x);
+        if (!found || err < *error_out) {
+            *mantissa_out = m;
+            *exp10_out = exp10;
+            *error_out = err;
+            found = true;
+        }
+    }
+    return found;
+}
+
+/* Shortest decimal digits for x > 0, chosen as Java does: among the
+ * decimals of minimal length that read back as x, the one closest to x --
+ * except that when one digit would do, two-digit decimals compete too
+ * (so the smallest float prints as 1.4E-45, not 1.0E-45). On return digits
+ * holds d1 d2 ... dn (no trailing zeros), x == d1.d2...dn * 10^(*point). */
 static void shortest_digits(float x, char digits[24], int* point) {
     for (int p = 1; p <= 9; p++) {
-        char text[48];
-        snprintf(text, sizeof(text), "%.*e", p - 1, (double)x);
-        /* text is "d.ddd...e+XX": collect the digits and the exponent */
-        long long mantissa = 0;
-        const char* s = text;
-        for (; *s && *s != 'e'; s++) {
-            if (*s >= '0' && *s <= '9') mantissa = mantissa * 10 + (*s - '0');
-        }
-        int exp10 = atoi(s + 1) - (p - 1); /* value = mantissa * 10^exp10 */
-
-        long long best = -1;
-        double best_err = 0;
-        for (long long delta = -1; delta <= 1; delta++) {
-            long long m = mantissa + delta;
-            if (m <= 0 || !reads_back_as(x, m, exp10)) continue;
-            double err = fabs((double)m * pow(10, exp10) - (double)x);
-            if (best < 0 || err < best_err) {
-                best = m;
-                best_err = err;
+        long long best;
+        int exp10;
+        double err;
+        if (!best_candidate(x, p, &best, &exp10, &err)) continue;
+        if (p == 1) {
+            long long best2;
+            int exp2;
+            double err2;
+            if (best_candidate(x, 2, &best2, &exp2, &err2) && err2 < err) {
+                best = best2;
+                exp10 = exp2;
             }
         }
-        if (best < 0) continue;
-
         /* normalise: drop trailing zeros, then locate the decimal point */
         while (best % 10 == 0) {
             best /= 10;
