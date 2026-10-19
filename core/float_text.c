@@ -14,9 +14,11 @@ static bool reads_back_as(float x, long long mantissa, int exp10) {
 }
 
 /* The p-digit decimal mantissa * 10^exp10 nearest to x that still reads
- * back as x: the nearest one is tried first, then its two neighbours,
- * because next to a power of two the round-trip interval is lopsided.
- * Returns false if no p-digit decimal reads back as x. */
+ * back as x. printf's %.*e gives the correctly rounded p-digit decimal, with
+ * an exact tie going to the even digit -- exactly Java's choice. Only if that
+ * one does not read back (next to a power of two the round-trip interval is
+ * lopsided) are its two neighbours tried. Returns false if no p-digit
+ * decimal reads back as x. */
 static bool best_candidate(float x, int p, long long* mantissa_out,
                            int* exp10_out, double* error_out) {
     char text[48];
@@ -29,11 +31,18 @@ static bool best_candidate(float x, int p, long long* mantissa_out,
     }
     int exp10 = atoi(s + 1) - (p - 1); /* value = mantissa * 10^exp10 */
 
-    bool found = false;
-    for (long long delta = -1; delta <= 1; delta++) {
+    double err = fabs((double)mantissa * pow(10, exp10) - (double)x);
+    if (mantissa > 0 && reads_back_as(x, mantissa, exp10)) {
+        *mantissa_out = mantissa;
+        *exp10_out = exp10;
+        *error_out = err;
+        return true;
+    }
+    bool found = false; /* otherwise: the closer neighbour that reads back */
+    for (long long delta = -1; delta <= 1; delta += 2) {
         long long m = mantissa + delta;
         if (m <= 0 || !reads_back_as(x, m, exp10)) continue;
-        double err = fabs((double)m * pow(10, exp10) - (double)x);
+        err = fabs((double)m * pow(10, exp10) - (double)x);
         if (!found || err < *error_out) {
             *mantissa_out = m;
             *exp10_out = exp10;
