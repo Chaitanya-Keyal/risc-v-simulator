@@ -1,0 +1,15 @@
+# Build outputs (rebuild with `make`)
+rvsim
+*.o
+*.d
+
+# Test and fuzzer scratch output
+tests/fuzz_failures/
+__pycache__/
+.ruff_cache/
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
