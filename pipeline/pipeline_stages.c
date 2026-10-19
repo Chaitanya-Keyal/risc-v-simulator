@@ -237,9 +237,19 @@ static void stage_if(Pipeline* p, const Memory* mem) {
         set_view(p, ST_IF, NULL, "redirect");
         return;
     }
-    if (p->fetch_blocked || p->next.if_id.valid) { /* stopped / ID stalled */
-        set_view(p, ST_IF, p->next.if_id.valid ? &p->next.if_id : NULL,
-                 p->fetch_blocked ? "" : "stall");
+    if (p->fetch_blocked) {
+        set_view(p, ST_IF, NULL, NULL);
+        return;
+    }
+    if (p->next.if_id.valid) {
+        /* ID is stalled, so IF is frozen on the next instruction: it will
+         * fetch it again once ID moves on */
+        PipeSlot frozen;
+        memset(&frozen, 0, sizeof(frozen));
+        frozen.valid =
+            memory_read_word(mem, p->fetch_pc, &frozen.raw) == MEM_OK;
+        frozen.pc = p->fetch_pc;
+        set_view(p, ST_IF, &frozen, "stall");
         return;
     }
 
@@ -281,6 +291,7 @@ CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem) {
     stage_wb(p, cpu, mem);
     if (cpu->status != CPU_RUNNING) { /* the program ended in WB */
         p->cur.mem_wb.valid = false;
+        for (int s = ST_IF; s < ST_WB; s++) set_view(p, (StageId)s, NULL, NULL);
         cpu->cycle_count = p->cycle;
         return cpu->status;
     }

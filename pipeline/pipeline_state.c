@@ -81,8 +81,12 @@ void pipeline_print_state(const Pipeline* p, FILE* out) {
     for (int s = 0; s < NUM_STAGES; s++) {
         char text[96];
         describe(&p->view[s], text, sizeof(text));
-        fprintf(out, "  %-3s  %-44s %s\n", stage_names[s], text,
-                p->view[s].note);
+        if (p->view[s].note[0]) {
+            fprintf(out, "  %-3s  %-44s %s\n", stage_names[s], text,
+                    p->view[s].note);
+        } else {
+            fprintf(out, "  %-3s  %s\n", stage_names[s], text);
+        }
     }
     for (int i = 0; i < p->nfu; i++) {
         const PipeSlot* f = &p->fu[i];
@@ -119,7 +123,9 @@ void pipeline_print_trace_line(const Pipeline* p, FILE* out) {
         fprintf(out, " %s %-14s", stage_names[s], cell);
         if (v->note[0]) fprintf(out, "(%s) ", v->note);
     }
-    if (p->nfu > 0) fprintf(out, " units:%d", p->nfu);
+    for (int i = 0; i < p->nfu; i++) {
+        fprintf(out, "%s%s", i == 0 ? " units: " : ", ", p->fu[i].h->mnemonic);
+    }
     fputc('\n', out);
 }
 
