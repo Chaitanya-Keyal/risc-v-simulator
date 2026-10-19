@@ -1,0 +1,7 @@
+# Python is only used for the test tooling under tests/.
+line-length = 100
+
+[lint]
+# pycodestyle, pyflakes, import order, modern syntax, likely bugs,
+# simplifications, comprehensions, naming, ruff's own rules.
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "C4", "PIE", "RET", "PTH", "N", "RUF"]

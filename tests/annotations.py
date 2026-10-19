@@ -140,8 +140,7 @@ def parse_annotations(path) -> dict:
         "args": [],
         "varies": set(),
     }
-    with open(path, encoding="utf-8") as f:
-        lines = f.readlines()
+    lines = Path(path).read_text(encoding="utf-8").splitlines()
     for lineno, line in enumerate(lines, 1):
         m = ANNOTATION.search(line)
         if not m:
