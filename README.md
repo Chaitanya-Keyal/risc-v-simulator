@@ -1,219 +1,212 @@
-# RV32I Base Simulator
+# CS F342 Computer Architecture - RISC-V Simulator
 
-A single-cycle RV32I RISC-V simulator, assembler, and CLI debugger written in
-portable C11, designed as the starting point for a semester of computer
-architecture labs (pipelining, hazard detection, branch prediction, the M/F
-extensions, and a custom-extension capstone).
+A RISC-V simulator in C, built on the course's `riscv_sim_base` handout. It
+assembles RV32IMF assembly and runs it either one instruction per cycle or on
+a 5-stage pipeline with hazard detection, forwarding, branch prediction and
+multi-cycle floating-point units. Both models end every program in the same
+architectural state; only the timing differs.
 
-Nothing in this handout needs to be modified by students. Every lab extends
-the system by **adding new files** that plug into the interfaces described
-below.
+The handout exactly as it was given is the first commit of this repository
+(`chore: import the base simulator handout as given`), so `git diff` against
+it shows every change. Longer explanations are in `docs/notes/` (start with
+`docs/notes/README.md`).
 
-## Why it's built this way
-
-The whole codebase hinges on one idea: instructions are not hardcoded into
-the simulator. They're entries in a shared **ISA registry**
-(`core/isa_registry.h`) — a table of `{mnemonic, opcode, funct3, funct7,
-format, execute-function}` structs. The decoder looks instructions up in
-this table by their bit pattern; the assembler looks the same table up by
-mnemonic. Because both share one source of truth, adding an instruction
-(e.g. `MUL` in the M-extension lab) means writing one new file that calls
-`register_instruction(...)` — the core simulator, decoder, and assembler
-never need to change.
-
-This is also how "detect an instruction not in the library" works for free:
-if the decoder can't find a matching entry, it reports `ILLEGAL_INSTRUCTION`
-with the offending opcode and PC.
-
-## Directory structure
+## Layout
 
 ```
-riscv_sim_base/
-├── core/                   # engine internals — do not modify in labs
-│   ├── cpu_state.h/.c      # register file, PC, CPUStatus (RUNNING/HALTED/...)
-│   ├── memory.h/.c         # flat byte-addressable memory, little-endian load/store
-│   ├── isa_registry.h/.c   # the instruction dispatch table (the plugin mechanism)
-│   ├── decoder.h/.c        # raw 32-bit word -> DecodedInstr, via the registry
-│   └── executor.h/.c       # single-cycle fetch/decode/execute loop
-│
-├── isa/
-│   └── rv32i_base.h/.c     # base RV32I instructions, registered at startup
-│                           # (Lab 4 adds isa/rv32m.c, Lab 5 isa/rv32f.c, etc.)
-│
-├── assembler/
-│   └── assembler.h/.c      # two-pass assembler; shares core/isa_registry.h
-│                           # with the simulator, so new instructions are
-│                           # automatically assemblable once registered
-│
-├── ui/
-│   └── cli_display.h/.c    # register/memory/status display + step-debugger REPL
-│
-├── main.c                  # wiring: registers the ISA, assembles, runs
-├── Makefile
-├── tests/                  # example programs (also used by `make test`)
-│   ├── sample1_sum_loop.s
-│   └── sample2_mem_and_branches.s
-└── README.md
+main.c, machine.c/.h     command line, ISA registration, picks the execution model
+core/                    the engine
+  cpu_state.c/.h           integer + FP register files, fcsr, pc, status, counters
+  memory.c/.h              main memory at 0 and a stack segment at the top of the address space
+  isa_registry.c/.h        the instruction table every other part looks things up in
+  decoder.c/.h             raw word -> registry entry + fields + immediate
+  exec.c/.h                datapath steps shared by both models (operands, memory, commit, faults)
+  executor.c/.h            the single-cycle model (the reference)
+  csr.c/.h, disasm.c/.h, float_text.c/.h   CSRs, disassembler, Java-style float printing
+isa/                     instruction behaviour
+  rv32i_base.c             RV32I (+ fence, ebreak)
+  rv32m.c, rv32f.c, zicsr.c   multiply/divide, single-precision FP, CSR instructions
+  syscalls.c               ecall services (RARS numbering)
+assembler/               two-pass assembler
+  assembler.c              driver, labels, directives
+  asm_lex.c                comments, operands, expressions, registers, strings
+  asm_instr.c              instruction encoding and pseudo-instructions
+pipeline/                the 5-stage pipeline
+  pipeline_state.c/.h      latches (PipeSlot), the Pipeline struct, printing
+  pipeline_stages.c        IF, ID, EX, MEM, WB and the cycle function
+  pipeline_diagram.c       the --diagram chart (stage of each instruction in each cycle)
+  hazard_*.c               hazard detection: naive (always stall) and forwarding
+  branch_predictor_*.c     static-nt, static-t, btfn, 1bit, 2bit, gshare
+  functional_units.c/.h    EX units and their latencies
+ui/cli_display.c/.h      register/memory/status display, step debugger, batch mode
+tests/                   handout samples, 90 annotated programs, run_tests.py, check_rars.py, fuzz.py
+docs/notes/              study notes: design, pipeline, hazards, prediction, FP, testing, demo, viva
+docs/examples/           small programs used in the notes
+docs/handout/            the course's codebase manual and slides
 ```
 
-### Where later labs' files go
+## Build
 
-The base system doesn't include a pipeline yet (Lab 1 builds it), so there's
-no `pipeline/` directory in this handout. When it's introduced, the expected
-shape is:
-
-```
-pipeline/
-├── pipeline_state.h/.c         # IF/ID, ID/EX, EX/MEM, MEM/WB latches (Lab 1)
-├── hazard_interface.h          # HazardDetector function-pointer contract
-├── branch_predictor_interface.h# BranchPredictor function-pointer contract
-├── hazard_naive.c              # default: always-stall (shipped with Lab 1)
-├── hazard_forwarding.c         # Lab 2 deliverable
-└── branch_predictor_*.c        # Lab 3 deliverable(s)
-```
-and the M/F/custom extensions each add one file under `isa/`:
-```
-isa/rv32m.c            # Lab 4: MUL/DIV family + overflow handling
-isa/rv32f.c             # Lab 5: single-precision floating point
-isa/custom_ext.c        # Lab 6: student-designed instruction(s)
-```
-Each of those is registered with one extra line in `main.c`
-(`register_rv32m();`, etc.) — nothing else changes.
-
-## Building
-
-Requires `gcc` (or any C11 compiler) and `make`. No external dependencies.
+Needs `gcc` (any C11 compiler) and `make`. Python 3 is only needed for the
+test scripts, and Java + RARS only for `check_rars.py` and the fuzzer's RARS
+comparison.
 
 ```bash
-cd riscv_sim_base
-make
+make                # builds ./rvsim with -Wall -Wextra -O2, no warnings
+make test           # runs the two handout samples in batch mode (smoke test)
+make check          # full regression suite: every program x 15 configurations
+make fuzz           # 200 random programs, every configuration (and RARS, if installed)
+make format         # clang-format the C code, ruff format the Python
+make format-check   # fail if anything is not formatted
+make dist           # risc-v-simulator.tar.gz: every committed file, for submission
+make run PROG=tests/sample1_sum_loop.s        # batch run (from the handout)
+make memcheck PROG=tests/sample1_sum_loop.s   # under valgrind, if installed
+make clean
 ```
 
-This produces a `rvsim` binary in the project root. `make clean` removes
-build artifacts.
-
-## Running
+## Run
 
 ```bash
-./rvsim <program.s>              # interactive step-debugger (default)
-./rvsim <program.s> --batch      # run to completion, dump final state (for grading scripts)
-./rvsim <program.s> --batch --max-cycles 500000
-./rvsim <program.s> --mem-size 2097152   # override the default 1 MB memory
+./rvsim tests/sample1_sum_loop.s --batch                    # run, then dump the final state
+./rvsim tests/sample1_sum_loop.s --batch --single-cycle     # the handout's single-cycle model
+./rvsim prog.s --batch --hazard naive --bp static-nt        # no forwarding, no prediction
+./rvsim docs/examples/hazards.s --batch --trace             # one line per cycle per stage
+./rvsim docs/examples/hazards.s --batch --diagram           # instruction x cycle chart
+./rvsim tests/sample1_sum_loop.s                            # interactive step debugger
 ```
 
-Try it on the provided sample programs:
+Debugger commands: `step [n]` (cycles), `run`, `regs`, `fregs`, `mem <addr>
+<len>`, `break <addr>`, `clearbreak <addr>`, `status`, `stats`, `pipe` (what
+each stage held in the last cycle), `help`, `quit`.
 
-```bash
-./rvsim tests/sample1_sum_loop.s --batch
-./rvsim tests/sample2_mem_and_branches.s --batch
+| Option | Meaning | Default |
+|--------|---------|---------|
+| `--batch` | run to completion without interaction, then dump the state | interactive |
+| `--max-cycles N` | stop after N clock cycles (batch mode) | 1000000 |
+| `--mem-size N` | main memory size in bytes | 1048576 (1 MB) |
+| `--model pipeline\|single` | execution model | `pipeline` |
+| `--single-cycle`, `--pipeline` | shorthands for `--model` | |
+| `--hazard forwarding\|naive` | pipeline hazard unit | `forwarding` |
+| `--bp NAME` | branch predictor: `static-nt`, `static-t`, `btfn`, `1bit`, `2bit`, `gshare` | `2bit` |
+| `--latency U=N,...` | EX latency (1-32 cycles) of a unit: `int`, `fpadd`, `mul`, `div` | 1, 4, 7, 25 |
+| `--trace` | print what every stage does each cycle | off |
+| `--diagram` | after the run, print the pipeline diagram (instruction x cycle) of the first 32 instructions | off |
+| `--stats` | print statistics (the pipeline always does) | off |
+| `--dump-mem ADDR LEN` | print a memory range after the run (repeatable) | |
+
+Options may come before or after the program, and `--opt=value` also works.
+
+## What is implemented
+
+| Lab topic | What exists | Where |
+|-----------|-------------|-------|
+| Simulator basics | the handout's registry-driven design, generalised so each instruction is a pure `compute` function plus metadata; the single-cycle model kept as the reference; FP registers, `fcsr`, stack segment | `core/`, `isa/` |
+| Pipeline | IF, ID, EX, MEM, WB with IF/ID, ID/EX, EX/MEM, MEM/WB latches, stages run back to front each cycle, precise faults; `--trace` and `--diagram` show it | `pipeline/pipeline_state.*`, `pipeline/pipeline_stages.c`, `pipeline/pipeline_diagram.c` |
+| Hazard detection and forwarding | naive always-stall unit and a forwarding unit (EX/MEM and MEM/WB to EX, load-use stall); structural, WAW and serialization hazards for the multi-cycle units | `pipeline/hazard_*.c` |
+| Branch predictor | six predictors behind one interface; branches resolve in EX (2-cycle penalty) | `pipeline/branch_predictor_*.c` |
+| FP operations unit | full RV32F (IEEE rounding modes, canonical NaN, flags); FP add, multiply and divide units with H&P latencies, pipelined except the divider | `isa/rv32f.c`, `pipeline/functional_units.c` |
+| Extras | RV32M; Zicsr for `fflags`/`frm`/`fcsr` and the counters; RARS-compatible syscalls; disassembler; `--trace` | `isa/`, `core/` |
+
+## Assembler
+
+* Every registered instruction: RV32I, RV32M, RV32F, `csrrw/s/c[i]`, `fence`,
+  `fence.i`, `ecall`, `ebreak`. FP instructions take an optional rounding mode
+  (`rne`, `rtz`, `rdn`, `rup`, `rmm`, `dyn`; default `dyn`).
+* Pseudo-instructions: `nop li la mv not neg seqz snez sltz sgtz j jr ret call
+  tail lla beqz bnez blez bgez bltz bgtz bgt ble bgtu bleu fmv.s fabs.s fneg.s csrr
+  csrw csrs csrc csrwi csrsi csrci frcsr fscsr frrm fsrm fsrmi frflags fsflags
+  fsflagsi rdcycle rdtime rdinstret` (and the `h` counter variants), plus
+  `jal label`, `jalr rs`, `jalr rd, rs, imm`, `lw rd, label`, `flw fd, label,
+  rt` and `sw rs, label, rt`.
+* Directives: `.text .data .rodata .bss .section .globl .word .half .byte
+  .dword .float .double .ascii .asciz .string .space .zero .align .balign
+  .p2align .equ .set .eqv` (and their common aliases); `.globl`-style
+  directives with no effect are accepted.
+* Operands: numbers (decimal, `0x`, `0b`, octal), character literals,
+  labels, `+ - * / % << >> & | ^ ~ ( )`, `%hi()` / `%lo()`. Registers by
+  number or ABI name, case-insensitive; `#` and `//` comments.
+* Layout as in the handout: one flat image in source order from address 0;
+  instructions are word-aligned. `li` is always two instructions. Execution
+  starts at `main`, else `_start`, else the first instruction in `.text`.
+
+## Syscalls (`ecall`, service number in `a7`)
+
+| a7 | Service | a7 | Service |
+|----|---------|----|---------|
+| 1 | print int `a0` | 11 | print char `a0` |
+| 2 | print float `fa0` (like RARS) | 12 | read char into `a0` |
+| 4 | print string at `a0` | 34 | print `a0` in hex (`0x%08x`) |
+| 5 | read int into `a0` | 35 | print `a0` in binary (32 digits) |
+| 6 | read float into `fa0` | 36 | print `a0` as unsigned |
+| 8 | read string (`a0` buffer, `a1` size) | 63 | `read(a0, a1, a2)` from stdin |
+| 9 | `sbrk(a0)`, address in `a0` | 64 | `write(a0, a1, a2)` to stdout/stderr |
+| 10 | exit | 93 | exit with code `a0` |
+
+Anything else prints a warning on stderr and is ignored, as in the handout.
+
+## Batch output
+
+The lines the handout printed are unchanged; new information is appended
+after the status line, so scripts that read the handout's format still work.
+
 ```
-
-or run both as a quick smoke test:
-
-```bash
-make test
-```
-
-### Interactive mode
-
-```
-$ ./rvsim tests/sample1_sum_loop.s
-RISC-V single-cycle simulator -- interactive mode ('help' for commands)
-status = RUNNING   cycles = 0
-(sim) step 5
-status = RUNNING   cycles = 5
-(sim) regs
+assembled 'prog.s' ok. entry point = 0x00000000
+<program output>
+                                                    (one blank line)
 ---------------------------- registers ----------------------------
-...
-(sim) mem 0x38 16
------------------------- memory 0x00000038 --------------------------
-...
-(sim) break 0x34
-breakpoint set at 0x00000034
-(sim) run
-hit breakpoint at 0x00000034
-(sim) quit
+x0 /zero=0x00000000  x8 /s0  =0x00000000  x16/a6  =0x00000000  x24/s8  =0x00000000
+...                                                 (8 rows)
+pc = 0x00000038
+status = ECALL_EXIT   cycles = 61
+  -> <fault message, exit code, or "stopped: reached max cycle limit">   (if any)
+--------------------------- fp registers --------------------------    (only if FP was used)
+f0 /ft0 =0x00000000  ...                            (8 rows, then fcsr and the values as floats)
+----------------------------- pipeline ----------------------------    (pipeline, or --stats)
+hazard unit = forwarding   branch predictor = 2bit
+instructions retired = 53   cycles = 61   CPI = 1.151
+stall cycles, branch accuracy, squashed and forwarded counts ...
+------------------------- pipeline diagram ------------------------    (only with --diagram)
+------------------------ memory 0x00000038 --------------------------  (only with --dump-mem)
 ```
 
-Commands: `step [n]`, `run`, `regs`, `mem <addr> <len>`, `break <addr>`,
-`clearbreak <addr>`, `status`, `help`, `quit`/`exit`.
+`status` is one of `ECALL_EXIT`, `HALTED` (ebreak), `ILLEGAL_INSTRUCTION`,
+`MEM_FAULT` or `RUNNING` (cycle limit reached). With `--single-cycle`, an
+integer program that the handout simulator ran prints byte-for-byte what the
+handout printed (checked on the handout's samples).
 
-## Assembly language supported
-
-**Base RV32I:** `add sub sll slt sltu xor srl sra or and` `addi slti sltiu
-xori ori andi slli srli srai` `lb lh lw lbu lhu` `sb sh sw` `beq bne blt bge
-bltu bgeu` `jal jalr lui auipc` `ecall`
-
-**Pseudo-instructions:** `nop`, `ret`, `j label`, `mv rd, rs`, `li rd, imm`
-(always expands to `lui`+`addi`, i.e. always 8 bytes, even for small
-constants — keeps the assembler's address bookkeeping simple; `li` also
-accepts a label, which loads that label's absolute address).
-
-**Directives:** `.text`, `.data`, `.globl name` (section/visibility markers
-— accepted but not enforced; there is a single flat address space), `.word
-v1[, v2...]`, `.half v1[, v2...]`, `.byte v1[, v2...]` (each operand may be
-a numeric literal or a label), `.align n` (pads the current address up to
-the next multiple of `n`).
-
-**Registers:** both `x0`–`x31` and ABI names (`zero ra sp gp tp t0-t6 s0-s11
-a0-a7`, plus `fp` as an alias for `s0`).
-
-**Syscall convention (`ecall`)**, deliberately minimal — extend freely:
-- `a7 = 1`: print the signed integer in `a0` to stdout
-- `a7 = 10`: exit (halts the machine with status `ECALL_EXIT`)
-- anything else: ignored, with a warning printed to stderr
-
-**Program entry point:** the assembler places code starting at address 0
-and starts execution at the `main:` label if one exists, otherwise address
-0.
-
-## Error handling conventions (for anyone extending this code)
-
-- No exceptions in C: every fallible function returns a status enum
-  (`MemStatus`, `DecodeStatus`, `AsmStatus`, `CPUStatus`) instead. Check
-  return values; don't call `exit()` from `core/`, `isa/`, or `assembler/` —
-  only `main.c` and the CLI decide to terminate.
-- Unknown instructions are a normal, expected outcome (not a crash): decode
-  failure sets `CPUStatus = CPU_ILLEGAL_INSTRUCTION` with the offending
-  opcode and PC recorded for diagnostics.
-- Out-of-bounds memory accesses return `MEM_ERR_OUT_OF_BOUNDS` rather than
-  segfaulting; the executor turns that into `CPU_MEM_FAULT`.
-- Assembler errors (`AsmError`) always carry a source line number — keep
-  this up whenever you add new directives or pseudo-instructions.
-
-## A note on `valgrind`
-
-If your course requires memcheck-clean submissions from students (recommended
-starting with the pipelining lab, where manual memory management gets more
-involved), a target is provided:
+## Testing
 
 ```bash
-make memcheck PROG=tests/sample1_sum_loop.s
+make check                    # 96 programs x 15 configurations, all must pass
+python3 tests/run_tests.py -k fp --quick -v
+python3 tests/check_rars.py   # the same expectations checked against RARS
+python3 tests/fuzz.py --count 500 --jobs 8
 ```
 
-This requires `valgrind` to be installed locally (not available in every
-sandboxed environment, including the one this code was authored in — it
-wasn't possible to verify this target here, so please run it once locally
-before relying on it for grading).
+Every program in `tests/programs/` states its expected final state in
+comments (`# @expect a0=55`, ...). `run_tests.py` runs it under the
+single-cycle model, the pipeline with both hazard units and all six
+predictors, and two unusual latency settings, checks the expectations, and
+requires all 15 runs to end in exactly the same state. See
+`docs/notes/testing.md`.
 
-## Extending the ISA registry (what a lab actually looks like)
+## Assumptions
 
-Adding an instruction is: write an `execute` function with the signature
-`void fn(CPUState *cpu, Memory *mem, DecodedInstr *instr)`, then register it:
+Nothing beyond the handout was specified, so these choices were made (each is
+explained in `docs/notes/assignment.md`):
 
-```c
-static void exec_mul(CPUState *c, Memory *m, DecodedInstr *i) { (void)m;
-    int32_t a = (int32_t)cpu_read_reg(c, i->rs1);
-    int32_t b = (int32_t)cpu_read_reg(c, i->rs2);
-    cpu_write_reg(c, i->rd, (uint32_t)(a * b));
-}
-
-void register_rv32m(void) {
-    /* opcode 0x33, funct3 0x0, funct7 0x01 is MUL's real RV32M encoding */
-    register_instruction((InstructionHandler){"mul", 0x33, 0x0, 0x01, FMT_R, exec_mul});
-}
-```
-
-Then in `main.c`, alongside `register_rv32i_base();`, add `register_rv32m();`.
-The assembler picks up the new mnemonic automatically — no assembler changes
-required.
+* The handout's interface and output format are kept: `./rvsim prog.s
+  --batch` prints the same lines; extra blocks come after the status line.
+* The default model is the pipeline (forwarding, 2-bit predictor). All
+  models give the same final state, so only the cycle count differs;
+  `--single-cycle` reproduces the handout's counts.
+* Registers start at 0 as in the handout, including `sp`; a stack segment at
+  the top of the address space makes pushes from `sp = 0` work.
+* Layout, `.align n` (n bytes) and `li` (8 bytes) follow the handout;
+  instructions are additionally word-aligned, and without `main` execution
+  starts at `_start` or the first `.text` instruction.
+* Syscall numbers and float printing follow RARS; FP results follow the
+  RISC-V spec even where RARS 1.6 does not.
+* Functional-unit latencies follow Hennessy & Patterson (int 1, FP add 4,
+  multiply 7, divide 25 unpipelined); branches resolve in EX.
+* No custom ISA extension, no self-modifying code, process exit code 0.

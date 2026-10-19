@@ -1,0 +1,281 @@
+# Hazards and forwarding - when an instruction must wait
+
+## In short
+
+Every cycle the hazard detection unit decides, in ID, whether the instruction
+being decoded may start EX next cycle; if not, it stays in ID (IF freezes too)
+and a bubble goes into EX. In EX the forwarding unit picks each operand from
+the newest place it exists: the EX/MEM latch, the MEM/WB latch, or the value
+read from the register file. Two units exist behind one interface:
+`hazard_naive.c` has no forwarding, so a consumer waits until its producer
+has written the register file (2 bubbles for a back-to-back dependence);
+`hazard_forwarding.c` forwards from EX/MEM and MEM/WB, so the only data stalls
+left are load-use (1 bubble) and results still inside a multi-cycle unit.
+Both share the checks that do not depend on forwarding: structural hazards
+(one instruction may leave EX per cycle, the divider is not pipelined), WAW
+hazards (a fast instruction may not overtake a slow one writing the same
+register) and serialization (`ecall`, CSR instructions).
+
+## The hazards
+
+| Hazard | Example | Who handles it |
+|--------|---------|----------------|
+| RAW (read after write) | `add t2, t0, t1` right after `addi t1, ...` | forwarding, else a stall |
+| load-use | `lw t3, 0(s0)` then `addi t4, t3, 1` | 1 stall even with forwarding: the value exists only after MEM |
+| RAW on a unit result | `fdiv.s ft2, ...` then `fadd.s ft3, ft2, ft2` | stall until the `fdiv` reaches EX/MEM |
+| structural | two instructions finishing EX in the same cycle; a second `fdiv` while the divider is busy | stall |
+| WAW (write after write) | `fdiv.s ft2, ...` then `fadd.s ft2, ...` | stall the `fadd` until it would finish after the `fdiv` |
+| WAR (write after read) | | cannot happen: operands are read at issue, in program order |
+| control | a mispredicted branch or `jalr` | flush IF and ID in EX (see 04-branch-prediction.md) |
+
+## The interface
+
+`pipeline/hazard_interface.h`:
+
+```c
+typedef struct HazardDetector {
+    const char* name;
+    StallKind (*check)(const struct Pipeline* p, const struct PipeSlot* id);
+    ForwardSource (*forward)(const struct Pipeline* p, const struct PipeSlot* ex,
+                             RegClass cls, uint32_t reg);
+} HazardDetector;
+```
+
+`check` returns `STALL_NONE` or the reason (`STALL_RAW`, `STALL_LOAD_USE`,
+`STALL_WAW`, `STALL_STRUCTURAL`, `STALL_SERIALIZE`). `forward` returns
+`FWD_NONE`, `FWD_EX_MEM` or `FWD_MEM_WB` for one operand. Register numbers
+come with their register file (`RegClass`), so `t0` and `ft0` never match.
+
+## What ID can see
+
+`stage_id` runs after EX in the same simulated cycle `t`, so when it asks
+`check`, every older instruction has already moved to where it will be at
+the start of cycle `t+1`, which is when the instruction in ID would start
+EX:
+
+| Where the producer is | It will be | Naive | Forwarding |
+|-----------------------|-----------|-------|------------|
+| `p->next.mem_wb` | in WB in `t+1` | stall (register file not written yet) | issue: forward from MEM/WB |
+| `p->next.ex_mem`, not a load | in MEM in `t+1` | stall | issue: forward from EX/MEM |
+| `p->next.ex_mem`, a load | in MEM in `t+1` | stall | stall (load-use) |
+| `p->fu[i]` | still in a unit | stall | stall |
+| already committed | | issue | issue |
+
+`hazard_find_producer()` (`hazard_common.c`) returns the newest older
+instruction (largest `seq` below the consumer's) that writes the register and
+has not committed, and where it is. `slot_writes()` excludes x0, bubbles,
+faulting slots and serializing instructions.
+
+An instruction with latency `L` that issues in cycle `t` runs EX in cycles
+`t+1 .. t+L`, so it finishes in `finish = t + L`. The common checks compare
+that with the `ex_done` of the instructions already in units.
+
+## The shared checks (`hazard_check_common`)
+
+In this order; the first that fires is the reason counted:
+
+1. **Serialization.** Stall if a serializing instruction is in EX/MEM or
+   MEM/WB (nothing younger may start before it commits), or if the
+   instruction in ID is serializing and any unit is still busy.
+2. **Structural.** Stall if some instruction in a unit has
+   `ex_done == finish` (EX/MEM can take one instruction per cycle), or if the
+   instruction needs an unpipelined unit (`div`) that holds another
+   instruction.
+3. **WAW.** Stall if an instruction in a unit writes the same register and
+   finishes later (`ex_done > finish`). Otherwise the older, slower write
+   would land last and leave the wrong value.
+
+Then each unit adds its own RAW rule.
+
+## The naive unit (`hazard_naive.c`)
+
+```c
+if (hazard_find_producer(p, id, cls[i], reg[i], &producer) != PRODUCER_NONE)
+    return STALL_RAW;      /* not in the register file yet */
+...
+static ForwardSource naive_forward(...) { return FWD_NONE; }
+```
+
+The value must come from the register file, which WB writes in the first
+half of the cycle. So a consumer right behind its producer issues in the
+producer's WB cycle: 2 bubbles. With `docs/examples/pipeline_basics.s`:
+
+```
+$ ./rvsim docs/examples/pipeline_basics.s --batch --trace --hazard naive
+[     7] IF 0014 add       ID 0010 addi      EX 000c addi      MEM 0008 addi      WB -
+[     8] IF 0018 sw       (stall)  ID 0014 add      (stall: raw)  EX 0010 addi      MEM 000c addi      WB 0008 addi
+[     9] IF 0018 sw       (stall)  ID 0014 add      (stall: raw)  EX -              MEM 0010 addi      WB 000c addi
+[    10] IF 0018 sw        ID 0014 add       EX -              MEM -              WB 0010 addi
+```
+
+The `add` needs `t1` from `addi t1` (in EX in cycle 8). It waits until that
+`addi` is in WB (cycle 10) and reads `t1` in the same cycle. The program takes
+25 cycles, against 16 with forwarding.
+
+## The forwarding unit (`hazard_forwarding.c`)
+
+The textbook conditions (Patterson & Hennessy), for operand rs1 (rs2, rs3 and
+FP operands the same way):
+
+```
+if (EX/MEM.RegWrite and EX/MEM.rd != 0 and EX/MEM.rd == ID/EX.rs1)
+    ForwardA = EX/MEM                    (the newer value wins)
+else if (MEM/WB.RegWrite and MEM/WB.rd != 0 and MEM/WB.rd == ID/EX.rs1)
+    ForwardA = MEM/WB
+else
+    ForwardA = register file
+```
+
+and the code, where `slot_writes` is "RegWrite and rd != 0 and rd matches,
+in the same register file":
+
+```c
+static ForwardSource forwarding_forward(const Pipeline* p, const PipeSlot* ex,
+                                        RegClass cls, uint32_t reg) {
+    const PipeSlot *mem = &p->cur.ex_mem, *wb = &p->cur.mem_wb;
+    if (slot_writes(mem, cls, reg) && mem->seq < ex->seq) return FWD_EX_MEM;
+    if (slot_writes(wb, cls, reg) && wb->seq < ex->seq) return FWD_MEM_WB;
+    return FWD_NONE;
+}
+```
+
+`forward()` in `pipeline_stages.c` applies the choice to `src1..src3` before
+`compute` runs, and counts it in `forwarded operands`.
+
+The hazard detection that goes with it:
+
+```c
+case PRODUCER_IN_UNIT:  return STALL_RAW;            /* still being computed */
+case PRODUCER_EX_MEM:   if (producer->h->mem == MEM_LOAD) return STALL_LOAD_USE;
+```
+
+which is the textbook load-use check (`ID/EX.MemRead and ID/EX.rd` matches a
+source of the instruction in IF/ID), generalised to multi-cycle units.
+
+Load-use in `pipeline_basics.s` (cycle 9): `addi t4, t3, 1` waits one cycle
+for `lw t3`, then gets `t3` from MEM/WB:
+
+```
+[     9] IF 0024 lui      (stall)  ID 0020 addi     (stall: load-use)  EX 001c lw        MEM 0018 sw        WB 0014 add
+[    10] IF 0024 lui       ID 0020 addi      EX -              MEM 001c lw        WB 0018 sw
+[    11] IF 0028 addi      ID 0024 lui       EX 0020 addi      MEM -              WB 001c lw
+```
+
+## Structural and WAW hazards in action
+
+`docs/examples/waw_structural.s`:
+
+```
+fdiv.s ft2, ft0, ft1      # div, 25 cycles, not pipelined
+fadd.s ft2, ft0, ft1      # WAW with the fdiv
+fdiv.s ft3, ft0, ft0      # the divider is busy
+fmul.s ft4, ft0, ft1      # mul, 7 cycles, pipelined
+fmul.s ft5, ft1, ft1
+```
+
+```
+[    12] IF 0020 fdiv.s   (stall)  ID 001c fadd.s   (stall: waw)  EX 0018 fdiv.s  ...  units: fdiv.s
+  ...
+[    32] IF 0020 fdiv.s   (stall)  ID 001c fadd.s   (stall: structural)  ...
+[    33] IF 0020 fdiv.s    ID 001c fadd.s    EX -  ...
+[    34] IF 0024 fmul.s   (stall)  ID 0020 fdiv.s   (stall: structural)  EX 001c fadd.s  ...  units: fdiv.s, fadd.s
+[    36] IF 0024 fmul.s    ID 0020 fdiv.s  ...
+[    37] IF 0028 fmul.s    ID 0024 fmul.s    EX 0020 fdiv.s    MEM 0018 fdiv.s ...
+[    38] IF 002c lui       ID 0028 fmul.s    EX 0024 fmul.s    MEM 001c fadd.s ...
+[    39] ...                                                      units: fdiv.s, fmul.s, fmul.s
+```
+
+* The first `fdiv` runs EX in cycles 12-36. The `fadd` (4 cycles) would
+  finish first, so it waits (WAW) until cycle 32. Issued in cycle 32 it would
+  finish in cycle 36, the same cycle as the `fdiv`, so it waits once more
+  (structural). It issues in cycle 33 and finishes in cycle 37, one cycle
+  after the `fdiv`. Final `ft2 = 14.0`: the `fadd`'s value, as program order
+  requires.
+* The second `fdiv` waits for the divider until cycle 36 (structural).
+* The two `fmul`s issue on consecutive cycles: the multiplier is pipelined,
+  so both are inside it at once (`units: fdiv.s, fmul.s, fmul.s`).
+
+## Stall accounting
+
+Each cycle that ID holds an instruction adds 1 to one of the `stall cycles`
+counters (`stats.stalls[]`), with the first reason found, in the order
+serialize, structural, WAW, RAW/load-use. `squashed instructions` counts
+wrong-path instructions thrown away, `forwarded operands` the operands taken
+from EX/MEM or MEM/WB. The `serialize` count includes cycles in which the
+(never executed) words fetched after the final `ecall` wait in ID.
+
+## Naive vs forwarding, measured
+
+Default 2-bit predictor, H&P latencies (`./rvsim prog --batch --hazard ...`):
+
+| program | instructions | naive: cycles (CPI) | forwarding: cycles (CPI) | naive RAW stalls | forwarding RAW + load-use stalls |
+|---|---|---|---|---|---|
+| `sample1_sum_loop.s` | 53 | 87 (1.64) | 61 (1.15) | 26 | 0 + 0 |
+| `raw_chain.s` | 38 | 100 (2.63) | 42 (1.10) | 58 | 0 + 0 |
+| `load_use.s` | 69 | 145 (2.10) | 91 (1.32) | 68 | 0 + 14 |
+| `fp_chain.s` | 27 | 141 (5.22) | 112 (4.15) | 78 | 47 + 2 |
+| `long_latency.s` | 47 | 331 (7.04) | 302 (6.43) | 123 | 88 + 0 |
+| `bubble_sort.s` | 551 | 1046 (1.90) | 737 (1.34) | 413 | 50 + 54 |
+| `matmul_int.s` | 1243 | 3513 (2.83) | 1763 (1.42) | 2150 | 320 + 80 |
+| `matmul_float.s` | 603 | 1901 (3.15) | 1071 (1.78) | 853 | 3 + 36 |
+| `sieve.s` | 1056 | 2270 (2.15) | 1294 (1.23) | 1127 | 45 + 106 |
+| `fibonacci.s` | 33325 | 73103 (2.19) | 44075 (1.32) | 33326 | 0 + 4298 |
+
+What it shows:
+
+* Forwarding removes almost all integer stalls. `raw_chain.s` goes from CPI
+  2.63 to 1.10, and the RAW stalls that remain come from the multiply unit
+  (`matmul_int.s`: `mul` takes 7 cycles) or FP units.
+* Load-use stalls remain, one per dependent load (`fibonacci.s` restores
+  `ra` and saved registers and uses them at once).
+* FP chains stay slow either way (`fp_chain.s`, `long_latency.s`): a 25-cycle
+  divide cannot be forwarded around, only waited for.
+
+## Demo
+
+```bash
+./rvsim docs/examples/pipeline_basics.s --batch --trace                 # load-use, forwarding
+./rvsim docs/examples/pipeline_basics.s --batch --trace --hazard naive  # 2-cycle RAW stalls
+./rvsim docs/examples/hazards.s --batch --trace                         # all kinds in one
+./rvsim docs/examples/waw_structural.s --batch --trace                  # WAW, structural
+./rvsim tests/programs/algorithms/matmul_int.s --batch --hazard naive | tail -7
+./rvsim tests/programs/algorithms/matmul_int.s --batch | tail -7
+```
+
+## Likely viva questions
+
+* **Why is a load-use stall still needed with forwarding?** The loaded value
+  only exists at the end of MEM, but the consumer needs it at the start of
+  EX, one cycle earlier. Forwarding from MEM/WB after one bubble is the
+  earliest possible.
+* **Why does EX/MEM have priority over MEM/WB?** If both hold a write to the
+  same register, EX/MEM holds the younger instruction, whose value is the
+  one program order wants.
+* **Why must x0 never be forwarded?** An instruction "writing" x0 produces a
+  value, but x0 must still read as 0. `slot_writes` returns false for x0.
+* **How many cycles does the naive unit lose on a back-to-back dependence?**
+  2: the consumer waits in ID until the producer is in WB, and reads the
+  register file in that same cycle.
+* **What is a WAW hazard and why does it exist here but not in the integer
+  pipeline?** Two writes to one register completing in the wrong order. With
+  one latency for everything, instructions finish in order. With a 25-cycle
+  divider and a 4-cycle adder, a later `fadd` would finish first.
+* **What is a structural hazard here?** Two instructions wanting the same
+  hardware in the same cycle: the EX/MEM latch (one result per cycle) or the
+  unpipelined divider.
+* **Why can a WAR hazard not happen?** Instructions read their operands in ID
+  in program order, before any younger instruction can write.
+* **Where is a stall implemented?** `stage_id`: the instruction is copied
+  back into `next.if_id` instead of `next.id_ex`, which stays a bubble, and
+  `stage_if` does not fetch because IF/ID is occupied.
+
+## Likely code changes
+
+| Change | Where |
+|--------|-------|
+| forward only from EX/MEM (no MEM/WB path) | `forwarding_forward()`: drop the MEM/WB line; in `forwarding_check()` stall when the producer is `PRODUCER_MEM_WB` |
+| count stalls per instruction kind, or per register | `stage_id()` where `p->stats.stalls[why]++` |
+| report how many operands came from each forwarding path | split `stats.forwarded` in `forward()` (`pipeline_stages.c`) and print both in `pipeline_print_stats()` |
+| let FP results bypass EX/MEM (forward from the end of a unit) | in `forwarding_check()`, allow a producer in a unit whose `ex_done == p->cycle + 1`, and add that source to `forward()` |
+| a third hazard unit | a new `hazard_*.c` defining a `HazardDetector`, listed in `hazard_detector_find()` and the Makefile |
+| ignore WAW (to see what goes wrong) | remove the WAW loop in `hazard_check_common()`; `tests/programs/hazards/long_latency.s` then fails |

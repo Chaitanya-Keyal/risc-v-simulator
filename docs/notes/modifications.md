@@ -1,0 +1,85 @@
+# Making changes on the spot
+
+After editing, run `make` (only changed files rebuild) and `make check` (all
+programs, all configurations). A change that alters timing only must keep
+`make check` green; a change that alters results needs the affected test
+expectations updated too.
+
+## ISA and syscalls
+
+| Change | Where |
+|--------|-------|
+| add an instruction | a row in the table of the right `isa/*.c` file plus a `compute` function (pure: read `x->src1..3`, `x->imm`, `x->pc`; write `x->result`, or `addr`/`store_value`, or `taken`/`target`). The assembler, disassembler and both models pick it up. |
+| add an instruction that needs the whole machine | give the entry an `execute` function instead (`void f(CPUState*, Memory*, DecodedInstr*)`); it becomes serializing |
+| add an extension | a new `isa/rv32x.c` with `register_rv32x()`, a call in `main.c` next to `register_rv32f()`, the file in `SRCS` in the Makefile |
+| change which unit an instruction uses | `.unit = UNIT_...` in its table row |
+| add a syscall | a `case` in `syscall_ecall()`, `isa/syscalls.c` |
+| make `ebreak` pause instead of halting | `exec_ebreak()` in `isa/rv32i_base.c` (and the `run` loop in `ui/cli_display.c`) |
+| add a CSR | `csr_names[]`, `csr_read()`, `csr_write()` in `core/csr.c` |
+| change what `fcvt.w.s` does on overflow | `fp_to_int()` in `isa/rv32f.c` |
+
+## Assembler
+
+| Change | Where |
+|--------|-------|
+| add a pseudo-instruction | a `p_...` function and a row in `pseudos[]`, `assembler/asm_instr.c`. Its size must not depend on operand values. |
+| make `li` one instruction for small values | `p_li()`, choosing the size from the syntax (a plain number) so both passes agree; addresses then differ from the handout's |
+| add a directive | a `d_...` function and a row in `directives[]`, `assembler/assembler.c` |
+| make `.align n` mean 2^n | `d_align()` |
+| auto-align `.word` like RARS | `d_integer()`: call `align_to()` first |
+| another entry symbol | the entry-point block at the end of `assemble_file()` |
+| reject out-of-range immediates instead of warning | `check_immediate()` in `asm_instr.c`: make it return an `int` status (`asm_error(...)` instead of `asm_warn(...)`) and `TRY()` it in `emit()` |
+
+## Machine and memory
+
+| Change | Where |
+|--------|-------|
+| start `sp` at the top of main memory | after `cpu_reset()` in `main.c`: `cpu.regs[2] = mem.size` (the register dump changes) |
+| a bigger or moved stack segment | `STACK_SEGMENT_SIZE` in `core/memory.h`, `locate()` in `core/memory.c` |
+| fault on misaligned loads/stores | `exec_memory_access()` in `core/exec.c`: check `x->addr % mem_bytes` and return an error |
+| default memory size or cycle limit | `DEFAULT_MEM_SIZE`, `DEFAULT_MAX_CYCLES` in `main.c` |
+| another default model, hazard unit or predictor | `o->model` in `parse_args()` (`main.c`); `pipeline_default_config()` in `pipeline/pipeline_state.c` |
+
+## Pipeline
+
+| Change | Where |
+|--------|-------|
+| a different latency | `functional_units_default()` in `pipeline/functional_units.c`, or `--latency unit=N` (1-32) |
+| a pipelined divider | `pipelined = true` for `div` in `functional_units_default()` |
+| a new functional unit | `FuncUnit` in `core/isa_registry.h`, a row in `functional_units_default()`, `.unit` in the table rows |
+| resolve branches in ID (1-cycle penalty) | call `resolve_control()` from `stage_id` after reading the operands; stall a branch in ID whose operands are not ready, forwarding into ID |
+| resolve branches in MEM (3-cycle penalty) | move `resolve_control()` into `stage_mem`, and also squash `cur.id_ex` on a redirect |
+| stop fetching after `ecall` | `stage_if`: set `fetch_blocked` after fetching a serializing instruction |
+| let a younger instruction issue while a CSR instruction is in flight | the serialization block of `hazard_check_common()` (only safe if it does not read what the CSR instruction writes) |
+| a bigger `--diagram` | `DIAGRAM_ROWS`, `DIAGRAM_CYCLES` in `pipeline/pipeline_state.h` |
+| change the watchdog | `WATCHDOG_CYCLES` in `pipeline/pipeline_stages.c` |
+
+## Hazards and forwarding
+
+| Change | Where |
+|--------|-------|
+| remove the MEM/WB forwarding path | `forwarding_forward()`: drop the `wb` line; `forwarding_check()`: stall on `PRODUCER_MEM_WB` |
+| count a new kind of stall | a new `StallKind` in `hazard_interface.h`, its name in `stall_kind_name()`; it is printed automatically |
+| a hazard statistic (say, stalls caused by FP producers) | in `stage_id()` where `p->stats.stalls[why]++`, using the producer from `hazard_find_producer()`; add a counter to `PipelineStats` and print it in `pipeline_print_stats()` |
+| see what goes wrong without WAW checks | delete the WAW loop in `hazard_check_common()`; `tests/programs/hazards/long_latency.s` fails |
+| a third hazard unit | a new `hazard_*.c` defining a `HazardDetector`, listed in `hazard_detector_find()` and the Makefile |
+
+## Branch prediction
+
+| Change | Where |
+|--------|-------|
+| add a predictor | a new `branch_predictor_*.c` with a constructor, a row in `predictors[]` in `branch_predictor.c`, the name in `BRANCH_PREDICTOR_NAMES`, the file in the Makefile |
+| change the table size / history length | `BP_INDEX_BITS` in `branch_predictor_interface.h` |
+| 2-bit counters start strongly not taken / weakly taken | the `= 1` initialisation in `bp_two_bit_create()` and `bp_gshare_create()` |
+| a 3-bit counter | copy `branch_predictor_2bit.c`, saturate at 7, predict taken from 4 |
+| return address stack for `ret` | `predict_next()` in `pipeline_stages.c`: push pc + 4 on calls, pop on `jalr x0, 0(ra)` |
+| per-branch statistics | count by pc in `resolve_control()`, print in `pipeline_print_stats()` |
+
+## Output
+
+| Change | Where |
+|--------|-------|
+| always print the FP registers | `run_batch()` in `ui/cli_display.c`: drop the `cpu->fp_used` test |
+| print statistics in the single-cycle model by default | `run_batch()`: the `opts->stats` test |
+| change the register dump layout | `print_registers()` (keep in mind graders may parse it) |
+| another debugger command | the `if` chain in `run_repl()` |

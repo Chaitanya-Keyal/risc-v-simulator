@@ -1,0 +1,178 @@
+# Testing - how we know the simulator is right
+
+## In short
+
+Three layers. **90 hand-written programs** in `tests/programs/` each state
+their expected final state in comments; `run_tests.py` runs each one (plus the
+two handout samples) under 15 configurations and requires every run to match
+the expectations *and* every other run. **`check_rars.py`** checks those
+expectations against RARS, an independent simulator, wherever RARS follows
+the RISC-V spec. **`fuzz.py`** generates random programs and compares RARS
+with all 13 model/predictor configurations. Since the pipeline must end in
+exactly the single-cycle model's state, any hazard, forwarding or prediction
+bug shows up as a difference.
+
+| Command | What | Time |
+|---------|------|------|
+| `make check` | all 96 programs (handout samples, tests/programs, docs/examples) x 15 configurations | about 5 s |
+| `python3 tests/run_tests.py -k fp --quick -v` | a subset, 3 configurations | seconds |
+| `python3 tests/check_rars.py` | every `@rars yes` program against RARS | about 30 s |
+| `make fuzz` | 200 random programs against RARS and all configurations | about 2 min |
+| `make test` | the handout's smoke test: run the two samples | instant |
+
+## Annotations
+
+Every program in `tests/programs/` starts with a comment saying what it tests,
+then annotation lines (parsed by `tests/annotations.py`):
+
+```
+# @expect a0=55 t1=0x37 s2=-1          integer registers, decimal or hex
+# @expect-freg fa0=1.5 ft1=0x7fc00000  FP registers: bits, or a float literal (nan = canonical)
+# @expect-fflags 0x10                  fcsr bits 4:0 at the end
+# @expect-status ECALL_EXIT            or ILLEGAL_INSTRUCTION, MEM_FAULT, HALTED
+# @expect-output "55\n"                program output, C escapes, lines concatenate
+# @expect-mem 0x40=0x12345678          a word at an address in this simulator's layout
+# @rars yes|no                         does the program run identically in RARS (default yes)
+# @args --max-cycles 200               extra simulator options
+# @varies t4 t5                        registers allowed to differ between models
+```
+
+Expectations only ever name values that do not depend on the memory layout
+(RARS puts code at `0x00400000` and data at `0x10010000`), so `sp`, `ra` and
+pointers are never checked in `@rars yes` programs. `@varies` exists for
+registers that hold `rdcycle` results, the only legitimate difference between
+models.
+
+| Directory | Programs |
+|-----------|----------|
+| `basic/` | every RV32I ALU instruction, shifts, `lui`/`auipc`, x0 |
+| `memory/` | every load/store width, sign/zero extension, little endian, misaligned |
+| `control/` | signed and unsigned branches, branch pseudos, loops, `jal`/`jalr`/`call`/`tail` |
+| `calls/` | recursion (factorial, Fibonacci), callee-saved registers |
+| `rv32m/` | multiply high, divide by zero, overflow |
+| `fp/` | arithmetic, rounding modes, NaN/inf/zero rules, conversions, fused ops, flags, subnormals |
+| `csr/` | Zicsr on `fflags`/`frm`/`fcsr`, the FP CSR pseudos, counters |
+| `syscalls/` | every print service, exit with a code |
+| `hazards/` | RAW chains, load-use, FP chains, long-latency and WAW, int/FP interleaving |
+| `branches/` | predictor workloads: nested loops, patterns, correlated branches, early exits |
+| `algorithms/` | sorting, matrix multiply (int and float), sieve, gcd, strings, Newton's method |
+| `data/` | data directives, expressions, `%hi`/`%lo` |
+| `prof_syntax/` | the handout's own style: `li reg, label`, `.align` in bytes, data first, the samples |
+| `errors/` | illegal words, out-of-range loads/stores, bad rounding modes, `ebreak`, read-only CSRs |
+
+## `run_tests.py`
+
+For each program, 15 runs:
+
+| Name | Options |
+|------|---------|
+| `single` | `--model single` |
+| `pipe/naive/<bp>`, `pipe/forwarding/<bp>` | both hazard units x `static-nt`, `static-t`, `btfn`, `1bit`, `2bit`, `gshare` |
+| `pipe/fast-units` | `--latency fpadd=1,mul=1,div=1` |
+| `pipe/odd-units` | `--latency fpadd=2,mul=3,div=5` |
+
+Each run is parsed from the batch output (`parse_output()`: program output,
+registers, FP registers, `fcsr`, `pc`, status and fault message, `instructions
+retired`, memory dumps) and then:
+
+1. checked against the annotations (`check_expectations()`);
+2. compared with the first run on everything in `RunResult.state()`. All
+   integer and FP registers (except `@varies`), `fcsr`, `pc`, status, fault
+   message, output, retired-instruction count and dumped memory must be
+   identical. Cycle counts are not compared.
+
+The odd latencies matter: they change which instructions overlap, so a
+forwarding or WAW bug that the default latencies hide shows up there.
+
+```
+$ python3 tests/run_tests.py -k branches --quick -v
+PASS tests/sample2_mem_and_branches.s
+PASS tests/programs/branches/early_exit.s
+...
+7/7 programs passed under 3 configurations each
+```
+
+## `check_rars.py`
+
+Runs each `@rars yes` program in RARS (`java -jar rars1_6.jar nc me sm ...`)
+and compares the registers named in `@expect`/`@expect-freg`, `fflags`, the
+output and the status. It makes the expectations trustworthy without trusting
+this simulator. `@rars no` programs are skipped: they use this simulator's own
+features (the handout syntax, misaligned access, faults) or cover a case where
+RARS 1.6 breaks the spec (the table in 05-floating-point.md). Set `RARS_JAR`
+if the jar is not at `~/opt/rars/rars1_6.jar`; without Java it skips.
+
+## `fuzz.py`
+
+Each program comes from a seed and an index, so any failure can be rerun
+exactly. The generator writes:
+
+* a data buffer of random words and special FP bit patterns (NaNs, infinities,
+  zeros, subnormals, large values);
+* about 100 random items: ALU and M instructions, aligned loads and stores
+  into the buffer, FP arithmetic and conversions with random rounding modes,
+  CSR accesses, forward branches and small (nested) loops. Sources are
+  biased towards recent destinations, so dependences (and hazards) are
+  frequent;
+* an epilogue that reads `fcsr`, folds the buffer into a checksum register
+  and exits.
+
+It runs RARS and all 13 configurations (single plus 2 hazard units x 6
+predictors), then compares:
+
+* RARS vs each configuration: integer registers except the layout-dependent
+  ones (`ra`, `sp`, `gp`, `tp`, the buffer pointer), all FP registers, `fcsr`,
+  output;
+* each configuration vs the single-cycle model: everything, including `pc`,
+  status and retired instructions.
+
+While RARS is the reference, the generator avoids the places where RARS 1.6
+deviates from the spec (listed in the script's docstring). `--no-rars` lifts
+those limits and adds calls, the stack and misaligned accesses.
+
+```
+$ python3 tests/fuzz.py --count 8 --seed 7
+fuzz: 8 programs x 13 configs vs RARS + single-cycle, seed 7 (indices 0-7): 0 failing, 4.0s
+```
+
+| Option | Meaning |
+|--------|---------|
+| `--count N`, `--seed S`, `--start I` | which programs (default 50, random seed) |
+| `--emit` | print the program for `--seed`/`--start` and stop |
+| `--no-rars` | compare the configurations only, with the wider generator |
+| `--configs quick` | only `single`, forwarding/2bit and naive/static-nt |
+| `--keep DIR` | where failing programs and diffs go (default `tests/fuzz_failures/`) |
+| `--strict` | count differences only in the OF/UF flags (known RARS quirks) as failures |
+
+## Adding a test
+
+1. Write `tests/programs/<category>/<name>.s`. Start with a comment saying
+   what it tests and why the expected values are what they are.
+2. End it with `li a7, 10` and `ecall` (unless it tests a fault).
+3. Add `@expect` lines for values that do not depend on addresses. If RARS
+   can run it, run `python3 tests/check_rars.py tests/programs/<category>/<name>.s`;
+   otherwise mark it `@rars no` and work the values out by hand.
+4. `python3 tests/run_tests.py tests/programs/<category>/<name>.s -v`.
+
+## Likely viva questions
+
+* **How do you know the pipeline is correct?** It must reach the single-cycle
+  model's exact final state on every program, under 14 pipeline
+  configurations, including odd latencies, plus thousands of random
+  programs. The single-cycle model is itself checked against RARS.
+* **Why compare against RARS at all?** Two simulators that share code could
+  share a bug. RARS is independent: the expectations were checked against
+  it, and the fuzzer compares with it directly.
+* **Why not compare cycle counts?** They depend on design choices (where
+  branches resolve, unit latencies) with no single right answer. Only the
+  architectural state has one.
+* **What is `@varies` for?** `rdcycle` reads the cycle counter, which differs
+  between models by design.
+
+## Likely code changes
+
+| Change | Where |
+|--------|-------|
+| add a configuration to every test run | `CONFIGS` in `tests/run_tests.py` |
+| a new annotation | `parse_annotations()` in `tests/annotations.py`, then use it in `run_tests.py` and `check_rars.py` |
+| fuzz a new instruction | the instruction generators in `tests/fuzz.py` (check RARS models it correctly first) |

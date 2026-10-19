@@ -183,6 +183,9 @@ int main(int argc, char** argv) {
         if (o.opts.diagram) pipeline_enable_diagram(m.pipeline);
     }
 
+    if (o.opts.diagram && o.model != MODEL_PIPELINE) {
+        fprintf(stderr, "warning: --diagram needs the pipeline model\n");
+    }
     if (o.batch) {
         run_batch(&m, &o.opts);
     } else {

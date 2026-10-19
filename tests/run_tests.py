@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Regression suite for the simulator.
 
-Every program under tests/programs/ (and the handout samples in tests/) is run
+Every program under tests/programs/ (plus the handout samples in tests/ and the
+examples in docs/examples/) is run
 in batch mode under every execution model:
 
   * the single-cycle model (the reference),
@@ -202,7 +203,12 @@ def discover(paths: list[str]) -> list[Path]:
         for p in (Path(x).resolve() for x in paths):
             found += sorted(p.rglob("*.s")) if p.is_dir() else [p]
         return found
-    return sorted(TESTS_DIR.glob("*.s")) + sorted(PROGRAMS_DIR.rglob("*.s"))
+    examples = TESTS_DIR.parent / "docs" / "examples"
+    return (
+        sorted(TESTS_DIR.glob("*.s"))
+        + sorted(PROGRAMS_DIR.rglob("*.s"))
+        + sorted(examples.glob("*.s"))
+    )
 
 
 def main() -> int:

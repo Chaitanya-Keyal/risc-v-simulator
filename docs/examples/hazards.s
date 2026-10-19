@@ -1,0 +1,26 @@
+# Every kind of pipeline hazard in one program. Run it with
+#   ./rvsim docs/examples/hazards.s --batch --trace
+# and compare --hazard naive with the default (forwarding).
+#
+# @expect t1=7 t2=14 t3=15 t4=0
+# @expect-freg ft0=14.0 ft1=15.0 ft2=0x3f6eeeef ft3=0x3feeeeef
+# @expect-fflags 0x01
+.data
+val: .word 7
+
+.text
+main:
+    la   t0, val
+    lw   t1, 0(t0)        # load ...
+    add  t2, t1, t1       # ... used at once: load-use stall
+    addi t3, t2, 1        # RAW on t2: forwarded from EX/MEM
+    li   t4, 3
+loop:
+    addi t4, t4, -1
+    bnez t4, loop         # control hazard: mispredicted on entry and exit
+    fcvt.s.w ft0, t2      # fpadd unit, 4 cycles
+    fcvt.s.w ft1, t3
+    fdiv.s ft2, ft0, ft1  # waits for both conversions; div unit, 25 cycles
+    fadd.s ft3, ft2, ft2  # RAW on a unit result: waits for the divide
+    li   a7, 10
+    ecall                 # serializing: waits until the units are empty
