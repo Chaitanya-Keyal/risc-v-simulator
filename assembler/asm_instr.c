@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -200,7 +201,36 @@ static int csr_operand(Assembler* as, const char* text, int32_t* out) {
     return ASM_OK;
 }
 
-/* Splits pc-relative distance `delta` for auipc (hi) + a 12-bit lo part. */
+/* True if an expression names a symbol. Without one its value, and so
+ * the size of what it decides, is the same in both passes. */
+static bool names_symbol(const char* p) {
+    while (*p) {
+        if (*p == '\'') { /* a character literal such as 'a' or '\n' */
+            p++;
+            if (*p == '\\' && p[1]) p++;
+            if (*p) p++;
+            while (*p && *p != '\'') p++;
+            if (*p) p++;
+        } else if (isdigit((unsigned char)*p)) {
+            while (asm_symbol_char(*p)) p++; /* 42, 0x1f, 0b101 */
+        } else if (asm_symbol_start(*p)) {
+            return true;
+        } else if (strncmp(p, "%hi(", 4) == 0 || strncmp(p, "%lo(", 4) == 0) {
+            p += 4;
+        } else {
+            p++;
+        }
+    }
+    return false;
+}
+
+/* as a 32-bit value, so 0xfffff800 is -2048 */
+static bool fits_12_bits(int64_t v) {
+    return (int32_t)v >= -2048 && (int32_t)v <= 2047;
+}
+
+/* Splits pc-relative distance `delta` for auipc (hi) + a 12-bit lo part
+ * (or an absolute address for lui + lo, the same arithmetic). */
 static void split_pcrel(int32_t delta, int32_t* hi, int32_t* lo) {
     uint32_t upper = (((uint32_t)delta + 0x800) >> 12) & 0xFFFFF;
     *hi = (int32_t)upper;
@@ -215,16 +245,51 @@ static int pcrel_distance(Assembler* as, const char* text, int32_t* delta) {
     return ASM_OK;
 }
 
-/* "auipc tmp, %pcrel_hi(sym)" followed by the load/store `h` addressing
- * %pcrel_lo(sym)(tmp): reaches any address with two instructions. */
+/* The load/store `h` of the address `sym` through register tmp, in two
+ * instructions as RARS expands it: "auipc tmp, %pcrel_hi(sym)" and h with
+ * %pcrel_lo(sym)(tmp) for a label, "lui tmp, %hi(sym)" and h with
+ * %lo(sym)(tmp) for a number. Either reaches any address. */
 static int symbol_access(Assembler* as, const InstructionHandler* h,
                          uint32_t data_reg, uint32_t tmp, const char* sym) {
-    int32_t delta, hi, lo;
-    TRY(pcrel_distance(as, sym, &delta));
-    split_pcrel(delta, &hi, &lo);
-    TRY(emit_named(as, "auipc", fields(tmp, 0, 0, hi)));
+    ExprValue v;
+    int32_t hi, lo;
+    TRY(asm_eval(as, sym, &v));
+    if (v.uses_label) {
+        split_pcrel((int32_t)((uint32_t)v.value - as->addr), &hi, &lo);
+        TRY(emit_named(as, "auipc", fields(tmp, 0, 0, hi)));
+    } else {
+        split_pcrel((int32_t)v.value, &hi, &lo);
+        TRY(emit_named(as, "lui", fields(tmp, 0, 0, hi)));
+    }
     if (h->mem == MEM_STORE) return emit(as, h, fields(0, tmp, data_reg, lo));
     return emit(as, h, fields(data_reg, tmp, 0, lo));
+}
+
+/* "lw rd, addr" / "sw rs2, addr" without a base register. A constant
+ * address in -2048..2047 is an offset from x0: one instruction (RARS's
+ * "lw t1, -100"). An integer load of any other address goes through rd in
+ * two (symbol_access); so does any address naming a symbol, which keeps the
+ * size a function of the text alone, the same in both passes. Stores and FP
+ * loads have no register to spare: one instruction or an error (for a
+ * label raised in pass 2, as pass 1 cannot tell a label from a constant
+ * defined further down). */
+static int absolute_access(Assembler* as, const InstructionHandler* h,
+                           uint32_t reg, const char* text, const char* syntax) {
+    bool through_rd = h->mem == MEM_LOAD && h->rd_class == REG_INT;
+    if (through_rd && names_symbol(text)) {
+        return symbol_access(as, h, reg, reg, text);
+    }
+    ExprValue v;
+    TRY(asm_eval(as, text, &v));
+    if (v.uses_label || !fits_12_bits(v.value)) {
+        if (through_rd) return symbol_access(as, h, reg, reg, text);
+        if (as->pass == 2 || !v.uses_label) {
+            return asm_error(as, ASM_ERR_SYNTAX, "expected '%s'", syntax);
+        }
+    }
+    int32_t addr = (int32_t)v.value;
+    if (h->mem == MEM_STORE) return emit(as, h, fields(0, 0, reg, addr));
+    return emit(as, h, fields(reg, 0, 0, addr));
 }
 
 /* "rs" or "offset(rs)": the target of jalr and jr with one operand */
@@ -283,9 +348,8 @@ static int real_instruction(Assembler* as, const InstructionHandler* h,
                 TRY(asm_parse_register(as, op[0], h->rd_class, &f.rd));
                 TRY(asm_parse_mem_operand(as, op[1], &f.imm, &f.rs1, &is_mem));
                 if (is_mem) return emit(as, h, f);
-                if (h->rd_class == REG_INT) { /* lw rd, symbol */
-                    return symbol_access(as, h, f.rd, f.rd, op[1]);
-                }
+                /* lw rd, symbol / lw rd, address / flw fd, address */
+                return absolute_access(as, h, f.rd, op[1], "rd, offset(rs1)");
             } else if (n == 3) { /* flw fd, symbol, tmp */
                 TRY(asm_parse_register(as, op[0], h->rd_class, &f.rd));
                 uint32_t tmp;
@@ -299,6 +363,8 @@ static int real_instruction(Assembler* as, const InstructionHandler* h,
                 TRY(asm_parse_register(as, op[0], h->rs2_class, &f.rs2));
                 TRY(asm_parse_mem_operand(as, op[1], &f.imm, &f.rs1, &is_mem));
                 if (is_mem) return emit(as, h, f);
+                /* sw rs2, address */
+                return absolute_access(as, h, f.rs2, op[1], "rs2, offset(rs1)");
             } else if (n == 3) { /* sw rs2, symbol, tmp */
                 TRY(asm_parse_register(as, op[0], h->rs2_class, &f.rs2));
                 uint32_t tmp;
