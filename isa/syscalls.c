@@ -175,9 +175,11 @@ void syscall_ecall(CPUState* cpu, Memory* mem, DecodedInstr* instr) {
         case 11: /* print char */
             putchar((int)(a0 & 0xFF));
             break;
-        case 12: { /* read char */
-            int c = getchar();
-            cpu_write_reg(cpu, REG_A0, c == EOF ? 0xFFFFFFFFu : (uint32_t)c);
+        case 12: { /* read char: the first of a line, '\n' if it is empty */
+            line = read_line(&len);
+            uint32_t c = len ? (uint8_t)line[0] : '\n';
+            cpu_write_reg(cpu, REG_A0, line ? c : 0xFFFFFFFFu);
+            free(line);
             break;
         }
         case 34: /* print int in hex */
