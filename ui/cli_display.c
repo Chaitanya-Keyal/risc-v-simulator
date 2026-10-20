@@ -108,9 +108,12 @@ static void print_stats(const Machine* m) {
     printf(
         "--------------------------- single-cycle "
         "--------------------------\n");
-    printf("instructions retired = %llu   cycles = %llu   CPI = 1.000\n",
-           (unsigned long long)m->cpu->instret,
-           (unsigned long long)m->cpu->cycle_count);
+    /* not always 1: a faulting instruction uses a cycle but does not retire */
+    const CPUState* cpu = m->cpu;
+    double cpi = cpu->instret ? (double)cpu->cycle_count / cpu->instret : 0;
+    printf("instructions retired = %llu   cycles = %llu   CPI = %.3f\n",
+           (unsigned long long)cpu->instret,
+           (unsigned long long)cpu->cycle_count, cpi);
 }
 
 /* single-cycle trace: the instruction about to execute */

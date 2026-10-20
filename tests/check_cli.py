@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Command-line checks that a test program cannot express.
+
+  * the statistics' CPI is cycles / instructions retired in both models, also
+    after a fault (a faulting instruction uses a cycle but does not retire),
+    and 0 before anything has retired.
+
+Usage: python3 tests/check_cli.py
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+
+from run_tests import ROOT, RVSIM
+
+MODELS = (["--model", "single"], ["--model", "pipeline"])
+STATS_LINE = re.compile(r"instructions retired = (\d+)   cycles = (\d+)   CPI = (\S+)")
+# a normal exit, and faults in a load and in a CSR access
+CPI_PROGRAMS = [
+    "tests/sample1_sum_loop.s",
+    "tests/programs/errors/load_out_of_range.s",
+    "tests/programs/errors/csr_write_readonly.s",
+]
+
+
+def rvsim(*args: str, commands: str = "") -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(RVSIM), *args], input=commands, capture_output=True, text=True, timeout=60
+    )
+
+
+def cpi_problem(out: str) -> str | None:
+    """What is wrong with the statistics line's CPI, if anything."""
+    m = STATS_LINE.search(out)
+    if not m:
+        return "no statistics line"
+    retired, cycles = int(m.group(1)), int(m.group(2))
+    want = f"{cycles / retired:.3f}" if retired else "0.000"
+    return None if m.group(3) == want else f"{m.group(0)!r}: CPI should be {want}"
+
+
+def check_cpi() -> list[str]:
+    """CPI = cycles / instructions retired, in both models."""
+    problems = []
+    for program in CPI_PROGRAMS:
+        for model in MODELS:
+            out = rvsim(str(ROOT / program), "--batch", "--stats", *model).stdout
+            if problem := cpi_problem(out):
+                problems.append(f"{program} {model[1]}: {problem}")
+    for model in MODELS:  # the debugger's 'stats' before the first step
+        out = rvsim(str(ROOT / CPI_PROGRAMS[0]), *model, commands="stats\nquit\n").stdout
+        if problem := cpi_problem(out):
+            problems.append(f"'stats' at cycle 0 {model[1]}: {problem}")
+    return problems
+
+
+CHECKS = [check_cpi]
+
+
+def main() -> int:
+    if not RVSIM.exists():
+        print(f"{RVSIM} not found: run make first", file=sys.stderr)
+        return 2
+    failed = 0
+    for check in CHECKS:
+        problems = check()
+        if problems:
+            failed += 1
+            print(f"FAIL {check.__name__}")
+            for line in problems:
+                print(f"     {line}")
+    print(f"{len(CHECKS) - failed}/{len(CHECKS)} command-line checks passed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
