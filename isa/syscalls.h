@@ -15,6 +15,7 @@
  *    9 sbrk (a0 bytes) -> a0   63 read(fd, buf, len), 64 write(fd, buf, len)
  *                              93 exit with code a0
  *
+ * Reads 5, 6, 8 and 12 each take one whole line of stdin, as in RARS.
  * Anything else prints a warning on stderr and is ignored. */
 void syscall_ecall(CPUState* cpu, Memory* mem, DecodedInstr* instr);
 

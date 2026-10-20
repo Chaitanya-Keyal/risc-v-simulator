@@ -59,21 +59,34 @@ static void print_string(CPUState* cpu, const Memory* mem, uint32_t addr) {
     }
 }
 
-/* Reads at most n - 1 characters (keeping the newline, like fgets) into
- * memory at addr and NUL-terminates them. */
-static void read_string(CPUState* cpu, Memory* mem, uint32_t addr, int32_t n) {
-    if (n < 1) return;
-    char buf[4096];
-    if (n > (int32_t)sizeof(buf)) n = (int32_t)sizeof(buf);
-    if (!fgets(buf, n, stdin)) buf[0] = '\0';
-    size_t len = strlen(buf);
-    for (size_t i = 0; i <= len; i++) {
-        if (memory_write_byte(mem, addr + (uint32_t)i, (uint8_t)buf[i]) !=
-            MEM_OK) {
-            memory_fault(cpu, addr + (uint32_t)i);
-            return;
-        }
+/* Stores one byte for a syscall. Returns false (after raising the memory
+ * fault) if addr is not mapped. */
+static bool store_byte(CPUState* cpu, Memory* mem, uint32_t addr, uint8_t c) {
+    if (memory_write_byte(mem, addr, c) == MEM_OK) return true;
+    memory_fault(cpu, addr);
+    return false;
+}
+
+/* Reads one line into memory at addr the way RARS does: with max = size - 1
+ * (as a 32-bit int), the first max characters of the line (the rest is
+ * discarded), then a newline if the line was shorter, then a NUL. If max < 0
+ * a line is still consumed but nothing is stored, not even the NUL. The end
+ * of input reads as an empty line. */
+static void read_string(CPUState* cpu, Memory* mem, uint32_t addr,
+                        uint32_t size) {
+    int32_t max = (int32_t)(size - 1);
+    bool add_nul = max >= 0;
+    if (max < 0) max = 0;
+    size_t len;
+    char* line = read_line(&len);
+    size_t count = len < (size_t)max ? len : (size_t)max;
+    bool ok = true;
+    for (size_t i = 0; ok && i < count; i++) {
+        ok = store_byte(cpu, mem, addr++, (uint8_t)line[i]);
     }
+    if (ok && count < (size_t)max) ok = store_byte(cpu, mem, addr++, '\n');
+    if (ok && add_nul) store_byte(cpu, mem, addr, '\0');
+    free(line);
 }
 
 /* write(fd, buf, len): fd 1 is stdout, fd 2 stderr. Returns len or -1. */
@@ -163,7 +176,7 @@ void syscall_ecall(CPUState* cpu, Memory* mem, DecodedInstr* instr) {
             break;
         }
         case 8: /* read string into a0, at most a1 - 1 characters */
-            read_string(cpu, mem, a0, (int32_t)a1);
+            read_string(cpu, mem, a0, a1);
             break;
         case 9: /* sbrk */
             sbrk(cpu, mem, (int32_t)a0);
