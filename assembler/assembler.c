@@ -381,7 +381,7 @@ static int d_align(Assembler* as, const char* name, char** op, int n) {
     return align_to(as, (uint32_t)value, (uint8_t)fill);
 }
 
-/* .equ/.set/.eqv name, value */
+/* .equ/.set name, value */
 static int d_equ(Assembler* as, const char* name, char** op, int n) {
     if (n != 2) {
         return asm_error(as, ASM_ERR_SYNTAX, "expected '%s name, value'", name);
@@ -413,7 +413,6 @@ static const struct {
     {".string", d_string},   {".space", d_space},      {".zero", d_space},
     {".skip", d_space},      {".align", d_align},      {".balign", d_align},
     {".p2align", d_align},   {".equ", d_equ},          {".set", d_equ},
-    {".eqv", d_equ},
 };
 
 static int directive(Assembler* as, const char* name, char** op, int n) {
@@ -425,6 +424,136 @@ static int directive(Assembler* as, const char* name, char** op, int n) {
     if (strncmp(name, ".cfi_", 5) == 0) return ASM_OK; /* compiler output */
     return asm_error(as, ASM_ERR_UNKNOWN_MNEMONIC,
                      "unknown instruction or directive '%s'", name);
+}
+
+/* ------------------------------------------------------------------ */
+/* .eqv text substitution                                             */
+/* ------------------------------------------------------------------ */
+/* RARS's .eqv works like #define: in every later line, each word that is
+ * an .eqv name is replaced by its text, outside string and character
+ * literals (comments are gone by then). The replacement is scanned again,
+ * so a text may use other names. */
+
+/* The next identifier at or after p outside string and character
+ * literals, or NULL; *end is set just past it. Numbers (0x1f) and
+ * operators (%hi) are skipped whole, so no name is found inside them. */
+static char* next_word(char* p, char** end) {
+    char quote = 0;
+    while (*p) {
+        char c = *p;
+        if (quote) {
+            if (c == '\\' && p[1]) {
+                p++;
+            } else if (c == quote) {
+                quote = 0;
+            }
+            p++;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+            p++;
+        } else if (asm_symbol_char(c) || c == '%') {
+            char* start = p++;
+            while (asm_symbol_char(*p)) p++;
+            if (asm_symbol_start(c)) {
+                *end = p;
+                return start;
+            }
+        } else {
+            p++;
+        }
+    }
+    return NULL;
+}
+
+static Eqv* find_eqv(Assembler* as, const char* name, size_t len) {
+    for (int i = 0; i < as->neqvs; i++) {
+        Eqv* q = &as->eqvs[i];
+        if (strncmp(q->name, name, len) == 0 && q->name[len] == '\0') return q;
+    }
+    return NULL;
+}
+
+static void clear_eqvs(Assembler* as) {
+    for (int i = 0; i < as->neqvs; i++) free(as->eqvs[i].text);
+    as->neqvs = 0;
+}
+
+/* Expands the .eqv names in a line held in a MAX_LINE_LEN buffer. More
+ * expansions than the line has room for characters means that names refer
+ * to each other in a loop (.eqv A B, .eqv B A). */
+static int expand_eqvs(Assembler* as, char* line) {
+    int expansions = 0;
+    char *p = line, *end;
+    while (as->neqvs > 0 && (p = next_word(p, &end))) {
+        Eqv* q = find_eqv(as, p, (size_t)(end - p));
+        if (!q) {
+            p = end;
+            continue;
+        }
+        if (++expansions > MAX_LINE_LEN) {
+            return asm_error(as, ASM_ERR_SYNTAX,
+                             "too many .eqv substitutions (does '%s' refer "
+                             "to itself?)",
+                             q->name);
+        }
+        size_t len = strlen(q->text), rest = strlen(end);
+        if ((size_t)(p - line) + len + rest >= MAX_LINE_LEN) {
+            return asm_error(as, ASM_ERR_SYNTAX,
+                             "line longer than %d characters after .eqv "
+                             "substitution",
+                             MAX_LINE_LEN - 2);
+        }
+        memmove(p + len, end, rest + 1);
+        memcpy(p, q->text, len); /* and scan the text itself next */
+    }
+    return ASM_OK;
+}
+
+/* .eqv NAME[,] TEXT: NAME stands for TEXT (the rest of the line) from the
+ * next line on. A redefinition must have the same text. */
+static int d_eqv(Assembler* as, char* rest) {
+    char* name = asm_trim(rest);
+    char* p = name;
+    if (asm_symbol_start(*p)) {
+        while (asm_symbol_char(*p)) p++;
+    }
+    char* text = p;
+    while (isspace((unsigned char)*text)) text++;
+    if (*text == ',') text++;
+    text = asm_trim(text);
+    if (p == name || (*p && *p != ',' && !isspace((unsigned char)*p)) ||
+        *text == '\0') {
+        return asm_error(as, ASM_ERR_SYNTAX, "expected '.eqv name[,] text'");
+    }
+    *p = '\0';
+    if (strlen(name) >= sizeof(as->eqvs[0].name)) {
+        return asm_error(as, ASM_ERR_SYNTAX, "symbol name too long: '%s'",
+                         name);
+    }
+    for (char *w = text, *end; (w = next_word(w, &end)); w = end) {
+        if (strncmp(name, w, (size_t)(end - w)) == 0 && name[end - w] == '\0') {
+            return asm_error(as, ASM_ERR_SYNTAX,
+                             ".eqv '%s' cannot refer to itself", name);
+        }
+    }
+    Eqv* q = find_eqv(as, name, strlen(name));
+    if (q) {
+        if (strcmp(q->text, text) == 0) return ASM_OK;
+        return asm_error(as, ASM_ERR_DUPLICATE_SYMBOL,
+                         "'%s' is already defined by .eqv as '%s'", name,
+                         q->text);
+    }
+    if (as->neqvs == as->eqv_capacity) {
+        as->eqv_capacity = as->eqv_capacity ? as->eqv_capacity * 2 : 16;
+        as->eqvs =
+            realloc(as->eqvs, (size_t)as->eqv_capacity * sizeof(*as->eqvs));
+    }
+    q = &as->eqvs[as->neqvs++];
+    snprintf(q->name, sizeof(q->name), "%s", name);
+    size_t len = strlen(text);
+    q->text = malloc(len + 1);
+    memcpy(q->text, text, len + 1);
+    return ASM_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -458,13 +587,28 @@ static int take_labels(Assembler* as, char** line) {
     return ASM_OK;
 }
 
+/* Is the statement after the line's labels an .eqv directive? */
+static bool is_eqv(char* s) {
+    for (char* colon;; s = colon + 1) {
+        while (isspace((unsigned char)*s)) s++;
+        if (!(colon = label_colon(s))) break;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (tolower((unsigned char)s[i]) != ".eqv"[i]) return false;
+    }
+    return s[4] == '\0' || isspace((unsigned char)s[4]);
+}
+
 static int assemble_line(Assembler* as, const char* source) {
     char buf[MAX_LINE_LEN];
     snprintf(buf, sizeof(buf), "%s", source);
     asm_strip_comment(buf);
+    /* .eqv lines are kept as written, so the name being defined stays */
+    int st = is_eqv(buf) ? ASM_OK : expand_eqvs(as, buf);
+    if (st != ASM_OK) return st;
 
     char* s = buf;
-    int st = take_labels(as, &s);
+    st = take_labels(as, &s);
     if (st != ASM_OK) return st;
     s = asm_trim(s);
     if (*s == '\0') return ASM_OK;
@@ -475,6 +619,8 @@ static int assemble_line(Assembler* as, const char* source) {
         s++;
     }
     if (*s) *s++ = '\0';
+    /* the text of an .eqv is the raw rest of the line, commas included */
+    if (strcmp(mnemonic, ".eqv") == 0) return d_eqv(as, s);
 
     static char* ops[ASM_MAX_OPERANDS];
     int n = asm_split_operands(s, ops, ASM_MAX_OPERANDS);
@@ -504,6 +650,7 @@ AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,
         as.addr = 0;
         as.end = 0;
         as.in_text = true;
+        clear_eqvs(&as); /* each pass defines them again, in source order */
         for (int i = 0; i < nlines && status == ASM_OK; i++) {
             as.lineno = lines[i].lineno;
             status = (AsmStatus)assemble_line(&as, lines[i].text);
@@ -528,5 +675,7 @@ AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,
     for (int i = 0; i < nlines; i++) free(lines[i].text);
     free(lines);
     free(as.symbols);
+    clear_eqvs(&as);
+    free(as.eqvs);
     return status;
 }

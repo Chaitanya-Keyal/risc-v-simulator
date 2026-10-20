@@ -1,7 +1,7 @@
 # Data directives, each read back through its own label:
 #   .word / .half / .byte (with char literals) / .float / .dword / .double
 #   .ascii (no NUL) followed by .asciz (NUL-terminated) / .string / .space
-#   .eqv NAME, value defines an assembly-time constant
+#   .eqv NAME, value puts the value in place of NAME (see eqv.s)
 # Little-endian: the low word of a .dword or .double comes first.
 #
 # @expect s0=1 s1=-2 s2=0x7fffffff s3=0x1234 s4=-1 s5=65 s6=10 s7=-1 s8=127

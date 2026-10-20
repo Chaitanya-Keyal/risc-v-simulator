@@ -19,8 +19,14 @@
 typedef struct {
     char name[64];
     uint32_t value;   /* address of a label, or the value of a constant */
-    bool is_constant; /* defined by .equ/.set/.eqv instead of name: */
+    bool is_constant; /* defined by .equ/.set instead of name: */
 } Symbol;
+
+/* A name defined by .eqv and the text that replaces it */
+typedef struct {
+    char name[64];
+    char* text;
+} Eqv;
 
 typedef struct {
     int pass; /* 1: lay out and record labels, 2: encode and emit */
@@ -35,6 +41,8 @@ typedef struct {
     uint32_t text_start; /* address of the first instruction in .text */
     Symbol* symbols;
     int nsymbols, symbol_capacity;
+    Eqv* eqvs; /* the .eqv names defined so far in this pass */
+    int neqvs, eqv_capacity;
     /* Labels seen since the last byte was emitted. They are bound to the
      * address of the next byte, so a label on its own line followed by an
      * instruction gets the instruction's (aligned) address. */
