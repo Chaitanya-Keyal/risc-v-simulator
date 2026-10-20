@@ -126,9 +126,9 @@ void syscall_ecall(CPUState* cpu, Memory* mem, DecodedInstr* instr) {
         case 4: /* print string */
             print_string(cpu, mem, a0);
             break;
-        case 5: /* read int */
+        case 5: /* read int (decimal; a line without a number reads as 0) */
             read_line(text, sizeof(text));
-            cpu_write_reg(cpu, REG_A0, (uint32_t)strtol(text, NULL, 0));
+            cpu_write_reg(cpu, REG_A0, (uint32_t)strtol(text, NULL, 10));
             break;
         case 6: { /* read float */
             read_line(text, sizeof(text));
