@@ -227,6 +227,16 @@ static int symbol_access(Assembler* as, const InstructionHandler* h,
     return emit(as, h, fields(data_reg, tmp, 0, lo));
 }
 
+/* "rs" or "offset(rs)": the target of jalr and jr with one operand */
+static int jump_base(Assembler* as, const char* text, int32_t* offset,
+                     uint32_t* base) {
+    bool is_mem;
+    *offset = 0;
+    TRY(asm_parse_mem_operand(as, text, offset, base, &is_mem));
+    if (is_mem) return ASM_OK;
+    return asm_parse_register(as, text, REG_INT, base);
+}
+
 /* ------------------------------------------------------------------ */
 /* Registered (real) instructions                                     */
 /* ------------------------------------------------------------------ */
@@ -298,9 +308,9 @@ static int real_instruction(Assembler* as, const InstructionHandler* h,
             return asm_error(as, ASM_ERR_SYNTAX, "expected 'rs2, offset(rs1)'");
 
         case FMT_I_JALR:
-            if (n == 1) { /* jalr rs1  ==  jalr ra, 0(rs1) */
+            if (n == 1) { /* jalr rs1 / jalr offset(rs1): link ra */
                 f.rd = 1;
-                TRY(asm_parse_register(as, op[0], REG_INT, &f.rs1));
+                TRY(jump_base(as, op[0], &f.imm, &f.rs1));
                 return emit(as, h, f);
             }
             if (n == 3) { /* jalr rd, rs1, imm */
@@ -316,9 +326,10 @@ static int real_instruction(Assembler* as, const InstructionHandler* h,
                 return emit(as, h, f);
             }
             TRY(asm_parse_mem_operand(as, op[1], &f.imm, &f.rs1, &is_mem));
-            if (!is_mem) {
-                return asm_error(as, ASM_ERR_SYNTAX,
-                                 "expected 'rd, offset(rs1)'");
+            if (!is_mem) { /* jalr rs1, imm: link ra */
+                f.rs1 = f.rd;
+                f.rd = 1;
+                TRY(value(as, op[1], &f.imm));
             }
             return emit(as, h, f);
 
@@ -439,6 +450,58 @@ static int p_sgtz(Assembler* as, char** op, int n) {
     return pseudo_unary(as, op, n, "slt", "sgtz rd, rs", 1);
 }
 
+/* sgt/sgtu rd, rs, rt -> slt/sltu rd, rt, rs, and fgt.s/fge.s rd, fs, ft
+ * -> flt.s/fle.s rd, ft, fs: the comparison with its sources swapped */
+static int swapped_compare(Assembler* as, char** op, int n, const char* real,
+                           RegClass sources, const char* syntax) {
+    TRY(expect_count(as, n, 3, syntax));
+    uint32_t rd, a, b;
+    TRY(asm_parse_register(as, op[0], REG_INT, &rd));
+    TRY(asm_parse_register(as, op[1], sources, &a));
+    TRY(asm_parse_register(as, op[2], sources, &b));
+    return emit_named(as, real, fields(rd, b, a, 0));
+}
+static int p_sgt(Assembler* as, char** op, int n) {
+    return swapped_compare(as, op, n, "slt", REG_INT, "sgt rd, rs, rt");
+}
+static int p_sgtu(Assembler* as, char** op, int n) {
+    return swapped_compare(as, op, n, "sltu", REG_INT, "sgtu rd, rs, rt");
+}
+static int p_fgt_s(Assembler* as, char** op, int n) {
+    return swapped_compare(as, op, n, "flt.s", REG_FP, "fgt.s rd, fs, ft");
+}
+static int p_fge_s(Assembler* as, char** op, int n) {
+    return swapped_compare(as, op, n, "fle.s", REG_FP, "fge.s rd, fs, ft");
+}
+
+/* sext.b/sext.h/zext.h rd, rs -> slli rd, rs, 32 - bits ; srai/srli rd, rd,
+ * 32 - bits (Zbb has single instructions for these; RV32I needs two) */
+static int extend(Assembler* as, char** op, int n, const char* shift, int bits,
+                  const char* syntax) {
+    TRY(expect_count(as, n, 2, syntax));
+    uint32_t rd, rs;
+    TRY(asm_parse_register(as, op[0], REG_INT, &rd));
+    TRY(asm_parse_register(as, op[1], REG_INT, &rs));
+    TRY(emit_named(as, "slli", fields(rd, rs, 0, 32 - bits)));
+    return emit_named(as, shift, fields(rd, rd, 0, 32 - bits));
+}
+static int p_sext_b(Assembler* as, char** op, int n) {
+    return extend(as, op, n, "srai", 8, "sext.b rd, rs");
+}
+static int p_sext_h(Assembler* as, char** op, int n) {
+    return extend(as, op, n, "srai", 16, "sext.h rd, rs");
+}
+static int p_zext_h(Assembler* as, char** op, int n) {
+    return extend(as, op, n, "srli", 16, "zext.h rd, rs");
+}
+static int p_zext_b(Assembler* as, char** op, int n) {
+    TRY(expect_count(as, n, 2, "zext.b rd, rs"));
+    uint32_t rd, rs;
+    TRY(asm_parse_register(as, op[0], REG_INT, &rd));
+    TRY(asm_parse_register(as, op[1], REG_INT, &rs));
+    return emit_named(as, "andi", fields(rd, rs, 0, 0xFF));
+}
+
 /* li rd, value  ->  lui rd, upper ; addi rd, rd, lower  (value may also
  * be a label: it then loads that label's absolute address) */
 static int p_li(Assembler* as, char** op, int n) {
@@ -475,6 +538,9 @@ static int jump_to(Assembler* as, char** op, int n, uint32_t link,
 static int p_j(Assembler* as, char** op, int n) {
     return jump_to(as, op, n, 0, "j label");
 }
+static int p_b(Assembler* as, char** op, int n) { /* RARS's name for j */
+    return jump_to(as, op, n, 0, "b label");
+}
 /* call/tail use a single jal: the whole 1 MB address space is reachable */
 static int p_call(Assembler* as, char** op, int n) {
     return jump_to(as, op, n, 1, "call label");
@@ -482,11 +548,18 @@ static int p_call(Assembler* as, char** op, int n) {
 static int p_tail(Assembler* as, char** op, int n) {
     return jump_to(as, op, n, 0, "tail label");
 }
+/* jr rs / jr offset(rs) / jr rs, imm  ->  jalr x0, offset(rs) */
 static int p_jr(Assembler* as, char** op, int n) {
-    TRY(expect_count(as, n, 1, "jr rs"));
     uint32_t rs;
-    TRY(asm_parse_register(as, op[0], REG_INT, &rs));
-    return emit_named(as, "jalr", fields(0, rs, 0, 0));
+    int32_t off;
+    if (n == 1) {
+        TRY(jump_base(as, op[0], &off, &rs));
+    } else {
+        TRY(expect_count(as, n, 2, "jr rs[, imm]"));
+        TRY(asm_parse_register(as, op[0], REG_INT, &rs));
+        TRY(value(as, op[1], &off));
+    }
+    return emit_named(as, "jalr", fields(0, rs, 0, off));
 }
 static int p_ret(Assembler* as, char** op, int n) {
     (void)op;
@@ -647,6 +720,9 @@ static int p_rdinstreth(Assembler* as, char** op, int n) {
 static int p_frcsr(Assembler* as, char** op, int n) {
     return read_csr(as, op, n, CSR_FCSR, "frcsr rd");
 }
+static int p_frsr(Assembler* as, char** op, int n) { /* older frcsr */
+    return read_csr(as, op, n, CSR_FCSR, "frsr rd");
+}
 static int p_frrm(Assembler* as, char** op, int n) {
     return read_csr(as, op, n, CSR_FRM, "frrm rd");
 }
@@ -674,6 +750,9 @@ static int swap_csr(Assembler* as, char** op, int n, int32_t csr,
 static int p_fscsr(Assembler* as, char** op, int n) {
     return swap_csr(as, op, n, CSR_FCSR, false, "fscsr [rd,] rs");
 }
+static int p_fssr(Assembler* as, char** op, int n) { /* older fscsr */
+    return swap_csr(as, op, n, CSR_FCSR, false, "fssr [rd,] rs");
+}
 static int p_fsrm(Assembler* as, char** op, int n) {
     return swap_csr(as, op, n, CSR_FRM, false, "fsrm [rd,] rs");
 }
@@ -685,6 +764,14 @@ static int p_fsrmi(Assembler* as, char** op, int n) {
 }
 static int p_fsflagsi(Assembler* as, char** op, int n) {
     return swap_csr(as, op, n, CSR_FFLAGS, true, "fsflagsi [rd,] uimm");
+}
+
+/* unimp -> csrrw x0, cycle, x0 (0xc0001073, as the GNU assembler encodes
+ * it): a write to a read-only CSR, so it is an illegal instruction */
+static int p_unimp(Assembler* as, char** op, int n) {
+    (void)op;
+    TRY(expect_count(as, n, 0, "unimp"));
+    return csr_insn(as, "csrrw", 0, 0xC00, 0);
 }
 
 typedef struct {
@@ -701,10 +788,17 @@ static const Pseudo pseudos[] = {
     {"snez", p_snez},
     {"sltz", p_sltz},
     {"sgtz", p_sgtz},
+    {"sgt", p_sgt},
+    {"sgtu", p_sgtu},
+    {"sext.b", p_sext_b},
+    {"sext.h", p_sext_h},
+    {"zext.b", p_zext_b},
+    {"zext.h", p_zext_h},
     {"li", p_li},
     {"lla", p_la}, /* "load local address": the same expansion as la */
     {"la", p_la},
     {"j", p_j},
+    {"b", p_b},
     {"jr", p_jr},
     {"ret", p_ret},
     {"call", p_call},
@@ -722,6 +816,8 @@ static const Pseudo pseudos[] = {
     {"fmv.s", p_fmv_s},
     {"fabs.s", p_fabs_s},
     {"fneg.s", p_fneg_s},
+    {"fgt.s", p_fgt_s},
+    {"fge.s", p_fge_s},
     {"csrr", p_csrr},
     {"csrw", p_csrw},
     {"csrs", p_csrs},
@@ -736,13 +832,16 @@ static const Pseudo pseudos[] = {
     {"rdtimeh", p_rdtimeh},
     {"rdinstreth", p_rdinstreth},
     {"frcsr", p_frcsr},
+    {"frsr", p_frsr},
     {"frrm", p_frrm},
     {"frflags", p_frflags},
     {"fscsr", p_fscsr},
+    {"fssr", p_fssr},
     {"fsrm", p_fsrm},
     {"fsflags", p_fsflags},
     {"fsrmi", p_fsrmi},
     {"fsflagsi", p_fsflagsi},
+    {"unimp", p_unimp},
 };
 
 int asm_instruction(Assembler* as, const char* mnemonic, char** ops, int n) {
