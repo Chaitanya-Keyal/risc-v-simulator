@@ -1,6 +1,7 @@
 # Instruction words of fence, fence.i, fence.tso, unimp, both orders of
-# csrw, and the jump and absolute-load forms, read back with lw from the
-# (never executed) block at `words`.
+# csrw, and the jump and load forms, read back with lw from the (never
+# executed) block at `words`. A load from a label stays pc-relative
+# (auipc), a load from a number uses x0 or lui.
 #
 # fence pred, succ puts pred in imm[7:4] and succ in imm[3:0] (bits 27:24
 # and 23:20 of the word); each is a number 0..15 (RARS) or some of the
@@ -11,13 +12,14 @@
 # RARS refuses to read its text segment, and the GNU forms are not RARS
 # syntax, hence @rars no. (Run with smc, RARS gives the same words for the
 # forms it has: fence 1, 1, fence.i, csrw t0, frm, lw t1, -100, jr/jalr
-# t0, -100 and b.)
+# t0, -100, b and lw t2, self.)
 #
 # @expect s0=0x0ff0000f s1=0x0110000f s2=0x0330000f s3=0x0ff0000f
 # @expect s4=0x0210000f s5=0x0000000f s6=0x0100000f s7=0x0cf0000f
 # @expect s8=0x0850000f s9=0x0000100f s10=0x8330000f s11=0xc0001073
 # @expect a0=0x00229073 a1=0x00229073 a2=0xf9c02303 a3=0xf9c28067
 # @expect a4=0xf9c280e7 a5=0x00428067 a6=0x004280e7 t1=0x0000006f
+# @expect t3=0x00000397 t4=0xffc3a383
 # @rars no
 
     .text
@@ -43,6 +45,8 @@ main:
     lw   a5, 68(t0)
     lw   a6, 72(t0)
     lw   t1, 76(t0)
+    lw   t3, 80(t0)
+    lw   t4, 84(t0)
 
     li   a7, 10
     ecall
@@ -69,3 +73,4 @@ words:
     jalr 4(t0)              # GNU: jalr ra, 4(t0)
 self:
     b    self               # jal x0, 0
+    lw   t2, self           # auipc t2, 0 ; lw t2, -4(t2)

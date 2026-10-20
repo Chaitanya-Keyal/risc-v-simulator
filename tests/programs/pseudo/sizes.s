@@ -3,11 +3,16 @@
 # (never executed) block below. 4 bytes: sgt, sgtu, zext.b, b, jr/jalr rs,
 # imm, fgt.s, fge.s, frsr, fssr, csrw/csrs/csrc rs, csr, fence 1, 1, and a
 # load or store at a 12-bit address. 8 bytes: sext.b, sext.h, zext.h, and
-# an access to any other address or through a temporary register.
+# an access to any other address or through a temporary register. An
+# address is 12-bit if it is in -2048..2047 as a 32-bit value: 0xfffff800
+# (-2048) and 'a' (97) are, 2048, 0x800 and -2049 are not. A store or an
+# FP access at an address named by a constant is one instruction too.
 #
 # @expect s0=4 s1=4 s2=8 s3=8 s4=4 s5=8 s6=4 s7=8 s8=8 s9=4 s10=8 s11=8
-# @expect a0=12 a1=24 a2=12 a3=16
+# @expect a0=12 a1=24 a2=12 a3=16 a4=32 a5=24
 # @rars yes
+
+    .eqv NEAR, -100
 
     .text
 main:
@@ -44,6 +49,10 @@ main:
     sub  a2, t1, t0         # frsr, fssr (both forms)
     la   t0, m16
     sub  a3, t0, t1         # csrw, csrs, csrc in RARS order, csrr
+    la   t1, m17
+    sub  a4, t1, t0         # 2047, -2048, 0xfffff800, 'a', NEAR: 12-bit
+    la   t0, m18
+    sub  a5, t0, t1         # 2048, -2049, 0x800: not 12-bit
 
     li   a7, 10
     ecall
@@ -76,4 +85,15 @@ m15: csrw   t0, frm
      csrs   t0, fflags
      csrc   t0, fflags
      csrr   t0, fcsr
-m16:
+m16: lw     t0, 2047
+     lw     t0, -2048
+     lw     t0, 0xfffff800
+     sw     t0, 0xfffff800
+     lb     t0, 'a'
+     sw     t0, NEAR
+     flw    ft0, NEAR
+     fsw    ft0, NEAR
+m17: lw     t0, 2048
+     lw     t0, -2049
+     lh     t0, 0x800
+m18:
