@@ -216,6 +216,11 @@ static int d_section(Assembler* as, const char* name, char** op, int n) {
         if (n < 1) return asm_error(as, ASM_ERR_SYNTAX, "expected a section");
         section = op[0];
     }
+    /* a label just before a section switch ends what came before it
+     * ("msg_end:" after a string), so it is bound here and not after the
+     * padding that word-aligns the next instruction */
+    int st = asm_bind_labels(as);
+    if (st != ASM_OK) return st;
     as->in_text = strncmp(section, ".text", 5) == 0;
     return ASM_OK;
 }
@@ -382,19 +387,28 @@ static int directive(Assembler* as, const char* name, char** op, int n) {
 /* Lines                                                              */
 /* ------------------------------------------------------------------ */
 
+/* If s starts with a label "name:" (blanks may come before the colon, as
+ * in the handout and RARS), returns the colon, else NULL. */
+static char* label_colon(char* s) {
+    if (!asm_symbol_start(*s)) return NULL;
+    while (asm_symbol_char(*s)) s++;
+    while (*s == ' ' || *s == '\t') s++;
+    return *s == ':' ? s : NULL;
+}
+
 /* Consumes any "name:" label definitions at the start of the line. */
 static int take_labels(Assembler* as, char** line) {
     char* s = *line;
     for (;;) {
         while (isspace((unsigned char)*s)) s++;
+        char* colon = label_colon(s);
+        if (!colon) break;
         char* p = s;
-        if (!asm_symbol_start(*p)) break;
         while (asm_symbol_char(*p)) p++;
-        if (*p != ':') break;
         *p = '\0';
         int st = define_symbol(as, s, as->addr, false);
         if (st != ASM_OK) return st;
-        s = p + 1;
+        s = colon + 1;
     }
     *line = s;
     return ASM_OK;
