@@ -14,6 +14,10 @@ RARS lays memory out differently (text at 0x00400000, data at 0x10010000), so
 annotations only ever name registers whose values do not depend on addresses,
 and memory checks (@expect-mem) are not verified here.
 
+A program's --max-cycles N (from @args) becomes the RARS step limit: both
+count instructions, so a program the limit stops (@expect-status RUNNING) is
+compared at the same point.
+
 Set RARS_JAR to use a different jar (default ~/opt/rars/rars1_6.jar).
 """
 
@@ -46,10 +50,21 @@ def rars_status(stderr: str, returncode: int) -> str:
     if "Program terminated by calling exit" in stderr:
         return "ECALL_EXIT"
     if "maximum step limit" in stderr:
-        return "STEP_LIMIT"
+        return "RUNNING"  # what rvsim reports when --max-cycles stops it
     if "dropping off the bottom" in stderr:
         return "DROPPED_OFF_BOTTOM"
     return "UNKNOWN"
+
+
+def step_limit(args: list[str]) -> int:
+    """The program's --max-cycles if its @args set one, else STEP_LIMIT."""
+    limit = STEP_LIMIT
+    for i, arg in enumerate(args):
+        if arg == "--max-cycles" and i + 1 < len(args):
+            limit = int(args[i + 1], 0)
+        elif arg.startswith("--max-cycles="):
+            limit = int(arg.partition("=")[2], 0)
+    return limit
 
 
 def run_rars(jar: Path, path: Path, ann: dict) -> dict:
@@ -58,8 +73,9 @@ def run_rars(jar: Path, path: Path, ann: dict) -> dict:
     names += [FP_ABI[i] for i in sorted(ann["fregs"])]
     if ann["fflags"] is not None:
         names.append("fflags")
+    limit = step_limit(ann["args"])
     cmd = ["java", "-Djava.awt.headless=true", "-jar", str(jar)]
-    cmd += ["nc", "me", "sm", "ae2", "se3", str(STEP_LIMIT), *names, str(path)]
+    cmd += ["nc", "me", "sm", "ae2", "se3", str(limit), *names, str(path)]
     feed = {"stdin": subprocess.DEVNULL} if ann["stdin"] is None else {"input": ann["stdin"]}
     proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=120, **feed)
     values = {}
