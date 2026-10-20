@@ -165,6 +165,18 @@ static int value(Assembler* as, const char* text, int32_t* out) {
     return ASM_OK;
 }
 
+/* value(), and whether it is final: in pass 1 an expression that uses a
+ * symbol not settled yet (defined further down) may still change, so a
+ * range check on it waits for pass 2. */
+static int final_value(Assembler* as, const char* text, int32_t* out,
+                       bool* final) {
+    ExprValue v;
+    TRY(asm_eval(as, text, &v));
+    *out = (int32_t)v.value;
+    *final = as->pass == 2 || !v.unresolved;
+    return ASM_OK;
+}
+
 /* A branch/jump target: a label becomes an offset from the instruction;
  * a plain number is taken as the offset itself (as the original assembler
  * did). */
@@ -197,8 +209,9 @@ static int csr_operand(Assembler* as, const char* text, int32_t* out) {
     if (asm_is_register(text, REG_INT) || asm_is_register(text, REG_FP)) {
         return asm_error(as, ASM_ERR_BAD_OPERAND, "'%s' is not a CSR", text);
     }
-    TRY(value(as, text, out));
-    if (*out < 0 || *out > 0xFFF) {
+    bool final;
+    TRY(final_value(as, text, out, &final));
+    if (final && (*out < 0 || *out > 0xFFF)) {
         return asm_error(as, ASM_ERR_BAD_OPERAND, "'%s' is not a CSR", text);
     }
     return ASM_OK;
@@ -322,8 +335,9 @@ static int fence_set(Assembler* as, const char* text, int32_t* out) {
             *out |= 8 >> bit;
         }
     } else {
-        TRY(value(as, text, out));
-        ok = *out >= 0 && *out <= 15;
+        bool final;
+        TRY(final_value(as, text, out, &final));
+        ok = !final || (*out >= 0 && *out <= 15);
     }
     if (ok) return ASM_OK;
     return asm_error(as, ASM_ERR_BAD_OPERAND,
@@ -468,8 +482,9 @@ static int real_instruction(Assembler* as, const InstructionHandler* h,
                 TRY(asm_parse_register(as, op[2], REG_INT, &f.rs1));
             } else {
                 int32_t uimm;
-                TRY(value(as, op[2], &uimm));
-                if (uimm < 0 || uimm > 31) {
+                bool final;
+                TRY(final_value(as, op[2], &uimm, &final));
+                if (final && (uimm < 0 || uimm > 31)) {
                     return asm_error(as, ASM_ERR_BAD_OPERAND,
                                      "CSR immediate %d is not in 0..31", uimm);
                 }
@@ -488,7 +503,9 @@ static int real_instruction(Assembler* as, const InstructionHandler* h,
             TRY(expect_count(as, n, 2, "fence [pred, succ]"));
             TRY(fence_set(as, op[0], &pred));
             TRY(fence_set(as, op[1], &succ));
-            f.imm = (pred << 4) | succ;
+            /* 4 bits each (in pass 1 a set may not be final yet) */
+            f.imm = (int32_t)((((uint32_t)pred & 0xF) << 4) |
+                              ((uint32_t)succ & 0xF));
             return emit(as, h, f);
         }
     }
