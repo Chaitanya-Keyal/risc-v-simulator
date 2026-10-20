@@ -13,15 +13,17 @@ void print_fp_registers(const CPUState* cpu);
 void print_status(const CPUState* cpu);
 void print_memory_range(const Memory* mem, uint32_t base_addr, uint32_t length);
 
-#define MAX_MEMORY_DUMPS 8
+typedef struct {
+    uint32_t addr, len;
+} MemoryRange;
 
 typedef struct {
     uint64_t max_cycles; /* --max-cycles: instructions, see run_batch() */
     bool trace;          /* print every cycle */
     bool stats;          /* print statistics (always on for the pipeline) */
     bool diagram;        /* the instruction x cycle chart (pipeline only) */
+    MemoryRange* dumps;  /* every --dump-mem range, in order (malloc'd) */
     int n_dumps;
-    uint32_t dump_addr[MAX_MEMORY_DUMPS], dump_len[MAX_MEMORY_DUMPS];
 } BatchOptions;
 
 /* Interactive step-debugger */

@@ -3,7 +3,8 @@
 
   * the statistics' CPI is cycles / instructions retired in both models, also
     after a fault (a faulting instruction uses a cycle but does not retire),
-    and 0 before anything has retired.
+    and 0 before anything has retired;
+  * --dump-mem may be given any number of times.
 
 Usage: python3 tests/check_cli.py
 """
@@ -57,7 +58,20 @@ def check_cpi() -> list[str]:
     return problems
 
 
-CHECKS = [check_cpi]
+def check_dump_mem() -> list[str]:
+    """Every --dump-mem range is printed, in order."""
+    problems = []
+    want = [4 * i for i in range(20)]
+    args = [a for addr in want for a in ("--dump-mem", hex(addr), "4")]
+    for model in MODELS:
+        out = rvsim(str(ROOT / "tests/sample1_sum_loop.s"), "--batch", *model, *args).stdout
+        shown = [int(addr, 16) for addr in re.findall(r"memory 0x([0-9a-f]{8})", out)]
+        if shown != want:
+            problems.append(f"{model[1]}: {len(shown)} of {len(want)} ranges printed")
+    return problems
+
+
+CHECKS = [check_cpi, check_dump_mem]
 
 
 def main() -> int:

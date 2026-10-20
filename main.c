@@ -109,13 +109,16 @@ static bool parse_args(int argc, char** argv, Options* o) {
                 return false;
             }
         } else if (strcmp(a, "--dump-mem") == 0 && i + 2 < argc) {
-            if (o->opts.n_dumps < MAX_MEMORY_DUMPS) {
-                o->opts.dump_addr[o->opts.n_dumps] =
-                    (uint32_t)strtoul(argv[i + 1], NULL, 0);
-                o->opts.dump_len[o->opts.n_dumps] =
-                    (uint32_t)strtoul(argv[i + 2], NULL, 0);
-                o->opts.n_dumps++;
+            MemoryRange* dumps = realloc(
+                o->opts.dumps, (size_t)(o->opts.n_dumps + 1) * sizeof(*dumps));
+            if (!dumps) {
+                fprintf(stderr, "out of memory\n");
+                return false;
             }
+            dumps[o->opts.n_dumps++] =
+                (MemoryRange){(uint32_t)strtoul(argv[i + 1], NULL, 0),
+                              (uint32_t)strtoul(argv[i + 2], NULL, 0)};
+            o->opts.dumps = dumps;
             i += 2;
         } else if (a[0] != '-' && !o->program) {
             o->program = a;
@@ -131,6 +134,7 @@ int main(int argc, char** argv) {
     Options o;
     if (!parse_args(argc, argv, &o)) {
         usage(argv[0]);
+        free(o.opts.dumps);
         return 1;
     }
 
@@ -148,6 +152,7 @@ int main(int argc, char** argv) {
         fprintf(stderr,
                 "error: could not allocate %u bytes of simulated memory\n",
                 o.mem_size);
+        free(o.opts.dumps);
         return 1;
     }
 
@@ -159,6 +164,7 @@ int main(int argc, char** argv) {
         if (err.line_number > 0) fprintf(stderr, " (line %d)", err.line_number);
         fprintf(stderr, ": %s\n", err.message);
         memory_free(&mem);
+        free(o.opts.dumps);
         return 1;
     }
     /* the sbrk heap starts just after the program image */
@@ -179,6 +185,7 @@ int main(int argc, char** argv) {
         if (!m.pipeline) {
             fprintf(stderr, "error: %s\n", msg);
             memory_free(&mem);
+            free(o.opts.dumps);
             return 1;
         }
         if (o.opts.diagram) pipeline_enable_diagram(m.pipeline);
@@ -195,5 +202,6 @@ int main(int argc, char** argv) {
 
     pipeline_destroy(m.pipeline);
     memory_free(&mem);
+    free(o.opts.dumps);
     return 0;
 }

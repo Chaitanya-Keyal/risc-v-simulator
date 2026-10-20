@@ -332,6 +332,6 @@ void run_batch(Machine* m, const BatchOptions* opts) {
         pipeline_print_diagram(m->pipeline, stdout);
     }
     for (int i = 0; i < opts->n_dumps; i++) {
-        print_memory_range(m->mem, opts->dump_addr[i], opts->dump_len[i]);
+        print_memory_range(m->mem, opts->dumps[i].addr, opts->dumps[i].len);
     }
 }
