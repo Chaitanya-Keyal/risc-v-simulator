@@ -26,9 +26,9 @@ configuration must reach the same final state.
 `python3 tests/check_rars.py` verifies every `@rars yes` program against
 RARS. The `@rars no` programs are either specific to this simulator
 (`prof_syntax/`, `errors/`, assembler extensions in `data/expressions.s`,
-misaligned accesses, GNU operand order in `csr/gnu_order.s`) or cover cases
-where RARS 1.6 deviates from the RISC-V spec; their expectations follow the
-spec:
+`data/equ_set.s` and `data/expr_wrap.s`, misaligned accesses, GNU operand
+order in `csr/gnu_order.s`) or cover cases where RARS 1.6 deviates from the
+RISC-V spec; their expectations follow the spec:
 
 | File | RARS 1.6 behaviour | Spec |
 |------|--------------------|------|
@@ -53,6 +53,6 @@ spec:
 | `hazards/` | RAW chains, load-use, FP dependences, long-latency units, WAW/WAR |
 | `branches/` | predictor workloads: nested loops, periodic patterns, correlated branches, early exits |
 | `algorithms/` | sorting, matrix multiply, gcd, sieve, strings, binary search, dot product, Newton, Collatz |
-| `data/` | data directives, `.eqv`, `%hi`/`%lo`, expressions and label arithmetic |
+| `data/` | data directives, `value : count`, `.eqv` substitution, `.equ`/`.set` (forward references, label aliases), label syntax and placement, `%hi`/`%lo`, 64-bit expressions and label arithmetic |
 | `prof_syntax/` | the handout's own style: `li reg, label`, `.align n` in bytes, flat layout |
 | `errors/` | illegal instructions, out-of-range accesses, ebreak, bad rounding modes, read-only CSRs |
