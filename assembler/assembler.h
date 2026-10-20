@@ -30,7 +30,9 @@ typedef struct {
 /* Two-pass assembler. Reads RISC-V assembly from `filename` and writes the
  * encoded program (instructions and data, in source order) into `mem`
  * starting at address 0. Pass 1 lays the program out and records every
- * label's address; pass 2 encodes, now that forward references resolve.
+ * label's address (it is repeated until constants used before their
+ * definition have settled); pass 2 encodes, now that forward references
+ * resolve.
  *
  * It uses the SAME instruction registry (core/isa_registry.h) as the
  * simulator's decoder, so any registered instruction -- base or extension

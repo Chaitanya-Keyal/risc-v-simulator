@@ -117,7 +117,8 @@ Symbol* asm_find_symbol(Assembler* as, const char* name) {
  * %hi(expr) / %lo(expr), which split an absolute address for lui + addi.
  * Arithmetic is on 64 bits and wraps around (INT64_MIN / -1 included).
  * Undefined symbols are tolerated in pass 1 (they read as 0): only pass 2
- * reports them, once every label is known. */
+ * reports them, once every label is known. A symbol defined further down
+ * reads as the value it got in the previous walk over the source. */
 
 typedef struct {
     Assembler* as;
@@ -125,6 +126,8 @@ typedef struct {
     const char* p;
     int status;
     bool uses_label;
+    bool unresolved;
+    bool forward; /* reads a symbol defined further down */
 } ExprParser;
 
 static int64_t parse_or(ExprParser* e);
@@ -145,6 +148,14 @@ static int64_t fail(ExprParser* e, int status, const char* fmt,
                     const char* arg) {
     if (e->status == ASM_OK) e->status = asm_error(e->as, status, fmt, arg);
     return 0;
+}
+
+/* An error that depends on operand values (division by zero, ...). In
+ * pass 1 a symbol defined further down may not have its final value yet,
+ * so such an expression is reported by pass 2 instead. */
+static int64_t value_fail(ExprParser* e, const char* fmt) {
+    if (e->forward && e->as->pass == 1) return 0;
+    return fail(e, ASM_ERR_BAD_OPERAND, fmt, e->text);
 }
 
 /* Decodes one (possibly escaped) character at *pp and advances past it. */
@@ -227,15 +238,23 @@ static int64_t parse_symbol(ExprParser* e) {
         e->p++;
     }
     name[len] = '\0';
-    Symbol* s = asm_find_symbol(e->as, name);
+    Assembler* as = e->as;
+    Symbol* s = asm_find_symbol(as, name);
+    if (!s || s->defined_in != as->walk) e->forward = true;
     if (!s) {
-        if (e->as->pass == 1 && !e->as->strict) { /* a label defined later */
+        if (as->pass == 1 && !as->strict) { /* a label defined later */
             e->uses_label = true;
+            e->unresolved = true;
             return 0;
         }
         return fail(e, ASM_ERR_UNDEFINED_SYMBOL, "undefined symbol '%s'", name);
     }
-    if (!s->is_constant) e->uses_label = true;
+    /* pass 2 checks at the definition that this value was the final one */
+    if (as->pass == 2 && s->is_constant && s->defined_in != as->walk) {
+        s->used_early = true;
+    }
+    if (s->is_address) e->uses_label = true;
+    if (s->unresolved) e->unresolved = true;
     return s->value;
 }
 
@@ -313,8 +332,7 @@ static int64_t parse_product(ExprParser* e) {
         if (op == '*') {
             v = (int64_t)((uint64_t)v * (uint64_t)r);
         } else if (r == 0) {
-            v = fail(e, ASM_ERR_BAD_OPERAND, "division by zero in '%s'",
-                     e->text);
+            v = value_fail(e, "division by zero in '%s'");
         } else if (r == -1) { /* INT64_MIN / -1 does not fit */
             v = op == '/' ? negate(v) : 0;
         } else {
@@ -345,8 +363,7 @@ static int64_t parse_shift(ExprParser* e) {
         e->p += 2;
         int64_t r = parse_sum(e);
         if (r < 0) {
-            v = fail(e, ASM_ERR_BAD_OPERAND, "negative shift count in '%s'",
-                     e->text);
+            v = value_fail(e, "negative shift count in '%s'");
         } else if (r > 63) { /* every bit is shifted out */
             v = left || v >= 0 ? 0 : -1;
         } else {
@@ -383,7 +400,7 @@ static int64_t parse_or(ExprParser* e) {
 }
 
 int asm_eval(Assembler* as, const char* text, ExprValue* out) {
-    ExprParser e = {as, text, text, ASM_OK, false};
+    ExprParser e = {as, text, text, ASM_OK, false, false, false};
     if (*text == '\0') {
         return asm_error(as, ASM_ERR_SYNTAX, "missing operand");
     }
@@ -396,6 +413,7 @@ int asm_eval(Assembler* as, const char* text, ExprValue* out) {
     }
     out->value = v;
     out->uses_label = e.uses_label;
+    out->unresolved = e.unresolved;
     return ASM_OK;
 }
 

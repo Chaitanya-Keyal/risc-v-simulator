@@ -9,6 +9,11 @@
 
 #define MAX_LINE_LEN 4096
 
+/* Pass 1 walks the source again while a walk changes a symbol, at most
+ * this many times (each walk settles one more link of a chain of symbols
+ * used before their definition). */
+#define MAX_PASS1_WALKS 32
+
 /*
  * Layout: everything is placed in source order in one flat address space
  * starting at 0, exactly like the original assembler. Section directives
@@ -96,46 +101,75 @@ int asm_align_code(Assembler* as) {
     return asm_bind_labels(as);
 }
 
-/* Labels are created in pass 1; in both passes they wait in `pending` until
- * the next byte is emitted (pass 2 then checks they land where pass 1 put
- * them). Constants are (re)evaluated in both passes. */
-static int define_symbol(Assembler* as, const char* name, uint32_t value,
-                         bool constant) {
+/* The symbol `name`, about to be defined by the current walk (created if
+ * new). The table outlives the walks, so a label is a duplicate only if
+ * this walk has defined it already; .set may redefine a constant. */
+static int symbol_to_define(Assembler* as, const char* name, bool constant,
+                            Symbol** out) {
     if (strlen(name) >= sizeof(as->symbols[0].name)) {
         return asm_error(as, ASM_ERR_SYNTAX, "symbol name too long: '%s'",
                          name);
     }
-    if (!constant &&
-        as->npending == (int)(sizeof(as->pending) / sizeof(as->pending[0]))) {
-        int st = asm_bind_labels(as);
-        if (st != ASM_OK) return st;
-    }
     Symbol* s = asm_find_symbol(as, name);
-    if (as->pass == 2) {
-        if (s && s->is_constant) s->value = value;
-        if (s && !s->is_constant)
-            as->pending[as->npending++] = (int)(s - as->symbols);
-        return ASM_OK;
-    }
-    if (s) {
-        if (constant && s->is_constant) { /* .set may redefine */
-            s->value = value;
-            return ASM_OK;
-        }
+    if (s && (s->is_constant != constant ||
+              (!constant && s->defined_in == as->walk))) {
         return asm_error(as, ASM_ERR_DUPLICATE_SYMBOL, "duplicate label '%s'",
                          name);
     }
-    if (as->nsymbols == as->symbol_capacity) {
-        as->symbol_capacity =
-            as->symbol_capacity ? as->symbol_capacity * 2 : 128;
-        as->symbols = realloc(
-            as->symbols, (size_t)as->symbol_capacity * sizeof(*as->symbols));
+    if (!s) {
+        if (as->nsymbols == as->symbol_capacity) {
+            as->symbol_capacity =
+                as->symbol_capacity ? as->symbol_capacity * 2 : 128;
+            as->symbols = realloc(as->symbols, (size_t)as->symbol_capacity *
+                                                   sizeof(*as->symbols));
+        }
+        s = &as->symbols[as->nsymbols++];
+        memset(s, 0, sizeof(*s));
+        snprintf(s->name, sizeof(s->name), "%s", name);
+        s->value = as->addr; /* a new label's, until it is bound */
+        s->is_constant = constant;
+        s->is_address = !constant;
     }
-    s = &as->symbols[as->nsymbols++];
-    snprintf(s->name, sizeof(s->name), "%s", name);
-    s->value = value;
-    s->is_constant = constant;
-    if (!constant) as->pending[as->npending++] = as->nsymbols - 1;
+    s->defined_in = as->walk;
+    *out = s;
+    return ASM_OK;
+}
+
+/* Labels wait in `pending` until the next byte is emitted; pass 1 then
+ * records their address and pass 2 checks they land in the same place. */
+static int define_label(Assembler* as, const char* name) {
+    if (as->npending == (int)(sizeof(as->pending) / sizeof(as->pending[0]))) {
+        int st = asm_bind_labels(as);
+        if (st != ASM_OK) return st;
+    }
+    Symbol* s;
+    int st = symbol_to_define(as, name, false, &s);
+    if (st == ASM_OK) as->pending[as->npending++] = (int)(s - as->symbols);
+    return st;
+}
+
+/* Constants are evaluated again in every walk. Pass 2 makes sure that the
+ * lines before the definition used the value it gives now. */
+static int define_constant(Assembler* as, const char* name,
+                           const ExprValue* v) {
+    Symbol* s;
+    int st = symbol_to_define(as, name, true, &s);
+    if (st != ASM_OK) return st;
+    if (as->pass == 2 && v->unresolved) {
+        return asm_error(as, ASM_ERR_SYNTAX,
+                         "'%s' depends on a circular definition", name);
+    }
+    if (s->used_early &&
+        (s->value != v->value || s->is_address != v->uses_label)) {
+        return asm_error(as, ASM_ERR_SYNTAX,
+                         "'%s' is used before this definition with a "
+                         "different value",
+                         name);
+    }
+    s->used_early = false; /* .set may redefine it from here on */
+    s->value = v->value;
+    s->is_address = v->uses_label;
+    s->unresolved = v->unresolved;
     return ASM_OK;
 }
 
@@ -381,18 +415,32 @@ static int d_align(Assembler* as, const char* name, char** op, int n) {
     return align_to(as, (uint32_t)value, (uint8_t)fill);
 }
 
-/* .equ/.set name, value */
+/* Is the whole of s a symbol name? */
+static bool symbol_name(const char* s) {
+    if (!asm_symbol_start(*s)) return false;
+    while (asm_symbol_char(*s)) s++;
+    return *s == '\0';
+}
+
+/* .equ/.set name, value (or "name value"): a constant, which is an address
+ * when the value refers to a label (a branch to it is pc-relative) */
 static int d_equ(Assembler* as, const char* name, char** op, int n) {
-    if (n != 2) {
+    char* value = n == 2 ? op[1] : NULL;
+    if (n == 1) {
+        value = op[0] + strcspn(op[0], " \t");
+        if (*value) *value++ = '\0';
+        value = asm_trim(value);
+    }
+    if (!value || *value == '\0') {
         return asm_error(as, ASM_ERR_SYNTAX, "expected '%s name, value'", name);
     }
-    if (!asm_symbol_start(op[0][0])) {
+    if (!symbol_name(op[0])) {
         return asm_error(as, ASM_ERR_SYNTAX, "bad symbol name '%s'", op[0]);
     }
     ExprValue v;
-    int st = asm_eval(as, op[1], &v);
+    int st = asm_eval(as, value, &v);
     if (st != ASM_OK) return st;
-    return define_symbol(as, op[0], (uint32_t)v.value, true);
+    return define_constant(as, op[0], &v);
 }
 
 static const struct {
@@ -579,7 +627,7 @@ static int take_labels(Assembler* as, char** line) {
         char* p = s;
         while (asm_symbol_char(*p)) p++;
         *p = '\0';
-        int st = define_symbol(as, s, as->addr, false);
+        int st = define_label(as, s);
         if (st != ASM_OK) return st;
         s = colon + 1;
     }
@@ -630,6 +678,33 @@ static int assemble_line(Assembler* as, const char* source) {
     return asm_instruction(as, mnemonic, ops, n);
 }
 
+/* One walk over the whole source in the current pass. */
+static AsmStatus walk_source(Assembler* as, const SrcLine* lines, int nlines) {
+    as->walk++;
+    as->addr = 0;
+    as->end = 0;
+    as->in_text = true;
+    as->have_text_start = false;
+    clear_eqvs(as);
+    AsmStatus status = ASM_OK;
+    for (int i = 0; i < nlines && status == ASM_OK; i++) {
+        as->lineno = lines[i].lineno;
+        status = (AsmStatus)assemble_line(as, lines[i].text);
+    }
+    if (status == ASM_OK) status = (AsmStatus)asm_bind_labels(as);
+    return status;
+}
+
+static bool same_values(const Symbol* a, const Symbol* b, int n) {
+    for (int i = 0; i < n; i++) {
+        if (a[i].value != b[i].value || a[i].is_address != b[i].is_address ||
+            a[i].unresolved != b[i].unresolved) {
+            return false;
+        }
+    }
+    return true;
+}
+
 AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,
                         AsmError* err) {
     err->line_number = 0;
@@ -645,17 +720,25 @@ AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,
     as.mem = mem;
     as.err = err;
 
-    for (int pass = 1; pass <= 2 && status == ASM_OK; pass++) {
-        as.pass = pass;
-        as.addr = 0;
-        as.end = 0;
-        as.in_text = true;
-        clear_eqvs(&as); /* each pass defines them again, in source order */
-        for (int i = 0; i < nlines && status == ASM_OK; i++) {
-            as.lineno = lines[i].lineno;
-            status = (AsmStatus)assemble_line(&as, lines[i].text);
-        }
-        if (status == ASM_OK) status = (AsmStatus)asm_bind_labels(&as);
+    /* Pass 1 walks the source until a walk leaves every symbol as the walk
+     * before it did. Then a constant used before its definition, or
+     * computed from labels further down, has its final value everywhere,
+     * and pass 2 sees exactly the layout of the last walk. */
+    as.pass = 1;
+    for (int walks = 1;; walks++) {
+        int known = as.nsymbols;
+        size_t size = (size_t)known * sizeof(*as.symbols);
+        Symbol* before = known ? malloc(size) : NULL;
+        if (before) memcpy(before, as.symbols, size);
+        status = walk_source(&as, lines, nlines);
+        bool settled =
+            known == as.nsymbols && same_values(before, as.symbols, known);
+        free(before);
+        if (status != ASM_OK || settled || walks == MAX_PASS1_WALKS) break;
+    }
+    if (status == ASM_OK) {
+        as.pass = 2;
+        status = walk_source(&as, lines, nlines);
     }
 
     if (status == ASM_OK) {
@@ -665,7 +748,7 @@ AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,
         if (!entry || entry->is_constant)
             entry = asm_find_symbol(&as, "_start");
         if (entry && !entry->is_constant) {
-            result->entry_point = entry->value;
+            result->entry_point = (uint32_t)entry->value;
         } else {
             result->entry_point = as.have_text_start ? as.text_start : 0;
         }
