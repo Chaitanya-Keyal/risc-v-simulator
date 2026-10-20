@@ -1,5 +1,6 @@
 #include "syscalls.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +46,18 @@ static char* read_line(size_t* len) {
     if (c == '\r' && (c = getchar()) != '\n' && c != EOF) ungetc(c, stdin);
     line[*len] = '\0';
     return line;
+}
+
+/* Where the number in a read int or read float line starts: RARS parses the
+ * line after Java's trim(), which strips every character up to the space
+ * (NUL and the other control characters too, not only C whitespace). What
+ * follows the number does not matter to strtol and strtof. "" at the end
+ * of input. */
+static const char* number_text(const char* line, size_t len) {
+    if (!line) return "";
+    size_t i = 0;
+    while (i < len && (unsigned char)line[i] <= ' ') i++;
+    return line + i;
 }
 
 static void print_string(CPUState* cpu, const Memory* mem, uint32_t addr) {
@@ -162,15 +175,17 @@ void syscall_ecall(CPUState* cpu, Memory* mem, DecodedInstr* instr) {
         case 5: /* read int (decimal; a line without a number reads as 0) */
             line = read_line(&len);
             cpu_write_reg(cpu, REG_A0,
-                          line ? (uint32_t)strtol(line, NULL, 10) : 0);
+                          (uint32_t)strtol(number_text(line, len), NULL, 10));
             free(line);
             break;
         case 6: { /* read float */
             line = read_line(&len);
-            float f = line ? strtof(line, NULL) : 0.0f;
+            float f = strtof(number_text(line, len), NULL);
             free(line);
             uint32_t bits;
             memcpy(&bits, &f, sizeof(bits));
+            /* Java's parseFloat has a single NaN, also for "-NaN" */
+            if (isnan(f)) bits = 0x7FC00000u;
             cpu_write_freg(cpu, FREG_FA0, bits);
             cpu->fp_used = true;
             break;
