@@ -16,6 +16,11 @@ exactly the same architectural state: registers, FP registers, fcsr, pc,
 status, program output and number of retired instructions. Timing (cycle
 counts) is allowed to differ -- that is the whole point of the models.
 
+A program's @args come after each configuration's own options. --latency only
+changes the units it names, so "@args --latency int=10" runs every pipeline
+configuration with a 10-cycle integer unit on top of its other latencies (the
+single-cycle model ignores it).
+
 Usage: python3 tests/run_tests.py [-k SUBSTRING] [--quick] [-j JOBS] [-v] [files...]
 """
 

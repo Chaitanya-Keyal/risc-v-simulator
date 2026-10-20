@@ -19,8 +19,8 @@
  *                        data stalls left are load-use and waiting on a
  *                        multi-cycle unit
  *
- * Both share the checks that do not depend on forwarding (structural, WAW
- * and serialization hazards), implemented in hazard_common.c.
+ * Both share the checks that do not depend on forwarding (structural, WAW,
+ * serialization and precise-fault hazards), implemented in hazard_common.c.
  */
 
 #include "isa_registry.h"
@@ -35,6 +35,7 @@ typedef enum {
     STALL_WAW,        /* would finish before an older write to its rd */
     STALL_STRUCTURAL, /* functional unit busy, or EX/MEM slot taken */
     STALL_SERIALIZE,  /* ecall/CSR access waiting for the pipeline to empty */
+    STALL_PRECISE,    /* would overtake a load/store that may still fault */
     NUM_STALL_KINDS
 } StallKind;
 
@@ -58,7 +59,8 @@ const char* stall_kind_name(StallKind kind);
 
 /* ---- shared helpers (hazard_common.c) ---- */
 
-/* Structural, WAW and serialization checks for the instruction in ID. */
+/* Structural, WAW, serialization and precise-fault checks for the
+ * instruction in ID. */
 StallKind hazard_check_common(const struct Pipeline* p,
                               const struct PipeSlot* id);
 
