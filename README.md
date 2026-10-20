@@ -39,7 +39,8 @@ pipeline/                the 5-stage pipeline
   branch_predictor_*.c     static-nt, static-t, btfn, 1bit, 2bit, gshare
   functional_units.c/.h    EX units and their latencies
 ui/cli_display.c/.h      register/memory/status display, step debugger, batch mode
-tests/                   handout samples, 90 annotated programs, run_tests.py, check_rars.py, fuzz.py
+tests/                   handout samples, 147 annotated programs, debugger scenarios (repl/),
+                         run_tests.py, check_repl.py, check_cli.py, check_rars.py, fuzz.py
 docs/notes/              study notes: design, pipeline, hazards, prediction, FP, testing, demo, viva
 docs/examples/           small programs used in the notes
 docs/handout/            the course's codebase manual and slides
@@ -54,7 +55,7 @@ comparison.
 ```bash
 make                # builds ./rvsim with -Wall -Wextra -O2, no warnings
 make test           # runs the two handout samples in batch mode (smoke test)
-make check          # full regression suite: every program x 15 configurations
+make check          # full regression suite: every program x 15 configurations, debugger, CLI
 make fuzz           # 200 random programs, every configuration (and RARS, if installed)
 make format         # clang-format the C code, ruff format the Python
 make format-check   # fail if anything is not formatted
@@ -77,12 +78,15 @@ make clean
 
 Debugger commands: `step [n]` (cycles), `run`, `regs`, `fregs`, `mem <addr>
 <len>`, `break <addr>`, `clearbreak <addr>`, `status`, `stats`, `pipe` (what
-each stage held in the last cycle), `help`, `quit`.
+each stage held in the last cycle), `help`, `quit`. `run` stops before the
+instruction at a breakpoint, with everything before it done: in the pipeline
+that instruction waits in ID until every older one has committed, so the
+state shown is the single-cycle model's.
 
 | Option | Meaning | Default |
 |--------|---------|---------|
 | `--batch` | run to completion without interaction, then dump the state | interactive |
-| `--max-cycles N` | stop after N clock cycles (batch mode) | 1000000 |
+| `--max-cycles N` | stop after N instructions (batch mode); the pipeline issues N and lets them finish, so every model stops in the same state | 1000000 |
 | `--mem-size N` | main memory size in bytes | 1048576 (1 MB) |
 | `--model pipeline\|single` | execution model | `pipeline` |
 | `--single-cycle`, `--pipeline` | shorthands for `--model` | |
@@ -102,32 +106,51 @@ Options may come before or after the program, and `--opt=value` also works.
 |-----------|-------------|-------|
 | Simulator basics | the handout's registry-driven design, generalised so each instruction is a pure `compute` function plus metadata; the single-cycle model kept as the reference; FP registers, `fcsr`, stack segment | `core/`, `isa/` |
 | Pipeline | IF, ID, EX, MEM, WB with IF/ID, ID/EX, EX/MEM, MEM/WB latches, stages run back to front each cycle, precise faults; `--trace` and `--diagram` show it | `pipeline/pipeline_state.*`, `pipeline/pipeline_stages.c`, `pipeline/pipeline_diagram.c` |
-| Hazard detection and forwarding | naive always-stall unit and a forwarding unit (EX/MEM and MEM/WB to EX, load-use stall); structural, WAW and serialization hazards for the multi-cycle units | `pipeline/hazard_*.c` |
+| Hazard detection and forwarding | naive always-stall unit and a forwarding unit (EX/MEM and MEM/WB to EX, load-use stall); structural, WAW and serialization hazards for the multi-cycle units, and an ordering rule that keeps memory faults precise | `pipeline/hazard_*.c` |
 | Branch predictor | six predictors behind one interface; branches resolve in EX (2-cycle penalty) | `pipeline/branch_predictor_*.c` |
 | FP operations unit | full RV32F (IEEE rounding modes, canonical NaN, flags); FP add, multiply and divide units with H&P latencies, pipelined except the divider | `isa/rv32f.c`, `pipeline/functional_units.c` |
 | Extras | RV32M; Zicsr for `fflags`/`frm`/`fcsr` and the counters; RARS-compatible syscalls; disassembler; `--trace` | `isa/`, `core/` |
 
 ## Assembler
 
-* Every registered instruction: RV32I, RV32M, RV32F, `csrrw/s/c[i]`, `fence`,
-  `fence.i`, `ecall`, `ebreak`. FP instructions take an optional rounding mode
-  (`rne`, `rtz`, `rdn`, `rup`, `rmm`, `dyn`; default `dyn`).
-* Pseudo-instructions: `nop li la mv not neg seqz snez sltz sgtz j jr ret call
-  tail lla beqz bnez blez bgez bltz bgtz bgt ble bgtu bleu fmv.s fabs.s fneg.s csrr
-  csrw csrs csrc csrwi csrsi csrci frcsr fscsr frrm fsrm fsrmi frflags fsflags
-  fsflagsi rdcycle rdtime rdinstret` (and the `h` counter variants), plus
-  `jal label`, `jalr rs`, `jalr rd, rs, imm`, `lw rd, label`, `flw fd, label,
-  rt` and `sw rs, label, rt`.
+The handout's syntax, plus what RARS (the labs' simulator) and the GNU
+assembler accept:
+
+* Every registered instruction: RV32I, RV32M, RV32F, `csrrw/s/c[i]`, `fence`
+  (with `pred, succ` sets as numbers or `iorw` letters), `fence.i`,
+  `fence.tso`, `ecall`, `ebreak`. FP instructions take an optional rounding
+  mode (`rne`, `rtz`, `rdn`, `rup`, `rmm`, `dyn`; default `dyn`).
+* Pseudo-instructions: `nop li la lla mv not neg seqz snez sltz sgtz sgt sgtu
+  sext.b sext.h zext.b zext.h j b jr ret call tail beqz bnez blez bgez bltz
+  bgtz bgt ble bgtu bleu fmv.s fabs.s fneg.s fgt.s fge.s csrr csrw csrs csrc
+  csrwi csrsi csrci frcsr frsr frrm frflags fscsr fssr fsrm fsflags fsrmi
+  fsflagsi rdcycle rdtime rdinstret` (and the `h` counter variants), `unimp`;
+  plus the forms `jal label`, `jalr rs`, `jalr rs, imm`, `jr rs, imm`,
+  `jalr imm(rs)`, `lw rd, label`, `lw rd, address`, `sw rs, address`,
+  `flw fd, label, rt` and `sw rs, label, rt`. `csrw`/`csrs`/`csrc` take the
+  GNU order (`csrw frm, t0`) or the RARS one (`csrw t0, frm`).
 * Directives: `.text .data .rodata .bss .section .globl .word .half .byte
   .dword .float .double .ascii .asciz .string .space .zero .align .balign
-  .p2align .equ .set .eqv` (and their common aliases); `.globl`-style
-  directives with no effect are accepted.
+  .p2align .equ .set .eqv .end` (and their common aliases); `.globl`-style
+  directives with no effect are accepted. RARS's `value : count` repeats a
+  value (`.word 0 : 12`).
+* `.equ`/`.set` define symbols (as in GNU): they may be used before their
+  definition, and one set from a label is an address, so a branch to it is
+  pc-relative. `.eqv NAME text` substitutes text (as in RARS): every later
+  `NAME` is replaced by `text`, which may be a register or a whole operand
+  list.
 * Operands: numbers (decimal, `0x`, `0b`, octal), character literals,
-  labels, `+ - * / % << >> & | ^ ~ ( )`, `%hi()` / `%lo()`. Registers by
-  number or ABI name, case-insensitive; `#` and `//` comments.
-* Layout as in the handout: one flat image in source order from address 0;
-  instructions are word-aligned. `li` is always two instructions. Execution
-  starts at `main`, else `_start`, else the first instruction in `.text`.
+  labels, `+ - * / % << >> & | ^ ~ ( )` (64-bit), `%hi()` / `%lo()`.
+  Registers by number or ABI name, case-insensitive; `#` and `//` comments.
+  Commas between instruction operands may be left out (`li a7 4`), as in
+  MARS and RARS. Labels may have spaces before the colon (`main :`).
+* Layout as in the handout: one flat image in source order from address 0,
+  code right after the data. An instruction only needs an even address, so
+  after odd-sized data one byte of padding comes first. `li` is always two
+  instructions. Execution starts at `main`, else `_start`, else the first
+  instruction in `.text`.
+* Errors give the line and stop; out-of-range immediates are truncated with
+  a warning on stderr, as the handout truncated them.
 
 ## Syscalls (`ecall`, service number in `a7`)
 
@@ -142,7 +165,12 @@ Options may come before or after the program, and `--opt=value` also works.
 | 9 | `sbrk(a0)`, address in `a0` | 64 | `write(a0, a1, a2)` to stdout/stderr |
 | 10 | exit | 93 | exit with code `a0` |
 
-Anything else prints a warning on stderr and is ignored, as in the handout.
+The reads take one whole line of input each, as RARS does: read int is
+decimal (`010` is 10), read char returns the first character of a line,
+read string keeps at most `a1 - 1` characters and adds `\n` when the line
+is shorter. Input that is not a number reads as 0 (RARS stops with an
+error). Any other service number prints a warning on stderr and is
+ignored, as in the handout.
 
 ## Batch output
 
@@ -170,14 +198,14 @@ stall cycles, branch accuracy, squashed and forwarded counts ...
 ```
 
 `status` is one of `ECALL_EXIT`, `HALTED` (ebreak), `ILLEGAL_INSTRUCTION`,
-`MEM_FAULT` or `RUNNING` (cycle limit reached). With `--single-cycle`, an
+`MEM_FAULT` or `RUNNING` (stopped by `--max-cycles`). With `--single-cycle`, an
 integer program that the handout simulator ran prints byte-for-byte what the
 handout printed (checked on the handout's samples).
 
 ## Testing
 
 ```bash
-make check                    # 96 programs x 15 configurations, all must pass
+make check                    # 153 programs x 15 configurations, debugger and CLI checks
 python3 tests/run_tests.py -k fp --quick -v
 python3 tests/check_rars.py   # the same expectations checked against RARS
 python3 tests/fuzz.py --count 500 --jobs 8
@@ -187,8 +215,10 @@ Every program in `tests/programs/` states its expected final state in
 comments (`# @expect a0=55`, ...). `run_tests.py` runs it under the
 single-cycle model, the pipeline with both hazard units and all six
 predictors, and two unusual latency settings, checks the expectations, and
-requires all 15 runs to end in exactly the same state. See
-`docs/notes/testing.md`.
+requires all 15 runs to end in exactly the same state. `check_repl.py`
+stops the debugger at breakpoints under every pipeline configuration and
+compares with the single-cycle model; `check_cli.py` checks the command-line
+details. See `docs/notes/testing.md`.
 
 ## Assumptions
 
@@ -200,13 +230,18 @@ explained in `docs/notes/assignment.md`):
 * The default model is the pipeline (forwarding, 2-bit predictor). All
   models give the same final state, so only the cycle count differs;
   `--single-cycle` reproduces the handout's counts.
+* `--max-cycles` bounds instructions, so a program gets the same budget, and
+  stops in the same state, in every model.
 * Registers start at 0 as in the handout, including `sp`; a stack segment at
   the top of the address space makes pushes from `sp = 0` work.
-* Layout, `.align n` (n bytes) and `li` (8 bytes) follow the handout;
-  instructions are additionally word-aligned, and without `main` execution
-  starts at `_start` or the first `.text` instruction.
-* Syscall numbers and float printing follow RARS; FP results follow the
-  RISC-V spec even where RARS 1.6 does not.
+* Layout, `.align n` (n bytes) and `li` (8 bytes) follow the handout; code
+  starts at an even address (one padding byte after odd-sized data), and
+  without `main` execution starts at `_start` or the first `.text`
+  instruction.
+* The assembler also takes RARS and GNU syntax; syscall numbers, input
+  reading and float printing follow RARS; FP results follow the RISC-V spec
+  even where RARS 1.6 does not.
 * Functional-unit latencies follow Hennessy & Patterson (int 1, FP add 4,
-  multiply 7, divide 25 unpipelined); branches resolve in EX.
+  multiply 7, divide 25 unpipelined); branches resolve in EX; faults and
+  breakpoints are precise.
 * No custom ISA extension, no self-modifying code, process exit code 0.

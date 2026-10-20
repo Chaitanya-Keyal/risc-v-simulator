@@ -14,7 +14,8 @@ left are load-use (1 bubble) and results still inside a multi-cycle unit.
 Both share the checks that do not depend on forwarding: structural hazards
 (one instruction may leave EX per cycle, the divider is not pipelined), WAW
 hazards (a fast instruction may not overtake a slow one writing the same
-register) and serialization (`ecall`, CSR instructions).
+register), serialization (`ecall`, CSR instructions), and an ordering rule
+that keeps memory faults precise when the integer unit is slow.
 
 ## The hazards
 
@@ -26,6 +27,7 @@ register) and serialization (`ecall`, CSR instructions).
 | structural | two instructions finishing EX in the same cycle; a second `fdiv` while the divider is busy | stall |
 | WAW (write after write) | `fdiv.s ft2, ...` then `fadd.s ft2, ...` | stall the `fadd` until it would finish after the `fdiv` |
 | WAR (write after read) | | cannot happen: operands are read at issue, in program order |
+| precise faults | with `--latency int=10`, `lw` from a bad address then `fadd.s` | stall the `fadd` until it would finish after the `lw`, which may still fault |
 | control | a mispredicted branch or `jalr` | flush IF and ID in EX (see 04-branch-prediction.md) |
 
 ## The interface
@@ -42,7 +44,8 @@ typedef struct HazardDetector {
 ```
 
 `check` returns `STALL_NONE` or the reason (`STALL_RAW`, `STALL_LOAD_USE`,
-`STALL_WAW`, `STALL_STRUCTURAL`, `STALL_SERIALIZE`). `forward` returns
+`STALL_WAW`, `STALL_STRUCTURAL`, `STALL_SERIALIZE`, `STALL_PRECISE`).
+`forward` returns
 `FWD_NONE`, `FWD_EX_MEM` or `FWD_MEM_WB` for one operand. Register numbers
 come with their register file (`RegClass`), so `t0` and `ft0` never match.
 
@@ -84,6 +87,11 @@ In this order; the first that fires is the reason counted:
 3. **WAW.** Stall if an instruction in a unit writes the same register and
    finishes later (`ex_done > finish`). Otherwise the older, slower write
    would land last and leave the wrong value.
+4. **Precise faults.** Stall if a load or store in a unit finishes later
+   (`ex_done > finish`). A load or store learns in MEM that its address is
+   bad, and by then nothing younger may have committed. Loads and stores
+   use the integer unit, so this only fires when it is slower than another
+   unit (`--latency int=3` or more).
 
 Then each unit adds its own RAW rule.
 
@@ -199,7 +207,9 @@ fmul.s ft5, ft1, ft1
 
 Each cycle that ID holds an instruction adds 1 to one of the `stall cycles`
 counters (`stats.stalls[]`), with the first reason found, in the order
-serialize, structural, WAW, RAW/load-use. `squashed instructions` counts
+serialize, structural, WAW, precise, RAW/load-use. Cycles in which ID holds
+an instruction for a breakpoint or the `--max-cycles` limit are not stalls
+and are not counted. `squashed instructions` counts
 wrong-path instructions thrown away, `forwarded operands` the operands taken
 from EX/MEM or MEM/WB. The `serialize` count includes cycles in which the
 (never executed) words fetched after the final `ecall` wait in ID.

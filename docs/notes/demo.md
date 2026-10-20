@@ -5,7 +5,7 @@ Everything runs from the repository root on any Linux machine with `gcc` and
 
 ```bash
 make clean && make          # no warnings
-make check                  # 96/96 programs passed under 15 configurations each
+make check                  # 153/153 programs x 15 configurations, 14/14 debugger sessions, 3/3 CLI checks
 ```
 
 ## 1 - Simulator basics
@@ -55,7 +55,9 @@ cycles.
 In the debugger: `step 6`, then `pipe` shows five different instructions in
 IF, ID, EX, MEM, WB. `regs` shows `pc = 0x00000008`: only two instructions
 have committed, while IF is already at `0x14`. Then `break 0x14`, `run`,
-`stats`, `quit`.
+`regs`, `stats`, `quit`: the stop shows `t0 = 1`, `t1 = 0`, the state the
+single-cycle model has before `0x14` in the first loop iteration, because ID
+holds the instruction at a breakpoint until everything older has committed.
 
 ```bash
 ./rvsim docs/examples/precise_fault.s --batch | grep -E 'ft1 =|status|->|pc ='

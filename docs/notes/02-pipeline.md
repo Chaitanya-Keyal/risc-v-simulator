@@ -177,9 +177,14 @@ after an `fdiv` reaches WB long before it. That is safe because:
 * RAW hazards make any reader wait for its producer;
 * WAW hazards stop a fast instruction from overtaking a slow one that writes
   the same register;
-* only integer-unit instructions (loads, stores, illegal or unfetchable
-  words) can fault, and they never overtake each other. An invalid rounding
-  mode is caught in ID, before the instruction enters a unit.
+* only loads and stores can still fault once they are in EX (an illegal or
+  unfetchable word and an invalid rounding mode are caught before EX), and
+  ID never lets an instruction finish EX before an older load or store that
+  is still in a unit (`precise` stall, in `hazard_check_common()`). With
+  the default latencies that cannot happen anyway, as loads and stores take
+  the 1-cycle integer unit; it matters with `--latency int=3` or more,
+  where a 1-cycle `fadd` could otherwise commit before an older faulting
+  `lw` reached WB.
 
 ## Fetch and branch prediction
 
@@ -249,13 +254,62 @@ pipeline must be stuck, which would be a simulator bug, so it stops with
 status `HALTED` and "internal error: pipeline made no progress". No test has
 ever triggered it.
 
+## Stopping at an instruction: the limit and breakpoints
+
+Out-of-order completion means that at an arbitrary clock edge the state is
+not one the single-cycle model is ever in: a younger `addi` may have
+committed while an older `div` is still in its unit. Two features need such
+a state anyway, and get it the same way: ID holds the next instruction
+instead of issuing it (`hold_reason()` in `pipeline_stages.c`), the
+instructions already issued finish, and when nothing is in flight
+(`pipeline_stopped()`), `cpu->pc` is set to the held instruction. Everything
+before it has committed, nothing from it on has started.
+
+* **`--max-cycles N`** sets `issue_limit`: ID issues at most N instructions
+  (`issued` counts them, minus any that a fault squashes). The run then stops
+  with status `RUNNING` in exactly the state the single-cycle model has after
+  N instructions, which is N of its cycles. A program therefore gets the
+  same budget in every model; with a cycle budget the pipeline (CPI above 1)
+  would stop long programs early.
+
+  ```
+  $ ./rvsim tests/programs/control/endless_loop.s --batch --max-cycles 242
+  pc = 0x00000034
+  status = RUNNING   cycles = 1099
+    -> stopped: reached max cycle limit (242)
+  instructions retired = 242   cycles = 1099   CPI = 4.541
+  ```
+
+  `--single-cycle` stops at the same `pc` with the same registers, after 242
+  cycles.
+* **Breakpoints** (`break`, then `run` in the debugger):
+  `pipeline_set_breakpoints()` installs them for the run, and an instruction
+  whose pc is one of them is held in ID. `tests/repl/divide_overtaken.s`
+  with `break 0x14`: the `addi`s at 0x0c and 0x10 finished long before the
+  `div` at 0x08, but the stop waits for the `div`:
+
+  ```
+  hit breakpoint at 0x00000014
+  status = RUNNING   cycles = 31
+  x7 /t2  =0x0000000e ...
+  pc = 0x00000014
+    ID   0x00000014  addi t5, zero, 3                 hold: breakpoint
+    WB   0x00000008  div t2, t0, t1
+  ```
+
+  The single-cycle model stops there after 5 cycles with the same registers.
+  The next `run` lets the held instruction go first (`release`), so a run
+  gets past the breakpoint it stopped at. `step` counts clock cycles and
+  ignores breakpoints. `tests/check_repl.py` checks every stop against the
+  single-cycle model in every configuration.
+
 ## Seeing it
 
 | How | Shows |
 |-----|-------|
 | `--diagram` (batch) | the instruction x cycle chart of the first 32 instructions (`pipeline_diagram.c`) |
 | `--trace` (batch) | one line per cycle: what each stage handled, stalls, redirects, the instructions in units |
-| `pipe` (debugger) | the same for the last cycle, with full disassembly |
+| `pipe` (debugger) | the same for the last cycle, with full disassembly (`hold: breakpoint` / `hold: limit` in ID while stopping) |
 | `step` (debugger, pipeline) | one cycle, then the stage view |
 | statistics block | CPI, stall cycles by kind, branch accuracy, squashed and forwarded counts |
 
@@ -284,8 +338,12 @@ ever triggered it.
   cycles before the first commit; then 1 instruction per cycle, CPI 1.
 * **Why can instructions finish out of order, and why is it still
   correct?** Units have different latencies. RAW and WAW checks in ID
-  preserve the data flow, and only instructions that never overtake each
-  other can fault.
+  preserve the data flow, and nothing may finish before an older load or
+  store that can still fault.
+* **How does the debugger stop at a breakpoint if instructions finish out
+  of order?** The instruction at the breakpoint is not issued until
+  everything older has committed, the way a serializing instruction waits.
+  The same hold implements `--max-cycles`.
 * **What makes a fault precise here?** Faults are only raised in WB.
   Everything younger is discarded, everything older is allowed to finish,
   and the pc is set to the faulting instruction.

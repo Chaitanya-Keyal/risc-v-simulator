@@ -116,40 +116,61 @@ Serializing instructions skip steps 3-6: `exec_commit_serializing` calls
 `assembler/assembler.c` runs two passes over the source:
 
 * **Pass 1** lays the program out: every line's size is known from its
-  syntax alone (never from a value), and labels get addresses. Undefined
-  symbols read as 0 here, because they may be defined further down.
+  text (never from a value that may change), and labels get addresses.
+  Undefined symbols read as 0 here, because they may be defined further
+  down. Pass 1 walks the source again, keeping the symbol table, until a
+  walk changes no symbol (usually twice): then a `.equ` constant used before
+  its definition, or computed from later labels, has its final value
+  everywhere. A check on a value (a CSR number, a fence set) waits until the
+  value no longer depends on a symbol that has not settled.
 * **Pass 2** encodes, now that every label is known. Undefined symbols are
   errors. If a label lands somewhere else than in pass 1, the layout depended
-  on a value not yet known, which is reported.
+  on a value not yet known, which is reported; so is a constant whose value
+  changed after it was used.
 
 A line goes through `assemble_line()`: strip the comment (`#` or `//`, but not
-inside quotes), take `name:` labels, lowercase the mnemonic, split the
-operands on commas outside quotes and parentheses, then hand them to a
-directive or to `asm_instruction()`.
+inside quotes), replace `.eqv` names by their text (`expand_eqvs`), take
+`name:` labels (blanks may come before the colon), lowercase the mnemonic,
+split the operands on commas outside quotes and parentheses, then hand them
+to a directive or to `asm_instruction()`. For an instruction,
+`split_spaces()` also splits operands written with spaces instead of commas
+(`li a7 4`): a space separates two operands unless it belongs to an
+expression (`end - start`), and a register always ends one (`t0 -1`).
 
 | Part | Where | What |
 |------|-------|------|
 | expressions | `asm_lex.c`, `asm_eval` | recursive descent: `|`, `^`, `&`, shifts, `+ -`, `* / %`, unary `- + ~`, numbers, `'c'`, symbols, `%hi()`, `%lo()` |
 | registers | `asm_parse_register` | by register class: `x5`/`t0`/`fp` for integer, `f5`/`ft5` for FP |
-| memory operands | `asm_parse_mem_operand` | `imm(reg)` or `(reg)`; anything else is a label form |
-| real instructions | `asm_instr.c`, `real_instruction` | a switch on the format, with the syntax variants (`jal label`, `jalr rs`, `lw rd, label`, optional rounding mode) |
-| pseudo-instructions | `asm_instr.c`, `pseudos[]` | each expands to fixed real instructions through `emit_named`; `li` is always `lui` + `addi` |
-| directives | `assembler.c`, `directives[]` | data (`.word`, `.float`, `.asciz`, ...), `.space`, `.align`, `.equ`, sections |
+| memory operands | `asm_parse_mem_operand` | `imm(reg)` or `(reg)`; a bad name where only a base register fits (`0(s12)`) is an error; anything else is a label or address form |
+| real instructions | `asm_instr.c`, `real_instruction` | a switch on the format, with the syntax variants (`jal label`, `jalr rs`, `lw rd, label`, `lw rd, address`, `fence pred, succ`, optional rounding mode) |
+| pseudo-instructions | `asm_instr.c`, `pseudos[]` | each expands to fixed real instructions through `emit_named`, the same ones RARS uses, except that `li` is always `lui` + `addi` |
+| directives | `assembler.c`, `directives[]` | data (`.word`, `.float`, `.asciz`, ..., with RARS's `value : count`), `.space`, `.align`, `.equ`/`.set`, `.end`, sections; `.eqv` is handled before the line is split (`d_eqv`) |
 | encoding | `asm_instr.c`, `encode` | the decoder in reverse, driven by the format and the entry's fields |
 
-Two details worth knowing:
+Details worth knowing:
 
 * **Labels bind to the next byte emitted.** A label on its own line waits in
-  `pending` until something is emitted. `asm_align_code()` pads to a multiple
-  of 4 before every instruction, so `main:` after an odd-length string gets
-  the aligned address of the instruction, not the padding.
+  `pending` until something is emitted. `asm_align_code()` pads to an even
+  address before every instruction (one byte after odd-sized data; code
+  after data of size 2 mod 4 stays at 2 mod 4, where the handout puts it),
+  so `main:` after an odd-length string gets the instruction's address, not
+  the padding's. A label still waiting in `.data` when a section directive
+  comes is bound there instead, so `msg_end:` measures the string.
 * **Branch targets:** a label is turned into an offset from the instruction;
-  a plain number is taken as the offset itself, as in the handout.
-* **Entry point:** `main` if it exists, else `_start`, else the first
-  instruction assembled inside a `.text` section, else 0.
+  a plain number is taken as the offset itself, as in the handout. A `.equ`
+  constant set from a label counts as a label.
+* **`.eqv` is text, `.equ` is a value.** `.eqv CTR t2` makes later lines
+  read `t2` where they say `CTR` (RARS's `#define`-like directive), so it
+  can stand for a register or a whole instruction. `.equ`/`.set` define a
+  symbol with a 64-bit value.
+* **Entry point:** `main` if it exists at an even address, else `_start`,
+  else the first instruction assembled inside a `.text` section, else 0.
 
 Out-of-range immediates are truncated (as in the handout) with a warning on
-stderr.
+stderr. Everything else wrong is an `assembly error (line N): ...`; huge
+`.space` or `.align` values fail at once, and expression arithmetic wraps
+around instead of overflowing (C leaves signed overflow undefined).
+`tests/programs/asm_errors/` pins these messages.
 
 ## Syscalls
 
@@ -161,6 +182,13 @@ does: the shortest digits that read back as the same float (`3.1415927`),
 plain notation from 1e-3 up to 1e7, scientific otherwise (`1.0E7`,
 `1.2345E-5`). When one digit would do, two-digit candidates also compete, so
 the smallest float prints as `1.4E-45`.
+
+The reads (5, 6, 8, 12) all go through `read_line()`, which takes one whole
+line of any length, ending at `\n`, `\r\n` or a lone `\r` like Java's
+`readLine` (RARS is written in Java). So each read uses up exactly one line:
+read int parses it as a decimal number after stripping what Java's `trim()`
+strips, read char returns its first character, read string stores at most
+`a1 - 1` characters and adds `\n` if the line was shorter (RARS's rules).
 
 ## RV32M
 
@@ -212,7 +240,13 @@ Point at `core/isa_registry.h` (the struct) and one table in
   also means pass 1 knows its size without knowing the value.
 * **How does the assembler handle a forward reference?** Pass 1 uses 0 for
   the unknown label but still knows the instruction's size; pass 2 encodes
-  with the real address.
+  with the real address. A constant defined later can even be used in an
+  expression before its definition, because pass 1 walks the source until
+  the values stop changing.
+* **Why may code start 2 bytes past a word boundary?** The handout places
+  code right after the data, and runs it fine there (only an odd address
+  breaks `jalr`). Keeping that layout keeps every address in the output the
+  same as the handout's.
 * **Why are words assembled byte by byte?** Casting `uint8_t*` to
   `uint32_t*` would break C's alignment and aliasing rules, and the host
   might not be little-endian.
@@ -223,7 +257,7 @@ Point at `core/isa_registry.h` (the struct) and one table in
 |--------|-------|
 | add an instruction | an entry in a table in `isa/` with a `compute` function; the assembler picks it up |
 | add a whole extension | a new `isa/*.c` with a `register_...()` function, called in `main.c`, and the file added to `SRCS` in the Makefile |
-| add a pseudo-instruction | a `p_...` function and a row in `pseudos[]` in `assembler/asm_instr.c` (keep its size independent of operand values) |
+| add a pseudo-instruction | a `p_...` function and a row in `pseudos[]` in `assembler/asm_instr.c` (its size may depend on the operand text, never on a value that may change between passes) |
 | add a directive | a `d_...` function and a row in `directives[]` in `assembler/assembler.c` |
 | add a syscall | a `case` in `syscall_ecall()` in `isa/syscalls.c` |
 | initialise `sp` to the top of memory instead | set `cpu.regs[2]` after `cpu_reset()` in `main.c` (the register dump changes) |

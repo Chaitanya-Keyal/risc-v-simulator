@@ -2,10 +2,12 @@
 
 ## In short
 
-Three layers. **90 hand-written programs** in `tests/programs/` each state
+Four layers. **147 hand-written programs** in `tests/programs/` each state
 their expected final state in comments; `run_tests.py` runs each one (plus the
-two handout samples) under 15 configurations and requires every run to match
-the expectations *and* every other run. **`check_rars.py`** checks those
+two handout samples and the four examples in `docs/examples/`) under 15
+configurations and requires every run to match the expectations *and* every
+other run. **`check_repl.py`** and **`check_cli.py`** cover what a batch run
+cannot: debugger breakpoints and command-line details. **`check_rars.py`** checks those
 expectations against RARS, an independent simulator, wherever RARS follows
 the RISC-V spec. **`fuzz.py`** generates random programs and compares RARS
 with all 13 model/predictor configurations. Since the pipeline must end in
@@ -14,9 +16,9 @@ bug shows up as a difference.
 
 | Command | What | Time |
 |---------|------|------|
-| `make check` | all 96 programs (handout samples, tests/programs, docs/examples) x 15 configurations | about 5 s |
+| `make check` | all 153 programs (handout samples, tests/programs, docs/examples) x 15 configurations, then `check_repl.py` and `check_cli.py` | about 3 s |
 | `python3 tests/run_tests.py -k fp --quick -v` | a subset, 3 configurations | seconds |
-| `python3 tests/check_rars.py` | every `@rars yes` program against RARS | about 30 s |
+| `python3 tests/check_rars.py` | every `@rars yes` program against RARS | about 10 s |
 | `make fuzz` | 200 random programs against RARS and all configurations | about 2 min |
 | `make test` | the handout's smoke test: run the two samples | instant |
 
@@ -29,11 +31,13 @@ then annotation lines (parsed by `tests/annotations.py`):
 # @expect a0=55 t1=0x37 s2=-1          integer registers, decimal or hex
 # @expect-freg fa0=1.5 ft1=0x7fc00000  FP registers: bits, or a float literal (nan = canonical)
 # @expect-fflags 0x10                  fcsr bits 4:0 at the end
-# @expect-status ECALL_EXIT            or ILLEGAL_INSTRUCTION, MEM_FAULT, HALTED
+# @expect-status ECALL_EXIT            or ILLEGAL_INSTRUCTION, MEM_FAULT, HALTED, RUNNING
 # @expect-output "55\n"                program output, C escapes, lines concatenate
+# @expect-error "(line 7): too large"  the assembler must reject it with this message
+# @stdin "42\n"                        program input, C escapes, lines concatenate
 # @expect-mem 0x40=0x12345678          a word at an address in this simulator's layout
 # @rars yes|no                         does the program run identically in RARS (default yes)
-# @args --max-cycles 200               extra simulator options
+# @args --max-cycles 200               extra simulator options (after each configuration's)
 # @varies t4 t5                        registers allowed to differ between models
 ```
 
@@ -47,18 +51,20 @@ models.
 |-----------|----------|
 | `basic/` | every RV32I ALU instruction, shifts, `lui`/`auipc`, x0 |
 | `memory/` | every load/store width, sign/zero extension, little endian, misaligned |
-| `control/` | signed and unsigned branches, branch pseudos, loops, `jal`/`jalr`/`call`/`tail` |
+| `control/` | signed and unsigned branches, branch pseudos, loops, `jal`/`jalr`/`call`/`tail`, an endless loop stopped by `--max-cycles` |
 | `calls/` | recursion (factorial, Fibonacci), callee-saved registers |
 | `rv32m/` | multiply high, divide by zero, overflow |
 | `fp/` | arithmetic, rounding modes, NaN/inf/zero rules, conversions, fused ops, flags, subnormals |
-| `csr/` | Zicsr on `fflags`/`frm`/`fcsr`, the FP CSR pseudos, counters |
-| `syscalls/` | every print service, exit with a code |
-| `hazards/` | RAW chains, load-use, FP chains, long-latency and WAW, int/FP interleaving |
+| `csr/` | Zicsr on `fflags`/`frm`/`fcsr`, the FP CSR pseudos, counters, constants defined later as CSR operands |
+| `syscalls/` | every print service, exit with a code, the reads on whole lines (with `@stdin`) |
+| `hazards/` | RAW chains, load-use, FP chains, long-latency and WAW, int/FP interleaving, a program needing more cycles than instructions |
 | `branches/` | predictor workloads: nested loops, patterns, correlated branches, early exits |
 | `algorithms/` | sorting, matrix multiply (int and float), sieve, gcd, strings, Newton's method |
-| `data/` | data directives, expressions, `%hi`/`%lo` |
-| `prof_syntax/` | the handout's own style: `li reg, label`, `.align` in bytes, data first, the samples |
-| `errors/` | illegal words, out-of-range loads/stores, bad rounding modes, `ebreak`, read-only CSRs |
+| `data/` | data directives, `value : count`, `.eqv`, `.equ`/`.set` (forward references, label aliases), labels, expressions, `%hi`/`%lo` |
+| `pseudo/` | RARS and GNU pseudo-instructions, both `csrw` orders, operands without commas, absolute addresses, encodings and code sizes |
+| `prof_syntax/` | the handout's own style: `li reg, label`, `.align` in bytes, data first, code right after data, the samples |
+| `errors/` | illegal words, out-of-range loads/stores, bad rounding modes, `ebreak`, read-only CSRs, precise faults with a slow integer unit |
+| `asm_errors/` | programs the assembler must reject cleanly, each with its message and line |
 
 ## `run_tests.py`
 
@@ -82,7 +88,28 @@ retired`, memory dumps) and then:
    identical. Cycle counts are not compared.
 
 The odd latencies matter: they change which instructions overlap, so a
-forwarding or WAW bug that the default latencies hide shows up there.
+forwarding or WAW bug that the default latencies hide shows up there. A
+program's `@args` come after each configuration's own options, so `@args
+--latency int=10` gives every pipeline run a slow integer unit on top of its
+other latencies.
+
+A program with `@expect-error` must be rejected by the assembler in every run,
+at once, with an `assembly error` containing the text (line number included);
+a crash, a hang or a successful assembly fails it.
+
+## `check_repl.py` and `check_cli.py`
+
+`check_repl.py` pipes debugger commands into every pipeline configuration:
+breakpoints, then `run`, `regs`, `fregs`, `stats` and `mem` until the program
+ends, and requires the output of every command to equal the single-cycle
+model's (cycle counts aside). Its programs are the scenarios in `tests/repl/`
+(a divide overtaken by younger instructions, a store at the breakpoint, FP
+units, a loop hitting its breakpoint again and again, `step` before `run`) and
+a breakpoint at every instruction of several test programs.
+
+`check_cli.py` checks the single-cycle CPI (cycles / instructions, also after
+a fault), any number of `--dump-mem` ranges, and that an unknown `--hazard` or
+`--bp` name is a usage error.
 
 ```
 $ python3 tests/run_tests.py -k branches --quick -v
@@ -97,8 +124,10 @@ PASS tests/programs/branches/early_exit.s
 Runs each `@rars yes` program in RARS (`java -jar rars1_6.jar nc me sm ...`)
 and compares the registers named in `@expect`/`@expect-freg`, `fflags`, the
 output and the status. It makes the expectations trustworthy without trusting
-this simulator. `@rars no` programs are skipped: they use this simulator's own
-features (the handout syntax, misaligned access, faults) or cover a case where
+this simulator. A program's `--max-cycles` (from `@args`) becomes RARS's step
+limit, and `@stdin` is fed to RARS too. `@rars no` programs are skipped: they
+use this simulator's own features (the handout syntax, misaligned access,
+faults, assembly errors) or cover a case where
 RARS 1.6 breaks the spec (the table in 05-floating-point.md). Set `RARS_JAR`
 if the jar is not at `~/opt/rars/rars1_6.jar`; without Java it skips.
 
@@ -168,6 +197,8 @@ fuzz: 8 programs x 13 configs vs RARS + single-cycle, seed 7 (indices 0-7): 0 fa
   architectural state has one.
 * **What is `@varies` for?** `rdcycle` reads the cycle counter, which differs
   between models by design.
+* **How do you test the debugger?** `check_repl.py` drives it like a user
+  would and compares every stop with the single-cycle model.
 
 ## Likely code changes
 

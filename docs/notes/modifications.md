@@ -22,12 +22,15 @@ expectations updated too.
 
 | Change | Where |
 |--------|-------|
-| add a pseudo-instruction | a `p_...` function and a row in `pseudos[]`, `assembler/asm_instr.c`. Its size must not depend on operand values. |
+| add a pseudo-instruction | a `p_...` function and a row in `pseudos[]`, `assembler/asm_instr.c`. Its size may depend on the operand text, never on a value that can change between passes. |
 | make `li` one instruction for small values | `p_li()`, choosing the size from the syntax (a plain number) so both passes agree; addresses then differ from the handout's |
 | add a directive | a `d_...` function and a row in `directives[]`, `assembler/assembler.c` |
 | make `.align n` mean 2^n | `d_align()` |
 | auto-align `.word` like RARS | `d_integer()`: call `align_to()` first |
 | another entry symbol | the entry-point block at the end of `assemble_file()` |
+| align instructions to 4 bytes instead of 2 | `asm_align_code()` and `code_label()` in `assembler.c` (`% 2` becomes `% 4`); code after data of size 2 mod 4 then moves away from the handout's addresses |
+| require commas between operands again | remove the `split_spaces()` call in `asm_instruction()` |
+| make `.eqv` a numeric symbol like `.equ` | in `assemble_line()` (`assembler.c`) drop the `expand_eqvs()` step and the early `d_eqv()` call, and add `{".eqv", d_equ}` to `directives[]` |
 | reject out-of-range immediates instead of warning | `check_immediate()` in `asm_instr.c`: make it return an `int` status (`asm_error(...)` instead of `asm_warn(...)`) and `TRY()` it in `emit()` |
 
 ## Machine and memory
@@ -38,6 +41,7 @@ expectations updated too.
 | a bigger or moved stack segment | `STACK_SEGMENT_SIZE` in `core/memory.h`, `locate()` in `core/memory.c` |
 | fault on misaligned loads/stores | `exec_memory_access()` in `core/exec.c`: check `x->addr % mem_bytes` and return an error |
 | default memory size or cycle limit | `DEFAULT_MEM_SIZE`, `DEFAULT_MAX_CYCLES` in `main.c` |
+| make `--max-cycles` count clock cycles in the pipeline | `limit_reached()` and `run_batch()` in `ui/cli_display.c`: compare `cpu->cycle_count` in both models and leave `issue_limit` unset (a stop then depends on timing) |
 | another default model, hazard unit or predictor | `o->model` in `parse_args()` (`main.c`); `pipeline_default_config()` in `pipeline/pipeline_state.c` |
 
 ## Pipeline
