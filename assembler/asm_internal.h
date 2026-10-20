@@ -101,8 +101,8 @@ void asm_warn(Assembler* as, const char* fmt, ...);
 /* ---- assembler.c ---- */
 /* Binds pending labels to the current address. */
 int asm_bind_labels(Assembler* as);
-/* Pads the location counter to a multiple of 4 (instructions must be
- * word-aligned) and binds pending labels there. */
+/* Pads the location counter to an even address (an instruction never
+ * starts at an odd one) and binds pending labels there. */
 int asm_align_code(Assembler* as);
 
 /* ---- asm_instr.c ---- */

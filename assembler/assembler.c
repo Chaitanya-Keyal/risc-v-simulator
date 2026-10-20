@@ -88,8 +88,11 @@ int asm_bind_labels(Assembler* as) {
     return ASM_OK;
 }
 
+/* Instructions start at an even address, not a multiple of 4: after data
+ * of size 2 mod 4 the handout runs code at 2 mod 4, and so lays it out
+ * there, but code at an odd address breaks jalr (it clears bit 0). */
 int asm_align_code(Assembler* as) {
-    while (as->addr % 4 != 0) {
+    while (as->addr % 2 != 0) {
         if (as->pass == 2 &&
             memory_write_byte(as->mem, as->addr, 0) != MEM_OK) {
             return asm_error(as, ASM_ERR_MEMORY,
@@ -252,7 +255,7 @@ static int d_section(Assembler* as, const char* name, char** op, int n) {
     }
     /* a label just before a section switch ends what came before it
      * ("msg_end:" after a string), so it is bound here and not after the
-     * padding that word-aligns the next instruction */
+     * padding in front of the next instruction */
     int st = asm_bind_labels(as);
     if (st != ASM_OK) return st;
     as->in_text = strncmp(section, ".text", 5) == 0;
@@ -717,11 +720,12 @@ static bool same_values(const Symbol* a, const Symbol* b, int n) {
     return true;
 }
 
-/* Can execution start at this symbol? Instructions are word-aligned, so a
- * misaligned label is not on one: a "main:" just before ".text" after
- * odd-sized data stays where it stands, before the padding. */
+/* Can execution start at this symbol? Instructions start at even
+ * addresses, so an odd label is not on one: a "main:" in .data just
+ * before ".text" after odd-sized data stays where it stands, before the
+ * padding. */
 static bool code_label(const Symbol* s) {
-    return s && !s->is_constant && s->value % 4 == 0;
+    return s && !s->is_constant && s->value % 2 == 0;
 }
 
 AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,

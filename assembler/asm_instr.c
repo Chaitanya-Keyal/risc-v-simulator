@@ -1036,8 +1036,8 @@ static int split_spaces(char** op, int n, char** out, int max) {
 }
 
 int asm_instruction(Assembler* as, const char* mnemonic, char** ops, int n) {
-    /* Instructions are word-aligned even after odd-sized data, and the
-     * alignment happens before any pc-relative operand is computed. */
+    /* Instructions start at an even address even after odd-sized data,
+     * and the padding happens before any pc-relative operand is computed. */
     TRY(asm_align_code(as));
     static char* split[ASM_MAX_OPERANDS];
     n = split_spaces(ops, n, split, ASM_MAX_OPERANDS);
