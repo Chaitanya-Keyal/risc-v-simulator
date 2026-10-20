@@ -10,6 +10,7 @@ exercises, and `@` annotations give the expected final state.
 | `@expect-fflags 0x10` | fcsr bits 4:0 at the end |
 | `@expect-status ECALL_EXIT` | final status (default `ECALL_EXIT`; also `ILLEGAL_INSTRUCTION`, `MEM_FAULT`, `HALTED`) |
 | `@expect-output "55\n"` | program output (C escapes; several lines concatenate) |
+| `@stdin "42\n"` | program input (C escapes; several lines concatenate); without it stdin is empty |
 | `@expect-mem 0x40=0x12345678` | a word at an absolute address in this simulator's layout |
 | `@rars yes\|no` | whether the program runs identically in RARS (default `yes`) |
 | `@args --max-cycles 200` | extra simulator arguments |

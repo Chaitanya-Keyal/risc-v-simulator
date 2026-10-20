@@ -123,10 +123,9 @@ def run(program: Path, config_args: list[str], exp: dict) -> RunResult:
     cmd = [str(RVSIM), str(program), "--batch", "--stats", *config_args, *exp["args"]]
     for addr in exp["mem"]:
         cmd += ["--dump-mem", hex(addr), "4"]
+    feed = {"stdin": subprocess.DEVNULL} if exp["stdin"] is None else {"input": exp["stdin"]}
     try:
-        proc = subprocess.run(
-            cmd, check=False, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL
-        )
+        proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60, **feed)
     except subprocess.TimeoutExpired:
         return RunResult(ok=False, error="timed out")
     if proc.returncode != 0:

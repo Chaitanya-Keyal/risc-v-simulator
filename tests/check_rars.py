@@ -53,14 +53,15 @@ def rars_status(stderr: str, returncode: int) -> str:
 
 
 def run_rars(jar: Path, path: Path, ann: dict) -> dict:
-    """Run one program in RARS, returning its registers, output and status."""
+    """Run one program in RARS (fed its @stdin), returning its registers, output and status."""
     names = [INT_ABI[i] for i in sorted(ann["regs"])]
     names += [FP_ABI[i] for i in sorted(ann["fregs"])]
     if ann["fflags"] is not None:
         names.append("fflags")
     cmd = ["java", "-Djava.awt.headless=true", "-jar", str(jar)]
     cmd += ["nc", "me", "sm", "ae2", "se3", str(STEP_LIMIT), *names, str(path)]
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=120)
+    feed = {"stdin": subprocess.DEVNULL} if ann["stdin"] is None else {"input": ann["stdin"]}
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=120, **feed)
     values = {}
     for line in proc.stderr.splitlines():
         m = re.fullmatch(r"(\S+)\t0x([0-9a-fA-F]{8})", line.strip())
