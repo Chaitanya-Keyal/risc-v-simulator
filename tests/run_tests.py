@@ -234,7 +234,8 @@ def main() -> int:
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = {pool.submit(test_program, p, configs): p for p in programs}
         for future in concurrent.futures.as_completed(futures):
-            program = futures[future].relative_to(ROOT)
+            path = futures[future]
+            program = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
             problems = future.result()
             if problems:
                 failed += 1
