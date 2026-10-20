@@ -441,6 +441,28 @@ int asm_parse_register(Assembler* as, const char* text, RegClass cls,
     return ASM_OK;
 }
 
+/* Whether the parentheses of "pre(inner)" can only hold a base register.
+ * After a value ("0(s12)", "lbl(s12)", "%lo(x)(s12)") they cannot start an
+ * expression, and "(name)" is one only if a symbol has that name (known
+ * once pass 1 has seen every label). "(4+4)", "val+(4)" and "%lo(val)"
+ * are expressions. */
+static bool base_position(Assembler* as, const char* pre, const char* inner) {
+    size_t len = strlen(pre);
+    if (len == 0) {
+        if (as->pass != 2 || !asm_symbol_start(inner[0])) return false;
+        for (const char* p = inner; *p; p++) {
+            if (!asm_symbol_char(*p)) return false;
+        }
+        return asm_find_symbol(as, inner) == NULL;
+    }
+    if (len >= 3 && (strcmp(pre + len - 3, "%hi") == 0 ||
+                     strcmp(pre + len - 3, "%lo") == 0)) {
+        return false;
+    }
+    char last = pre[len - 1];
+    return asm_symbol_char(last) || last == ')' || last == '\'';
+}
+
 int asm_parse_mem_operand(Assembler* as, const char* text, int32_t* offset,
                           uint32_t* base, bool* is_mem) {
     *is_mem = false;
@@ -465,20 +487,24 @@ int asm_parse_mem_operand(Assembler* as, const char* text, int32_t* offset,
     memcpy(reg, text + open + 1, reg_len);
     reg[reg_len] = '\0';
     char* r = asm_trim(reg);
-    if (!asm_is_register(r, REG_INT)) return ASM_OK; /* "(4+4)" etc. */
-
     memcpy(prefix, text, open);
     prefix[open] = '\0';
     char* pre = asm_trim(prefix);
+    if (!asm_is_register(r, REG_INT) && !base_position(as, pre, r)) {
+        return ASM_OK; /* an expression */
+    }
+
+    *is_mem = true;
+    int st = asm_parse_register(as, r, REG_INT, base);
+    if (st != ASM_OK) return st;
     *offset = 0;
     if (*pre) {
         ExprValue v;
-        int st = asm_eval(as, pre, &v);
+        st = asm_eval(as, pre, &v);
         if (st != ASM_OK) return st;
         *offset = (int32_t)v.value;
     }
-    *is_mem = true;
-    return asm_parse_register(as, r, REG_INT, base);
+    return ASM_OK;
 }
 
 /* ------------------------------------------------------------------ */

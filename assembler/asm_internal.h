@@ -83,8 +83,9 @@ int asm_eval(Assembler* as, const char* text, ExprValue* out);
 bool asm_is_register(const char* text, RegClass cls);
 int asm_parse_register(Assembler* as, const char* text, RegClass cls,
                        uint32_t* out);
-/* "imm(reg)" or "(reg)": sets *is_mem and fills offset/base. Anything else
- * (a bare label or number) leaves *is_mem false. */
+/* "imm(reg)" or "(reg)": sets *is_mem and fills offset/base; a bad name
+ * where only a base register fits ("0(s12)") is an error. Anything else (a
+ * bare label or number, an expression) leaves *is_mem false. */
 int asm_parse_mem_operand(Assembler* as, const char* text, int32_t* offset,
                           uint32_t* base, bool* is_mem);
 /* Decodes a double-quoted string literal with C escapes into out. */
