@@ -321,13 +321,25 @@ static bool pipeline_empty(const Pipeline* p) {
            !p->next.ex_mem.valid && !p->next.mem_wb.valid && p->nfu == 0;
 }
 
+/* True while an instruction that has left ID has not committed */
+static bool in_flight(const Pipeline* p) {
+    return p->draining || p->cur.id_ex.valid || p->cur.ex_mem.valid ||
+           p->cur.mem_wb.valid || p->nfu > 0;
+}
+
 bool pipeline_stopped(const Pipeline* p) {
-    if (p->draining || p->cur.id_ex.valid || p->cur.ex_mem.valid ||
-        p->cur.mem_wb.valid || p->nfu > 0) {
-        return false; /* something is still in flight */
-    }
+    if (in_flight(p)) return false;
     if (p->issued >= p->issue_limit) return true; /* even if IF/ID is empty */
     return p->cur.if_id.valid && hold_reason(p, &p->cur.if_id) != NULL;
+}
+
+void pipeline_set_breakpoints(Pipeline* p, const uint32_t* pcs, int n) {
+    p->breakpoints = pcs;
+    p->nbreak = n;
+    /* Only the oldest instruction that has not committed passes. If it has
+     * issued already (after a 'step'), it completes anyway, and every
+     * instruction still to issue is younger. */
+    p->release = !in_flight(p);
 }
 
 CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem) {

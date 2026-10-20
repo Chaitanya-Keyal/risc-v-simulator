@@ -150,8 +150,10 @@ void pipeline_destroy(Pipeline* p);
 CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem);
 
 /* Breakpoints for a debugger 'run' (NULL, 0 removes them). ID holds an
- * instruction whose pc is one of them, except the first one to issue after
- * this call, so that a run gets past the breakpoint it stopped at. */
+ * instruction whose pc is one of them. As in the single-cycle model, the
+ * run's first instruction (the oldest that has not committed) always runs,
+ * so that a run gets past the breakpoint it stopped at: if nothing is in
+ * flight, that is the first one to issue after this call. */
 void pipeline_set_breakpoints(Pipeline* p, const uint32_t* pcs, int n);
 
 /* True when ID holds the next instruction (issue limit or breakpoint) and

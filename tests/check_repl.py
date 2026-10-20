@@ -11,6 +11,11 @@ then 'run', 'regs', 'fregs', 'stats' and 'mem' until the program ends -- and
 requires every command's output to equal the single-cycle model's, except for
 cycle counts ('stats' is compared on the number of instructions retired).
 
+Some cases first 'step' the pipeline a few clock cycles, so that 'run' starts
+with instructions in flight. The single-cycle model then steps as many
+instructions as the pipeline has committed by then, and 'regs' must agree
+before the breakpoints are set.
+
 Usage: python3 tests/check_repl.py [-k SUBSTRING] [-j JOBS] [-v]
 """
 
@@ -36,6 +41,7 @@ class Case:
     program: str  # relative to the repository root
     breaks: list[int] | None  # addresses, or EVERY
     mem: tuple[int, int] | None = None  # the range 'mem' shows at every stop
+    steps: int = 0  # clock cycles the pipeline steps before the breakpoints
 
 
 CASES = [
@@ -44,6 +50,10 @@ CASES = [
     Case("tests/repl/store_at_breakpoint.s", [0x10, 0x18], mem=(0x30, 8)),
     Case("tests/repl/fp_units.s", [0x20, 0x28, 0x34]),
     Case("tests/repl/factorial_loop.s", [0x0C, 0x20]),
+    # 'run' after 'step': a breakpoint on an instruction that has not issued
+    # yet still stops it (sample1 with docs/notes/demo.md's commands)
+    Case("tests/repl/step_then_run.s", [0x14, 0x1C], steps=6),
+    Case("tests/sample1_sum_loop.s", [0x14], steps=6),
     # a stop before every instruction of some regression programs
     Case("tests/programs/hazards/long_latency.s", EVERY, mem=(0x00, 20)),
     Case("tests/programs/hazards/fp_chain.s", EVERY),
@@ -103,21 +113,31 @@ def first_difference(a: str, b: str) -> str:
     return f"{len(a.splitlines())} vs {len(b.splitlines())} lines"
 
 
-def script(program: str, case: Case, breaks: list[int], ref_args: list[str]) -> list[str]:
-    """The debugger commands for a case: the breakpoints, then 'run' and the
-    state dumps as many times as the reference model takes to end the program."""
+def script(
+    program: str, case: Case, breaks: list[int], ref_args: list[str], stepped: int
+) -> list[str]:
+    """The debugger commands for a case: 'step' and 'regs' if it steps first, the
+    breakpoints, then 'run' and the state dumps as many times as the reference
+    model takes to end the program."""
     at_stop = ["regs", "fregs", "stats"]
     if case.mem:
         at_stop.append(f"mem 0x{case.mem[0]:x} {case.mem[1]}")
     # every run executes at least one instruction, so this many reach the end
     retired = RETIRED.search(simulate([program, "--batch", "--single-cycle", "--stats"]))
     runs = int(retired.group(1)) + 1
-    commands = [f"break 0x{b:x}" for b in breaks] + ["run", *at_stop] * runs
+    commands = [f"step {stepped}", "regs"] if case.steps else []
+    commands += [f"break 0x{b:x}" for b in breaks] + ["run", *at_stop] * runs
     outputs = session(program, ref_args, [*commands, "quit"])
     for i, (command, out) in enumerate(zip(commands, outputs, strict=False)):
         if command == "run" and "status = RUNNING" not in out:
             return [*commands[: i + 1 + len(at_stop)], "quit"]
     raise SessionError(f"the program did not end within {runs} runs")
+
+
+def retired_after(program: str, config_args: list[str], cycles: int) -> int:
+    """How many instructions the pipeline has committed after 'step cycles'."""
+    out = session(program, config_args, [f"step {cycles}", "stats", "quit"])[1]
+    return int(RETIRED.search(out).group(1))
 
 
 def check_case(case: Case, configs: list[tuple[str, list[str]]]) -> list[str]:
@@ -127,16 +147,25 @@ def check_case(case: Case, configs: list[tuple[str, list[str]]]) -> list[str]:
         breaks = executed_addresses(program) if case.breaks is EVERY else case.breaks
         if len(breaks) > MAX_BREAKPOINTS:
             return [f"{len(breaks)} breakpoints, the debugger takes {MAX_BREAKPOINTS}"]
-        commands = script(program, case, breaks, ref_args)
-        ref = session(program, ref_args, commands)
-        if not any("hit breakpoint" in out for out in ref):
-            return [f"[{ref_name}] no breakpoint was hit"]
+        references = {}  # instructions the reference model steps -> its session
         failures = []
         for name, args in others:
-            got = session(program, args, commands)
+            # 'step' counts clock cycles in the pipeline and instructions in the
+            # reference model, which steps those the pipeline has committed
+            stepped = retired_after(program, args, case.steps) if case.steps else 0
+            if stepped not in references:
+                commands = script(program, case, breaks, ref_args, stepped)
+                references[stepped] = commands, session(program, ref_args, commands)
+            commands, ref = references[stepped]
+            if not any("hit breakpoint" in out for out in ref):
+                return [f"[{ref_name}] no breakpoint was hit"]
+            mine = [f"step {case.steps}", *commands[1:]] if case.steps else commands
+            got = session(program, args, mine)
             runs = 0
             for command, want, have in zip(commands, ref, got, strict=True):
                 runs += command == "run"
+                if command.startswith("step"):
+                    continue  # a different count; the 'regs' after it must agree
                 a, b = comparable(command, want), comparable(command, have)
                 if a != b:
                     diff = first_difference(a, b)
