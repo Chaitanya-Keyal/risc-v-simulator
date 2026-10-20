@@ -6,7 +6,8 @@
 #     repeated until every value has settled, so LEN is 13 at its first use;
 #   * a constant set from a label is an address, so a branch, j, jal, call
 #     or tail to such an alias is pc-relative, like one to the label itself;
-#   * a negative constant keeps its sign in expressions (NEG / 2 = -4).
+#   * a negative constant keeps its sign in expressions (NEG / 2 = -4);
+#   * .end ends the source: the lines after it are never assembled.
 #
 # @expect-output "Hello, world\n"
 # @expect s0=10 s1=15 s2=2 s3=13 s4=6 s5=20 s6=-4 s7=-4
@@ -80,3 +81,6 @@ exit:
 msg:
     .ascii "Hello, world\n"
 msg_end:
+
+    .end
+    Anything here is ignored, even text that is not assembly at all.

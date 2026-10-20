@@ -42,6 +42,7 @@ typedef struct {
     uint32_t end;  /* one past the highest byte emitted so far */
     bool in_text;  /* inside a .text section */
     bool strict;   /* undefined symbols are errors even in pass 1 */
+    bool ended;    /* .end seen: the rest of the source is ignored */
     bool have_text_start;
     uint32_t text_start; /* address of the first instruction in .text */
     Symbol* symbols;

@@ -443,6 +443,16 @@ static int d_equ(Assembler* as, const char* name, char** op, int n) {
     return define_constant(as, op[0], &v);
 }
 
+/* .end: the rest of the source is ignored, as in GNU as */
+static int d_end(Assembler* as, const char* name, char** op, int n) {
+    (void)op;
+    if (n != 0) {
+        return asm_error(as, ASM_ERR_SYNTAX, "'%s' takes no operands", name);
+    }
+    as->ended = true;
+    return ASM_OK;
+}
+
 static const struct {
     const char* name;
     DirectiveFn fn;
@@ -461,6 +471,7 @@ static const struct {
     {".string", d_string},   {".space", d_space},      {".zero", d_space},
     {".skip", d_space},      {".align", d_align},      {".balign", d_align},
     {".p2align", d_align},   {".equ", d_equ},          {".set", d_equ},
+    {".end", d_end},
 };
 
 static int directive(Assembler* as, const char* name, char** op, int n) {
@@ -684,10 +695,11 @@ static AsmStatus walk_source(Assembler* as, const SrcLine* lines, int nlines) {
     as->addr = 0;
     as->end = 0;
     as->in_text = true;
+    as->ended = false;
     as->have_text_start = false;
     clear_eqvs(as);
     AsmStatus status = ASM_OK;
-    for (int i = 0; i < nlines && status == ASM_OK; i++) {
+    for (int i = 0; i < nlines && status == ASM_OK && !as->ended; i++) {
         as->lineno = lines[i].lineno;
         status = (AsmStatus)assemble_line(as, lines[i].text);
     }
