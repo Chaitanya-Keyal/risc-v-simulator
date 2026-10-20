@@ -2,11 +2,11 @@
 #   * blanks may separate a label from its colon ("main :", "loop<TAB>:"),
 #     also with an instruction on the same line, as the handout and RARS
 #     accept;
-#   * a label just before a section directive binds where it stands:
+#   * a label just before leaving a data section binds where it stands:
 #     msg_end comes right after the 3-byte string, although the code that
-#     follows is padded to a word boundary (so msg_end - msg = 3);
-#   * a label in front of an instruction moves with it to the aligned
-#     address (main is word-aligned);
+#     follows starts after a padding byte (so msg_end - msg = 3);
+#   * a label in front of an instruction moves with it past the padding
+#     (main is at 4, so main & 3 = 0);
 #   * a name may have 63 characters (a longer one is an error, also where
 #     it is only used, so it never matches a shorter label).
 #

@@ -253,11 +253,14 @@ static int d_section(Assembler* as, const char* name, char** op, int n) {
         if (n < 1) return asm_error(as, ASM_ERR_SYNTAX, "expected a section");
         section = op[0];
     }
-    /* a label just before a section switch ends what came before it
+    /* a label just before leaving a data section ends the data before it
      * ("msg_end:" after a string), so it is bound here and not after the
-     * padding in front of the next instruction */
-    int st = asm_bind_labels(as);
-    if (st != ASM_OK) return st;
+     * padding in front of the next instruction. One pending in .text (the
+     * default section) still moves with the instruction it labels. */
+    if (!as->in_text) {
+        int st = asm_bind_labels(as);
+        if (st != ASM_OK) return st;
+    }
     as->in_text = strncmp(section, ".text", 5) == 0;
     return ASM_OK;
 }
