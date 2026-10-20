@@ -177,13 +177,26 @@ static int constant_operand(Assembler* as, const char* text, int64_t* out) {
     return ASM_OK;
 }
 
-/* Pads with `fill` up to the next multiple of `boundary`. */
-static int align_to(Assembler* as, uint32_t boundary, uint8_t fill) {
-    while (as->addr % boundary != 0) {
-        int st = emit_byte(as, fill);
-        if (st != ASM_OK) return st;
+/* Fails at once if `count` items of `size` bytes do not fit in memory, so
+ * that a huge count is an error instead of a very long loop in pass 1 (the
+ * only pass that does not write memory). */
+static int check_room(Assembler* as, uint64_t count, int size) {
+    uint64_t room = as->addr < as->mem->size ? as->mem->size - as->addr : 0;
+    if (count > room / (uint64_t)size) {
+        return asm_error(as, ASM_ERR_MEMORY,
+                         "data directive writes past end of memory");
     }
     return ASM_OK;
+}
+
+/* Pads with `fill` up to the next multiple of `boundary`. */
+static int align_to(Assembler* as, uint32_t boundary, uint8_t fill) {
+    uint32_t padding = (boundary - as->addr % boundary) % boundary;
+    int st = check_room(as, padding, 1);
+    for (uint32_t i = 0; st == ASM_OK && i < padding; i++) {
+        st = emit_byte(as, fill);
+    }
+    return st;
 }
 
 /* ------------------------------------------------------------------ */
@@ -286,11 +299,11 @@ static int d_space(Assembler* as, const char* name, char** op, int n) {
         return asm_error(as, ASM_ERR_BAD_OPERAND, "negative size %lld",
                          (long long)count);
     }
-    for (int64_t i = 0; i < count; i++) {
+    st = check_room(as, (uint64_t)count, 1);
+    for (int64_t i = 0; st == ASM_OK && i < count; i++) {
         st = emit_byte(as, (uint8_t)fill);
-        if (st != ASM_OK) return st;
     }
-    return ASM_OK;
+    return st;
 }
 
 /* .align n pads to a multiple of n BYTES -- the original assembler's
@@ -312,6 +325,9 @@ static int d_align(Assembler* as, const char* name, char** op, int n) {
     } else if (value <= 0) {
         return asm_error(as, ASM_ERR_SYNTAX, "%s expects a positive integer",
                          name);
+    } else if (value > UINT32_MAX) {
+        return asm_error(as, ASM_ERR_BAD_OPERAND, "%s %lld is too large", name,
+                         (long long)value);
     }
     return align_to(as, (uint32_t)value, (uint8_t)fill);
 }

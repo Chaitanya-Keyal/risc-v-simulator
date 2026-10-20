@@ -115,11 +115,13 @@ Symbol* asm_find_symbol(Assembler* as, const char* name) {
  * Operands: numbers (decimal, 0x hex, 0b binary, 0-prefixed octal),
  * character literals ('a', '\n'), symbols, parenthesised expressions, and
  * %hi(expr) / %lo(expr), which split an absolute address for lui + addi.
+ * Arithmetic is on 64 bits and wraps around (INT64_MIN / -1 included).
  * Undefined symbols are tolerated in pass 1 (they read as 0): only pass 2
  * reports them, once every label is known. */
 
 typedef struct {
     Assembler* as;
+    const char* text; /* the whole expression, for messages */
     const char* p;
     int status;
     bool uses_label;
@@ -285,13 +287,16 @@ static int64_t parse_primary(ExprParser* e) {
     return fail(e, ASM_ERR_BAD_OPERAND, "expected a value at '%s'", e->p);
 }
 
+/* -v, +, - and * are done on uint64_t: signed overflow is undefined in C */
+static int64_t negate(int64_t v) { return (int64_t)(0 - (uint64_t)v); }
+
 static int64_t parse_unary(ExprParser* e) {
     skip_spaces(e);
     char c = *e->p;
     if (c == '-' || c == '+' || c == '~') {
         e->p++;
         int64_t v = parse_unary(e);
-        return c == '-' ? -v : c == '~' ? ~v : v;
+        return c == '-' ? negate(v) : c == '~' ? ~v : v;
     }
     return parse_primary(e);
 }
@@ -306,10 +311,12 @@ static int64_t parse_product(ExprParser* e) {
         e->p++;
         int64_t r = parse_unary(e);
         if (op == '*') {
-            v *= r;
+            v = (int64_t)((uint64_t)v * (uint64_t)r);
         } else if (r == 0) {
-            return fail(e, ASM_ERR_BAD_OPERAND, "division by zero in '%s'",
-                        e->p);
+            v = fail(e, ASM_ERR_BAD_OPERAND, "division by zero in '%s'",
+                     e->text);
+        } else if (r == -1) { /* INT64_MIN / -1 does not fit */
+            v = op == '/' ? negate(v) : 0;
         } else {
             v = op == '/' ? v / r : v % r;
         }
@@ -323,8 +330,8 @@ static int64_t parse_sum(ExprParser* e) {
         char op = *e->p;
         if (op != '+' && op != '-') return v;
         e->p++;
-        int64_t r = parse_product(e);
-        v = op == '+' ? v + r : v - r;
+        uint64_t r = (uint64_t)parse_product(e);
+        v = (int64_t)(op == '+' ? (uint64_t)v + r : (uint64_t)v - r);
     }
 }
 
@@ -336,8 +343,15 @@ static int64_t parse_shift(ExprParser* e) {
         bool right = e->p[0] == '>' && e->p[1] == '>';
         if (!left && !right) return v;
         e->p += 2;
-        int64_t r = parse_sum(e) & 63;
-        v = left ? (int64_t)((uint64_t)v << r) : v >> r;
+        int64_t r = parse_sum(e);
+        if (r < 0) {
+            v = fail(e, ASM_ERR_BAD_OPERAND, "negative shift count in '%s'",
+                     e->text);
+        } else if (r > 63) { /* every bit is shifted out */
+            v = left || v >= 0 ? 0 : -1;
+        } else {
+            v = left ? (int64_t)((uint64_t)v << r) : v >> r;
+        }
     }
 }
 
@@ -369,7 +383,7 @@ static int64_t parse_or(ExprParser* e) {
 }
 
 int asm_eval(Assembler* as, const char* text, ExprValue* out) {
-    ExprParser e = {as, text, ASM_OK, false};
+    ExprParser e = {as, text, text, ASM_OK, false};
     if (*text == '\0') {
         return asm_error(as, ASM_ERR_SYNTAX, "missing operand");
     }
