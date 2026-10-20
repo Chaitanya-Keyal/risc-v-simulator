@@ -2,10 +2,12 @@
 
 #include "branch_predictor_interface.h"
 
-static const struct {
+typedef struct {
     const char* name;
     BranchPredictor* (*create)(void);
-} predictors[] = {
+} PredictorEntry;
+
+static const PredictorEntry predictors[] = {
     {"static-nt", bp_static_not_taken_create},
     {"static-t", bp_static_taken_create},
     {"btfn", bp_btfn_create},
@@ -14,11 +16,16 @@ static const struct {
     {"gshare", bp_gshare_create},
 };
 
-BranchPredictor* branch_predictor_create(const char* name) {
+static const PredictorEntry* find(const char* name) {
     for (size_t i = 0; i < sizeof(predictors) / sizeof(predictors[0]); i++) {
-        if (strcmp(name, predictors[i].name) == 0) {
-            return predictors[i].create();
-        }
+        if (strcmp(name, predictors[i].name) == 0) return &predictors[i];
     }
     return NULL;
 }
+
+BranchPredictor* branch_predictor_create(const char* name) {
+    const PredictorEntry* e = find(name);
+    return e ? e->create() : NULL;
+}
+
+bool branch_predictor_exists(const char* name) { return find(name) != NULL; }

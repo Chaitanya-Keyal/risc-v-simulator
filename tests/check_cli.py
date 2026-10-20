@@ -4,7 +4,9 @@
   * the statistics' CPI is cycles / instructions retired in both models, also
     after a fault (a faulting instruction uses a cycle but does not retire),
     and 0 before anything has retired;
-  * --dump-mem may be given any number of times.
+  * --dump-mem may be given any number of times;
+  * an unknown --hazard or --bp name is a usage error with either model, before
+    anything is printed on stdout.
 
 Usage: python3 tests/check_cli.py
 """
@@ -71,7 +73,28 @@ def check_dump_mem() -> list[str]:
     return problems
 
 
-CHECKS = [check_cpi, check_dump_mem]
+def check_bad_names() -> list[str]:
+    """Misspelt pipeline options are rejected while the options are parsed."""
+    problems = []
+    for model in MODELS:
+        for option in (["--hazard", "forwrding"], ["--bp", "2-bit"], ["--bp=gshare2"]):
+            proc = rvsim(str(ROOT / "tests/sample1_sum_loop.s"), "--batch", *model, *option)
+            name = option[-1].partition("=")[2] or option[-1]
+            if (
+                proc.returncode != 1
+                or proc.stdout
+                or f"'{name}'" not in proc.stderr
+                or "usage:" not in proc.stderr
+            ):
+                shown = " ".join(option)
+                problems.append(
+                    f"{model[1]} {shown}: exit code {proc.returncode},"
+                    f" {len(proc.stdout)} bytes on stdout, stderr {proc.stderr[:60]!r}"
+                )
+    return problems
+
+
+CHECKS = [check_cpi, check_dump_mem, check_bad_names]
 
 
 def main() -> int:

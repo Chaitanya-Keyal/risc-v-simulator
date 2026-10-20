@@ -40,6 +40,9 @@ struct BranchPredictor {
  * is unknown. */
 BranchPredictor* branch_predictor_create(const char* name);
 
+/* True if `name` is one of BRANCH_PREDICTOR_NAMES. */
+bool branch_predictor_exists(const char* name);
+
 #define BRANCH_PREDICTOR_NAMES "static-nt, static-t, btfn, 1bit, 2bit, gshare"
 
 /* Pattern-history tables have 2^10 entries, indexed by pc bits [11:2]. */

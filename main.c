@@ -63,6 +63,14 @@ static const char* option_value(int argc, char** argv, int* i,
     return NULL;
 }
 
+/* An unknown --hazard or --bp name is an error with either model. */
+static bool pipeline_names_ok(const PipelineConfig* cfg) {
+    char msg[160];
+    if (pipeline_check_config(cfg, msg, sizeof(msg))) return true;
+    fprintf(stderr, "%s\n", msg);
+    return false;
+}
+
 static bool parse_args(int argc, char** argv, Options* o) {
     memset(o, 0, sizeof(*o));
     o->model = MODEL_PIPELINE;
@@ -99,8 +107,10 @@ static bool parse_args(int argc, char** argv, Options* o) {
             }
         } else if ((v = option_value(argc, argv, &i, "--hazard"))) {
             o->pipeline.hazard = v;
+            if (!pipeline_names_ok(&o->pipeline)) return false;
         } else if ((v = option_value(argc, argv, &i, "--bp"))) {
             o->pipeline.predictor = v;
+            if (!pipeline_names_ok(&o->pipeline)) return false;
         } else if ((v = option_value(argc, argv, &i, "--latency"))) {
             if (!functional_units_parse(o->pipeline.units, v)) {
                 fprintf(stderr,

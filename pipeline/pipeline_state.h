@@ -136,6 +136,11 @@ typedef struct {
 
 void pipeline_default_config(PipelineConfig* cfg);
 
+/* Returns false (with a message in err) if cfg names an unknown hazard unit
+ * or branch predictor. */
+bool pipeline_check_config(const PipelineConfig* cfg, char* err,
+                           size_t err_size);
+
 /* Returns NULL (with a message in err) if the configuration is invalid. */
 Pipeline* pipeline_create(const PipelineConfig* cfg, uint32_t entry_pc,
                           char* err, size_t err_size);

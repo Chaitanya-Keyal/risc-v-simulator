@@ -12,30 +12,36 @@ void pipeline_default_config(PipelineConfig* cfg) {
     functional_units_default(cfg->units);
 }
 
-Pipeline* pipeline_create(const PipelineConfig* cfg, uint32_t entry_pc,
-                          char* err, size_t err_size) {
-    const HazardDetector* hazard = hazard_detector_find(cfg->hazard);
-    if (!hazard) {
+bool pipeline_check_config(const PipelineConfig* cfg, char* err,
+                           size_t err_size) {
+    if (!hazard_detector_find(cfg->hazard)) {
         snprintf(err, err_size,
                  "unknown hazard unit '%s' (choose naive or forwarding)",
                  cfg->hazard);
-        return NULL;
+        return false;
     }
-    BranchPredictor* predictor = branch_predictor_create(cfg->predictor);
-    if (!predictor) {
+    if (!branch_predictor_exists(cfg->predictor)) {
         snprintf(err, err_size,
                  "unknown branch predictor '%s' (choose " BRANCH_PREDICTOR_NAMES
                  ")",
                  cfg->predictor);
-        return NULL;
+        return false;
     }
+    return true;
+}
+
+Pipeline* pipeline_create(const PipelineConfig* cfg, uint32_t entry_pc,
+                          char* err, size_t err_size) {
+    if (!pipeline_check_config(cfg, err, err_size)) return NULL;
+    BranchPredictor* predictor = branch_predictor_create(cfg->predictor);
     Pipeline* p = calloc(1, sizeof(*p));
-    if (!p) {
-        predictor->destroy(predictor);
+    if (!predictor || !p) {
+        if (predictor) predictor->destroy(predictor);
+        free(p);
         snprintf(err, err_size, "out of memory");
         return NULL;
     }
-    p->hazard = hazard;
+    p->hazard = hazard_detector_find(cfg->hazard);
     p->predictor = predictor;
     memcpy(p->units, cfg->units, sizeof(p->units));
     p->fetch_pc = entry_pc;
