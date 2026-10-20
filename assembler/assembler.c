@@ -225,6 +225,44 @@ static int d_section(Assembler* as, const char* name, char** op, int n) {
     return ASM_OK;
 }
 
+/* The first ':' outside a character or string literal, or NULL. */
+static char* find_colon(char* s) {
+    char quote = 0;
+    for (; *s; s++) {
+        if (quote) {
+            if (*s == '\\' && s[1]) {
+                s++;
+            } else if (*s == quote) {
+                quote = 0;
+            }
+        } else if (*s == '"' || *s == '\'') {
+            quote = *s;
+        } else if (*s == ':') {
+            return s;
+        }
+    }
+    return NULL;
+}
+
+/* RARS's "value : count" as the only operand stores `count` copies of the
+ * value: cuts op[0] down to the value and returns the count (else 1). */
+static int repeat_count(Assembler* as, char** op, int n, int size,
+                        int64_t* count) {
+    *count = 1;
+    char* colon = n == 1 ? find_colon(op[0]) : NULL;
+    if (!colon) return ASM_OK;
+    *colon = '\0';
+    op[0] = asm_trim(op[0]);
+    int st = constant_operand(as, asm_trim(colon + 1), count);
+    if (st != ASM_OK) return st;
+    if (*count <= 0) {
+        return asm_error(as, ASM_ERR_BAD_OPERAND,
+                         "repeat count %lld is not positive",
+                         (long long)*count);
+    }
+    return check_room(as, (uint64_t)*count, size);
+}
+
 /* .byte/.half/.word/.dword v1, v2, ... (values may be labels) */
 static int d_integer(Assembler* as, const char* name, char** op, int n) {
     int bytes = 4;
@@ -238,20 +276,25 @@ static int d_integer(Assembler* as, const char* name, char** op, int n) {
         bytes = 8;
     }
     if (n == 0) return asm_error(as, ASM_ERR_SYNTAX, "%s needs values", name);
-    for (int i = 0; i < n; i++) {
+    int64_t count;
+    int st = repeat_count(as, op, n, bytes, &count);
+    for (int i = 0; st == ASM_OK && i < n; i++) {
         ExprValue v;
-        int st = asm_eval(as, op[i], &v);
-        if (st == ASM_OK) st = emit_value(as, (uint64_t)v.value, bytes);
-        if (st != ASM_OK) return st;
+        st = asm_eval(as, op[i], &v);
+        for (int64_t k = 0; st == ASM_OK && k < count; k++) {
+            st = emit_value(as, (uint64_t)v.value, bytes);
+        }
     }
-    return ASM_OK;
+    return st;
 }
 
 /* .float / .double v1, v2, ... (decimal, hex float, inf, nan) */
 static int d_float(Assembler* as, const char* name, char** op, int n) {
     bool dbl = strcmp(name, ".double") == 0;
     if (n == 0) return asm_error(as, ASM_ERR_SYNTAX, "%s needs values", name);
-    for (int i = 0; i < n; i++) {
+    int64_t count;
+    int st = repeat_count(as, op, n, dbl ? 8 : 4, &count);
+    for (int i = 0; st == ASM_OK && i < n; i++) {
         char* end;
         uint64_t bits = 0;
         if (dbl) {
@@ -267,10 +310,11 @@ static int d_float(Assembler* as, const char* name, char** op, int n) {
             return asm_error(as, ASM_ERR_BAD_OPERAND,
                              "'%s' is not a floating-point number", op[i]);
         }
-        int st = emit_value(as, bits, dbl ? 8 : 4);
-        if (st != ASM_OK) return st;
+        for (int64_t k = 0; st == ASM_OK && k < count; k++) {
+            st = emit_value(as, bits, dbl ? 8 : 4);
+        }
     }
-    return ASM_OK;
+    return st;
 }
 
 /* .ascii "..." (no terminator), .asciz/.string "..." (NUL-terminated) */
