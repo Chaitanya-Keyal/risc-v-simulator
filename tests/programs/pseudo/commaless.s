@@ -4,8 +4,10 @@
 #
 #   t0 = 10 - 1 = 9; stored at 8(sp) and loaded back twice; t3 = 9 + 9
 #   t5 = 7 - 18 = -11; s2 = (7.0 + 7.0) converted = 14; frm = 1 (rtz)
+#   ft2 = 14.0, stored at (sp) and loaded back
 #
 # @expect t0=9 t1=9 t2=9 t3=18 t4=7 t5=-11 s0=0 s1=1 s2=14 s3=1 s4=1
+# @expect-freg ft2=14.0
 # @expect-output "ok\n"
 # @rars yes
 
@@ -37,6 +39,8 @@ same:
     fcvt.s.w ft0 t4
     fadd.s ft1 ft0 ft0
     fcvt.w.s s2 ft1 rtz
+    fsw ft1 (sp)            # an FP register ends its operand too
+    flw ft2 (sp)
     li t6 1
     csrw t6 frm
     csrr s3 frm
