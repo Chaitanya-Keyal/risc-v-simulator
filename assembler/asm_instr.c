@@ -305,6 +305,33 @@ static int jump_base(Assembler* as, const char* text, int32_t* offset,
     return asm_parse_register(as, text, REG_INT, base);
 }
 
+/* A fence predecessor or successor set: a number 0..15 (RARS) or some of
+ * the letters i, o, r, w in that order (GNU: "rw", "iorw"). */
+static int fence_set(Assembler* as, const char* text, int32_t* out) {
+    static const char letters[] = "iorw"; /* bits 3..0 */
+    size_t len = strspn(text, letters);
+    bool ok;
+    if (len > 0 && text[len] == '\0') {
+        int last = -1;
+        ok = true;
+        *out = 0;
+        for (const char* p = text; *p && ok; p++) {
+            int bit = (int)(strchr(letters, *p) - letters);
+            ok = bit > last;
+            last = bit;
+            *out |= 8 >> bit;
+        }
+    } else {
+        TRY(value(as, text, out));
+        ok = *out >= 0 && *out <= 15;
+    }
+    if (ok) return ASM_OK;
+    return asm_error(as, ASM_ERR_BAD_OPERAND,
+                     "'%s' is not a fence set (0..15, or i, o, r, w in that "
+                     "order)",
+                     text);
+}
+
 /* ------------------------------------------------------------------ */
 /* Registered (real) instructions                                     */
 /* ------------------------------------------------------------------ */
@@ -450,11 +477,20 @@ static int real_instruction(Assembler* as, const InstructionHandler* h,
             }
             return emit(as, h, f);
 
-        case FMT_FENCE:
-            /* operands such as "rw, rw" are accepted and ignored: fence
-             * orders everything (pred = succ = iorw) */
-            f.imm = h->funct3 == 0 ? 0x0FF : 0;
+        case FMT_FENCE: {
+            if (h->funct3 != 0 || n == 0) { /* fence.i, or fence alone */
+                TRY(expect_count(as, n, 0, h->mnemonic));
+                f.imm = h->funct3 == 0 ? 0x0FF : 0; /* iorw, iorw */
+                return emit(as, h, f);
+            }
+            /* fence pred, succ: imm[7:4] = pred, imm[3:0] = succ */
+            int32_t pred, succ;
+            TRY(expect_count(as, n, 2, "fence [pred, succ]"));
+            TRY(fence_set(as, op[0], &pred));
+            TRY(fence_set(as, op[1], &succ));
+            f.imm = (pred << 4) | succ;
             return emit(as, h, f);
+        }
     }
     return asm_error(as, ASM_ERR_SYNTAX, "unhandled instruction format");
 }
@@ -847,6 +883,13 @@ static int p_unimp(Assembler* as, char** op, int n) {
     return csr_insn(as, "csrrw", 0, 0xC00, 0);
 }
 
+/* fence.tso -> fence rw, rw with fm = 1000 (0x8330000f) */
+static int p_fence_tso(Assembler* as, char** op, int n) {
+    (void)op;
+    TRY(expect_count(as, n, 0, "fence.tso"));
+    return emit_named(as, "fence", fields(0, 0, 0, 0x833));
+}
+
 typedef struct {
     const char* name;
     int (*expand)(Assembler* as, char** op, int n);
@@ -915,6 +958,7 @@ static const Pseudo pseudos[] = {
     {"fsrmi", p_fsrmi},
     {"fsflagsi", p_fsflagsi},
     {"unimp", p_unimp},
+    {"fence.tso", p_fence_tso},
 };
 
 int asm_instruction(Assembler* as, const char* mnemonic, char** ops, int n) {

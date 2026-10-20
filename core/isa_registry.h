@@ -48,7 +48,7 @@ typedef enum {
     FMT_R4,      /* rd, rs1, rs2, rs3             e.g. fmadd.s f0,f1,f2,f3  */
     FMT_CSR,     /* rd, csr, rs1                  e.g. csrrw t0, fcsr, t1   */
     FMT_CSR_I,   /* rd, csr, uimm5                e.g. csrrwi t0, frm, 1    */
-    FMT_FENCE    /* optional operands, ignored    e.g. fence rw, rw         */
+    FMT_FENCE    /* [pred, succ]                  e.g. fence rw, rw         */
 } InstrFormat;
 
 /* Which register file an operand lives in */
