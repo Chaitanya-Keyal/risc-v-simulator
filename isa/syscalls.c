@@ -20,13 +20,31 @@ static void memory_fault(CPUState* cpu, uint32_t addr) {
     fault_apply(cpu, &f);
 }
 
-/* One line of stdin without the newline ("" at end of input). */
-static void read_line(char* buf, size_t size) {
-    if (!fgets(buf, (int)size, stdin)) {
-        buf[0] = '\0';
-        return;
+/* Reads one whole line of stdin the way RARS does (Java's readLine): the
+ * line ends at "\n", "\r\n" or a lone "\r", and the terminator is dropped.
+ * Returns it NUL-terminated in a malloc'ed buffer that the caller frees,
+ * with its length in *len, or NULL (and *len = 0) at the end of input. If
+ * memory runs out, the rest of the line is discarded (NULL if nothing could
+ * be allocated). */
+static char* read_line(size_t* len) {
+    *len = 0;
+    int c = getchar();
+    if (c == EOF) return NULL;
+    size_t cap = 64;
+    char* line = malloc(cap);
+    if (!line) return NULL;
+    for (; c != EOF && c != '\n' && c != '\r'; c = getchar()) {
+        if (*len + 1 == cap) {
+            char* grown = realloc(line, cap * 2);
+            if (!grown) continue;
+            line = grown;
+            cap *= 2;
+        }
+        line[(*len)++] = (char)c;
     }
-    buf[strcspn(buf, "\r\n")] = '\0';
+    if (c == '\r' && (c = getchar()) != '\n' && c != EOF) ungetc(c, stdin);
+    line[*len] = '\0';
+    return line;
 }
 
 static void print_string(CPUState* cpu, const Memory* mem, uint32_t addr) {
@@ -113,6 +131,8 @@ void syscall_ecall(CPUState* cpu, Memory* mem, DecodedInstr* instr) {
     uint32_t a2 = cpu_read_reg(cpu, REG_A2);
     uint32_t service = cpu_read_reg(cpu, REG_A7);
     char text[64];
+    char* line;
+    size_t len;
 
     switch (service) {
         case 1: /* print int */
@@ -127,12 +147,15 @@ void syscall_ecall(CPUState* cpu, Memory* mem, DecodedInstr* instr) {
             print_string(cpu, mem, a0);
             break;
         case 5: /* read int (decimal; a line without a number reads as 0) */
-            read_line(text, sizeof(text));
-            cpu_write_reg(cpu, REG_A0, (uint32_t)strtol(text, NULL, 10));
+            line = read_line(&len);
+            cpu_write_reg(cpu, REG_A0,
+                          line ? (uint32_t)strtol(line, NULL, 10) : 0);
+            free(line);
             break;
         case 6: { /* read float */
-            read_line(text, sizeof(text));
-            float f = strtof(text, NULL);
+            line = read_line(&len);
+            float f = line ? strtof(line, NULL) : 0.0f;
+            free(line);
             uint32_t bits;
             memcpy(&bits, &f, sizeof(bits));
             cpu_write_freg(cpu, FREG_FA0, bits);
