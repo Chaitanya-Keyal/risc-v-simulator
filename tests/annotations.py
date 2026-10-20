@@ -8,6 +8,7 @@ comment annotations (see tests/programs/README.md for the full list):
     # @expect-fflags 0x10                  fcsr bits 4:0 at the end
     # @expect-status ECALL_EXIT            ILLEGAL_INSTRUCTION, MEM_FAULT, HALTED, ...
     # @expect-output "55\\n"               program stdout (C escapes, lines concatenate)
+    # @expect-error "too large"            assembly fails, with this in the message
     # @stdin "42\\n"                       program stdin (C escapes, lines concatenate)
     # @expect-mem 0x40=0x12345678          word at an absolute address in our layout
     # @rars yes|no                         does the program run identically in RARS?
@@ -124,6 +125,8 @@ def parse_annotations(path) -> dict:
       fflags  int | None      expected fcsr.fflags
       status  str             expected final status (default ECALL_EXIT)
       output  str | None      expected program output (None: not checked)
+      error   str | None      the assembler must reject the program with a
+                              message containing this (status ASSEMBLY_ERROR)
       stdin   str | None      input fed to the program (None: no input at all)
       mem     {addr: word}    expected memory words (our layout)
       rars    bool            runs identically in RARS
@@ -137,6 +140,7 @@ def parse_annotations(path) -> dict:
         "fflags": None,
         "status": "ECALL_EXIT",
         "output": None,
+        "error": None,
         "stdin": None,
         "mem": {},
         "rars": True,
@@ -164,6 +168,9 @@ def parse_annotations(path) -> dict:
                 ann["status"] = rest.split()[0]
             elif tag == "expect-output":
                 ann["output"] = (ann["output"] or "") + parse_c_string(rest)
+            elif tag == "expect-error":
+                ann["error"] = parse_c_string(rest)
+                ann["status"] = "ASSEMBLY_ERROR"
             elif tag == "stdin":
                 ann["stdin"] = (ann["stdin"] or "") + parse_c_string(rest)
             elif tag == "expect-mem":

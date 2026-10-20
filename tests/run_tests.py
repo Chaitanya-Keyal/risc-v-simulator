@@ -21,6 +21,10 @@ changes the units it names, so "@args --latency int=10" runs every pipeline
 configuration with a 10-cycle integer unit on top of its other latencies (the
 single-cycle model ignores it).
 
+A program with @expect-error is one the assembler must reject: every run has
+to fail at once with an "assembly error" whose message contains the text
+(status ASSEMBLY_ERROR), never crash, hang or assemble.
+
 Usage: python3 tests/run_tests.py [-k SUBSTRING] [--quick] [-j JOBS] [-v] [files...]
 """
 
@@ -133,8 +137,11 @@ def run(program: Path, config_args: list[str], exp: dict) -> RunResult:
         proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=60, **feed)
     except subprocess.TimeoutExpired:
         return RunResult(ok=False, error="timed out")
+    message = proc.stderr.strip()
+    if exp["error"] is not None and proc.returncode == 1 and message.startswith("assembly error"):
+        return RunResult(ok=True, status="ASSEMBLY_ERROR", fault=message)
     if proc.returncode != 0:
-        return RunResult(ok=False, error=f"exit code {proc.returncode}: {proc.stderr.strip()}")
+        return RunResult(ok=False, error=f"exit code {proc.returncode}: {message}")
     return parse_output(proc.stdout)
 
 
@@ -155,6 +162,8 @@ def check_expectations(res: RunResult, exp: dict) -> list[str]:
         problems.append(f"fflags = 0x{res.fcsr & 0x1F:02x}, expected 0x{exp['fflags']:02x}")
     if res.status != exp["status"]:
         problems.append(f"status {res.status} ({res.fault}), expected {exp['status']}")
+    elif exp["error"] is not None and exp["error"] not in res.fault:
+        problems.append(f"message {res.fault!r}, expected one containing {exp['error']!r}")
     if exp["output"] is not None and res.output != exp["output"]:
         problems.append(f"output {res.output!r}, expected {exp['output']!r}")
     for addr, want in exp["mem"].items():
