@@ -717,6 +717,13 @@ static bool same_values(const Symbol* a, const Symbol* b, int n) {
     return true;
 }
 
+/* Can execution start at this symbol? Instructions are word-aligned, so a
+ * misaligned label is not on one: a "main:" just before ".text" after
+ * odd-sized data stays where it stands, before the padding. */
+static bool code_label(const Symbol* s) {
+    return s && !s->is_constant && s->value % 4 == 0;
+}
+
 AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,
                         AsmError* err) {
     err->line_number = 0;
@@ -757,9 +764,8 @@ AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,
         /* entry: main, else _start (the GNU convention), else the first
          * instruction in a .text section, else address 0 */
         Symbol* entry = asm_find_symbol(&as, "main");
-        if (!entry || entry->is_constant)
-            entry = asm_find_symbol(&as, "_start");
-        if (entry && !entry->is_constant) {
+        if (!code_label(entry)) entry = asm_find_symbol(&as, "_start");
+        if (code_label(entry)) {
             result->entry_point = (uint32_t)entry->value;
         } else {
             result->entry_point = as.have_text_start ? as.text_start : 0;
