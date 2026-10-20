@@ -114,6 +114,11 @@ typedef struct Pipeline {
     bool draining;
     PipeSlot halting;
 
+    /* The stopping point (see pipeline_stopped): once issue_limit
+     * instructions have issued, ID holds the next one instead. */
+    uint64_t issue_limit; /* UINT64_MAX: no limit */
+    uint64_t issued;      /* instructions that left ID and were not squashed */
+
     StageView view[NUM_STAGES];
     uint64_t last_commit_cycle; /* for the deadlock watchdog */
     PipelineDiagram* diagram;   /* NULL unless --diagram was given */
@@ -134,6 +139,12 @@ void pipeline_destroy(Pipeline* p);
 
 /* Simulates one clock cycle. */
 CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem);
+
+/* True once issue_limit instructions have issued and all of them have
+ * committed. cpu->pc is then the address of the next instruction, and the
+ * state is exactly the single-cycle model's after issue_limit
+ * instructions. */
+bool pipeline_stopped(const Pipeline* p);
 
 /* True if `s` holds an instruction (not a bubble) that did not fault. */
 static inline bool slot_ok(const PipeSlot* s) {

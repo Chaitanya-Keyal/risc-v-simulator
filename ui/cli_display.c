@@ -277,9 +277,18 @@ void run_repl(Machine* m) {
 /* Batch mode                                                         */
 /* ------------------------------------------------------------------ */
 
+/* --max-cycles N gives a program N instructions in either model: N cycles
+ * of the single-cycle model, while the pipeline issues N and stops once
+ * they have committed, in the same state. */
+static bool limit_reached(const Machine* m, const BatchOptions* opts) {
+    if (m->model == MODEL_PIPELINE) return pipeline_stopped(m->pipeline);
+    return m->cpu->cycle_count >= opts->max_cycles;
+}
+
 void run_batch(Machine* m, const BatchOptions* opts) {
     CPUState* cpu = m->cpu;
-    while (cpu->status == CPU_RUNNING && cpu->cycle_count < opts->max_cycles) {
+    if (m->model == MODEL_PIPELINE) m->pipeline->issue_limit = opts->max_cycles;
+    while (cpu->status == CPU_RUNNING && !limit_reached(m, opts)) {
         if (opts->trace && m->model == MODEL_SINGLE_CYCLE) {
             print_next_instruction(m);
         }

@@ -27,6 +27,7 @@ static void squash_younger(Pipeline* p, uint64_t seq) {
         if (latches[i]->valid && latches[i]->seq > seq) {
             latches[i]->valid = false;
             p->stats.squashed++;
+            if (latches[i] != &p->cur.if_id) p->issued--; /* had left ID */
             diagram_squash(p, latches[i]->seq);
         }
     }
@@ -34,6 +35,7 @@ static void squash_younger(Pipeline* p, uint64_t seq) {
     for (int i = 0; i < p->nfu; i++) {
         if (p->fu[i].seq > seq) {
             p->stats.squashed++;
+            p->issued--;
             diagram_squash(p, p->fu[i].seq);
         } else {
             p->fu[kept++] = p->fu[i];
@@ -191,6 +193,11 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
         set_view(p, ST_ID, s, "squashed");
         return;
     }
+    if (p->issued >= p->issue_limit) { /* see pipeline_stopped */
+        set_view(p, ST_ID, s, "hold: limit");
+        p->next.if_id = *s; /* stay in ID; IF stalls too */
+        return;
+    }
 
     PipeSlot out = *s;
     /* The dynamic rounding mode is read at issue: frm only changes in a
@@ -215,6 +222,7 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
         exec_read_operands(cpu, out.h, &out.d, &out.x);
     }
     p->next.id_ex = out;
+    p->issued++;
 }
 
 /* ------------------------------------------------------------------ */
@@ -301,6 +309,14 @@ static bool pipeline_empty(const Pipeline* p) {
            !p->next.ex_mem.valid && !p->next.mem_wb.valid && p->nfu == 0;
 }
 
+bool pipeline_stopped(const Pipeline* p) {
+    if (p->draining || p->cur.id_ex.valid || p->cur.ex_mem.valid ||
+        p->cur.mem_wb.valid || p->nfu > 0) {
+        return false; /* something is still in flight */
+    }
+    return p->issued >= p->issue_limit;
+}
+
 CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem) {
     if (cpu->status != CPU_RUNNING) return cpu->status;
     p->cycle = cpu->cycle_count + 1;
@@ -327,6 +343,10 @@ CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem) {
     if (p->draining && pipeline_empty(p)) {
         fault_apply(cpu, &p->halting.fault);
         cpu->pc = p->halting.pc;
+    } else if (pipeline_stopped(p)) {
+        /* the next instruction: held in ID, or not fetched yet because a
+         * redirect has just emptied IF/ID */
+        cpu->pc = p->cur.if_id.valid ? p->cur.if_id.pc : p->fetch_pc;
     } else if (p->cycle - p->last_commit_cycle > WATCHDOG_CYCLES) {
         cpu->status = CPU_HALTED;
         snprintf(cpu->fault_msg, sizeof(cpu->fault_msg),
