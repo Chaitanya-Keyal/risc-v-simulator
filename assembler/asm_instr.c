@@ -194,6 +194,9 @@ static int csr_operand(Assembler* as, const char* text, int32_t* out) {
         *out = csr;
         return ASM_OK;
     }
+    if (asm_is_register(text, REG_INT) || asm_is_register(text, REG_FP)) {
+        return asm_error(as, ASM_ERR_BAD_OPERAND, "'%s' is not a CSR", text);
+    }
     TRY(value(as, text, out));
     if (*out < 0 || *out > 0xFFF) {
         return asm_error(as, ASM_ERR_BAD_OPERAND, "'%s' is not a CSR", text);
@@ -722,19 +725,23 @@ static int p_csrr(Assembler* as, char** op, int n) {
     return csr_insn(as, "csrrs", rd, csr, 0);
 }
 
-/* csrw/csrs/csrc csr, rs and csrwi/csrsi/csrci csr, uimm */
+/* csrw/csrs/csrc csr, rs and csrwi/csrsi/csrci csr, uimm. RARS writes the
+ * register forms the other way round (csrw rs, csr); a register first and
+ * no register second can only mean that order. */
 static int csr_write_form(Assembler* as, char** op, int n, const char* real,
                           bool immediate) {
     TRY(expect_count(as, n, 2, immediate ? "csr, uimm" : "csr, rs"));
     int32_t csr;
     uint32_t src;
-    TRY(csr_operand(as, op[0], &csr));
+    bool rars_order = !immediate && asm_is_register(op[0], REG_INT) &&
+                      !asm_is_register(op[1], REG_INT);
+    TRY(csr_operand(as, op[rars_order ? 1 : 0], &csr));
     if (immediate) {
         int32_t v;
         TRY(value(as, op[1], &v));
         src = (uint32_t)v & 0x1F;
     } else {
-        TRY(asm_parse_register(as, op[1], REG_INT, &src));
+        TRY(asm_parse_register(as, op[rars_order ? 0 : 1], REG_INT, &src));
     }
     return csr_insn(as, real, 0, csr, src);
 }
