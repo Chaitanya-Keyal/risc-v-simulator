@@ -961,10 +961,88 @@ static const Pseudo pseudos[] = {
     {"fence.tso", p_fence_tso},
 };
 
+/* ------------------------------------------------------------------ */
+/* Operands separated by spaces                                       */
+/* ------------------------------------------------------------------ */
+
+static bool is_operator(char c) {
+    return c != '\0' && strchr("+-*/%<>&|^~", c) != NULL;
+}
+
+/* Whether the spaces between `word` (the operand so far) and `next`
+ * separate two operands. They do not after an operator ("-  1", "a <<
+ * 2"), nor before a binary operator with spaces of its own ("end -
+ * start"). Otherwise a register ends its operand ("t0 -1", "t0 (sp)");
+ * anything else does only if no operator or '(' follows, so "end -start"
+ * and "8 (sp)" stay one operand, as they always assembled. */
+static bool separates(const char* word, const char* next) {
+    char last = word[strlen(word) - 1];
+    const char* after = next + 1;
+    if ((*next == '<' || *next == '>') && *after == *next) after++;
+    if (is_operator(last)) return false;
+    if (is_operator(*next) && *next != '~' && isspace((unsigned char)*after)) {
+        return false;
+    }
+    if (asm_is_register(word, REG_INT) || asm_is_register(word, REG_FP)) {
+        return true;
+    }
+    return !is_operator(*next) && *next != '(';
+}
+
+/* MARS and RARS accept operands separated by spaces alone ("li a7 4",
+ * "addi t0 t0 -1", "lw t0 8(sp)"). Splits each operand at the runs of
+ * spaces outside parentheses and quotes that separate() two of them. An
+ * operand split there could not have been valid (unless a symbol is named
+ * like a register), so programs that assembled keep their meaning.
+ * Returns the operand count, or -1 if there are more than `max`. */
+static int split_spaces(char** op, int n, char** out, int max) {
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        int depth = 0;
+        char quote = 0, *start = op[i];
+        for (char* p = start; *p; p++) {
+            if (quote) {
+                if (*p == '\\' && p[1]) {
+                    p++;
+                } else if (*p == quote) {
+                    quote = 0;
+                }
+                continue;
+            }
+            if (*p == '"' || *p == '\'') quote = *p;
+            if (*p == '(') depth++;
+            if (*p == ')') depth--;
+            if (!isspace((unsigned char)*p) || depth > 0 || p == start) {
+                continue;
+            }
+            char* next = p;
+            while (isspace((unsigned char)*next)) next++;
+            if (*next == '\0') break;
+            char space = *p;
+            *p = '\0';
+            if (separates(start, next)) {
+                if (count == max) return -1;
+                out[count++] = start;
+                start = next;
+            } else {
+                *p = space;
+            }
+            p = next - 1;
+        }
+        if (count == max) return -1;
+        out[count++] = start;
+    }
+    return count;
+}
+
 int asm_instruction(Assembler* as, const char* mnemonic, char** ops, int n) {
     /* Instructions are word-aligned even after odd-sized data, and the
      * alignment happens before any pc-relative operand is computed. */
     TRY(asm_align_code(as));
+    static char* split[ASM_MAX_OPERANDS];
+    n = split_spaces(ops, n, split, ASM_MAX_OPERANDS);
+    if (n < 0) return asm_error(as, ASM_ERR_SYNTAX, "too many operands");
+    ops = split;
     for (size_t i = 0; i < sizeof(pseudos) / sizeof(pseudos[0]); i++) {
         if (strcmp(mnemonic, pseudos[i].name) == 0) {
             return pseudos[i].expand(as, ops, n);
