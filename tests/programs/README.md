@@ -54,5 +54,6 @@ RISC-V spec; their expectations follow the spec:
 | `branches/` | predictor workloads: nested loops, periodic patterns, correlated branches, early exits |
 | `algorithms/` | sorting, matrix multiply, gcd, sieve, strings, binary search, dot product, Newton, Collatz |
 | `data/` | data directives, `value : count`, `.eqv` substitution, `.equ`/`.set` (forward references, label aliases), label syntax and placement, `%hi`/`%lo`, 64-bit expressions and label arithmetic |
+| `pseudo/` | the RARS and GNU pseudo-instructions (`sgt`, `sext`/`zext`, `b`, `fgt.s`/`fge.s`, `frsr`/`fssr`, `unimp`, ...), loads/stores at absolute addresses, both `csrw` operand orders, operands without commas, code sizes and encodings (`fence` sets) |
 | `prof_syntax/` | the handout's own style: `li reg, label`, `.align n` in bytes, flat layout |
 | `errors/` | illegal instructions, out-of-range accesses, ebreak, bad rounding modes, read-only CSRs |
