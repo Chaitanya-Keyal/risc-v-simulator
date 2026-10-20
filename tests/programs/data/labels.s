@@ -6,9 +6,11 @@
 #     msg_end comes right after the 3-byte string, although the code that
 #     follows is padded to a word boundary (so msg_end - msg = 3);
 #   * a label in front of an instruction moves with it to the aligned
-#     address (main is word-aligned).
+#     address (main is word-aligned);
+#   * a name may have 63 characters (a longer one is an error, also where
+#     it is only used, so it never matches a shorter label).
 #
-# @expect a0=3 a1=0 a2=6 a3=5
+# @expect a0=3 a1=0 a2=6 a3=5 a4=4
 # @rars yes
 
         .data
@@ -28,5 +30,9 @@ loop	:
         addi a2, a2, 1
         blt  a2, t3, loop
 done :  li   a3, 5
+        j    a_label_name_of_sixty_three_characters_the_longest_name_allowed
+        li   a4, 99             # skipped
+a_label_name_of_sixty_three_characters_the_longest_name_allowed:
+        li   a4, 4
         li   a7, 10
         ecall

@@ -231,14 +231,21 @@ static int64_t parse_number(ExprParser* e) {
 }
 
 static int64_t parse_symbol(ExprParser* e) {
-    char name[64];
-    size_t len = 0;
-    while (asm_symbol_char(*e->p)) {
-        if (len < sizeof(name) - 1) name[len++] = *e->p;
-        e->p++;
-    }
-    name[len] = '\0';
     Assembler* as = e->as;
+    const char* start = e->p;
+    while (asm_symbol_char(*e->p)) e->p++;
+    size_t len = (size_t)(e->p - start);
+    char name[sizeof(as->symbols[0].name)];
+    if (len >= sizeof(name)) { /* longer than any symbol can be */
+        if (e->status == ASM_OK) {
+            e->status =
+                asm_error(as, ASM_ERR_SYNTAX, "symbol name too long: '%.*s'",
+                          (int)len, start);
+        }
+        return 0;
+    }
+    memcpy(name, start, len);
+    name[len] = '\0';
     Symbol* s = asm_find_symbol(as, name);
     if (!s || s->defined_in != as->walk) e->forward = true;
     if (!s) {
