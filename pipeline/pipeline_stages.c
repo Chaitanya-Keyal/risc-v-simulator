@@ -183,6 +183,16 @@ static void stage_ex(Pipeline* p) {
 /* ID: decode, hazard detection, register read                        */
 /* ------------------------------------------------------------------ */
 
+/* Why ID holds `s` instead of issuing it (see pipeline_stopped), or NULL */
+static const char* hold_reason(const Pipeline* p, const PipeSlot* s) {
+    if (p->issued >= p->issue_limit) return "hold: limit";
+    if (p->release) return NULL;
+    for (int i = 0; i < p->nbreak; i++) {
+        if (p->breakpoints[i] == s->pc) return "hold: breakpoint";
+    }
+    return NULL;
+}
+
 static void stage_id(Pipeline* p, const CPUState* cpu) {
     PipeSlot* s = &p->cur.if_id;
     set_view(p, ST_ID, s, NULL);
@@ -193,8 +203,9 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
         set_view(p, ST_ID, s, "squashed");
         return;
     }
-    if (p->issued >= p->issue_limit) { /* see pipeline_stopped */
-        set_view(p, ST_ID, s, "hold: limit");
+    const char* hold = hold_reason(p, s);
+    if (hold) {
+        set_view(p, ST_ID, s, hold);
         p->next.if_id = *s; /* stay in ID; IF stalls too */
         return;
     }
@@ -223,6 +234,7 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
     }
     p->next.id_ex = out;
     p->issued++;
+    p->release = false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -314,7 +326,8 @@ bool pipeline_stopped(const Pipeline* p) {
         p->cur.mem_wb.valid || p->nfu > 0) {
         return false; /* something is still in flight */
     }
-    return p->issued >= p->issue_limit;
+    if (p->issued >= p->issue_limit) return true; /* even if IF/ID is empty */
+    return p->cur.if_id.valid && hold_reason(p, &p->cur.if_id) != NULL;
 }
 
 CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem) {

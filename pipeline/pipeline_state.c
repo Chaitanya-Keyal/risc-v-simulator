@@ -51,6 +51,12 @@ void pipeline_destroy(Pipeline* p) {
     free(p);
 }
 
+void pipeline_set_breakpoints(Pipeline* p, const uint32_t* pcs, int n) {
+    p->breakpoints = pcs;
+    p->nbreak = n;
+    p->release = true;
+}
+
 bool slot_writes(const PipeSlot* s, RegClass cls, uint32_t reg) {
     if (!slot_ok(s) || isa_is_serializing(s->h)) return false;
     if (cls == REG_NONE || s->h->rd_class != cls || s->d.rd != reg) {

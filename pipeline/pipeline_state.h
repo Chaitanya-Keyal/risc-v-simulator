@@ -114,10 +114,14 @@ typedef struct Pipeline {
     bool draining;
     PipeSlot halting;
 
-    /* The stopping point (see pipeline_stopped): once issue_limit
-     * instructions have issued, ID holds the next one instead. */
+    /* Stopping points (see pipeline_stopped): ID holds an instruction
+     * instead of issuing it once issue_limit instructions have issued, or
+     * when its pc is one of the breakpoints. */
     uint64_t issue_limit; /* UINT64_MAX: no limit */
     uint64_t issued;      /* instructions that left ID and were not squashed */
+    const uint32_t* breakpoints; /* see pipeline_set_breakpoints */
+    int nbreak;
+    bool release; /* the next instruction to issue passes the breakpoints */
 
     StageView view[NUM_STAGES];
     uint64_t last_commit_cycle; /* for the deadlock watchdog */
@@ -140,10 +144,15 @@ void pipeline_destroy(Pipeline* p);
 /* Simulates one clock cycle. */
 CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem);
 
-/* True once issue_limit instructions have issued and all of them have
- * committed. cpu->pc is then the address of the next instruction, and the
- * state is exactly the single-cycle model's after issue_limit
- * instructions. */
+/* Breakpoints for a debugger 'run' (NULL, 0 removes them). ID holds an
+ * instruction whose pc is one of them, except the first one to issue after
+ * this call, so that a run gets past the breakpoint it stopped at. */
+void pipeline_set_breakpoints(Pipeline* p, const uint32_t* pcs, int n);
+
+/* True when ID holds the next instruction (issue limit or breakpoint) and
+ * everything older has committed. cpu->pc is then that instruction's
+ * address, and the state is exactly the single-cycle model's before it
+ * runs: with issue_limit = N, after N instructions. */
 bool pipeline_stopped(const Pipeline* p);
 
 /* True if `s` holds an instruction (not a bubble) that did not fault. */

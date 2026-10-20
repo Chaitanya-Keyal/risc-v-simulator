@@ -160,6 +160,33 @@ static bool at_breakpoint(const uint32_t* bps, int n, uint32_t pc) {
     return false;
 }
 
+/* 'run': executes until the program ends, or returns true when the next
+ * instruction is at a breakpoint. It stops before that instruction runs,
+ * once everything before it has completed. The first instruction always
+ * runs, so a run gets past the breakpoint it stopped at. */
+static bool run_to_breakpoint(Machine* m, const uint32_t* bps, int n) {
+    CPUState* cpu = m->cpu;
+    if (m->model == MODEL_PIPELINE) {
+        /* instructions complete out of order, so ID holds the one at a
+         * breakpoint until everything older has committed */
+        pipeline_set_breakpoints(m->pipeline, bps, n);
+        while (cpu->status == CPU_RUNNING && !pipeline_stopped(m->pipeline)) {
+            machine_step(m);
+        }
+        pipeline_set_breakpoints(m->pipeline, NULL, 0);
+        return cpu->status == CPU_RUNNING;
+    }
+    while (cpu->status == CPU_RUNNING) {
+        uint64_t retired = cpu->instret;
+        machine_step(m);
+        if (cpu->status == CPU_RUNNING && cpu->instret != retired &&
+            at_breakpoint(bps, n, cpu->pc)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void run_repl(Machine* m) {
     CPUState* cpu = m->cpu;
     uint32_t breakpoints[MAX_BREAKPOINTS];
@@ -255,16 +282,8 @@ void run_repl(Machine* m) {
                 pipeline_print_state(m->pipeline, stdout);
             }
         } else if (strcmp(cmd, "run") == 0) {
-            while (cpu->status == CPU_RUNNING) {
-                uint64_t retired = cpu->instret;
-                machine_step(m);
-                /* stop before the instruction at a breakpoint runs, i.e.
-                 * once everything before it has completed */
-                if (cpu->status == CPU_RUNNING && cpu->instret != retired &&
-                    at_breakpoint(breakpoints, nbreak, cpu->pc)) {
-                    printf("hit breakpoint at 0x%08x\n", cpu->pc);
-                    break;
-                }
+            if (run_to_breakpoint(m, breakpoints, nbreak)) {
+                printf("hit breakpoint at 0x%08x\n", cpu->pc);
             }
             print_status(cpu);
         } else {
