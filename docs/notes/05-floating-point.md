@@ -226,10 +226,10 @@ suite also runs every program with `fpadd=1,mul=1,div=1` and
 
 ```bash
 ./rvsim tests/programs/fp/special_values.s --batch | sed -n '/fp registers/,$p'
-./rvsim tests/programs/fp/rounding_static.s --batch --single-cycle | tail -4
+./rvsim tests/programs/fp/rounding_static.s --batch | tail -4
 ./rvsim tests/programs/syscalls/print_float.s --batch | head -12   # RARS-style printing
-./rvsim docs/examples/waw_structural.s --batch --diagram           # the FP units at work
-./rvsim tests/programs/hazards/long_latency.s --batch --latency div=5 | grep CPI
+./rvsim docs/examples/waw_structural.s --pipeline --hazard forwarding --bp 2bit --diagram   # the FP units at work
+./rvsim tests/programs/hazards/long_latency.s --pipeline --hazard forwarding --latency div=5 | grep CPI
 ```
 
 ## Likely viva questions

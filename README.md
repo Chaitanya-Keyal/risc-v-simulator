@@ -4,7 +4,10 @@ A RISC-V simulator in C, built on the course's `riscv_sim_base` handout. It
 assembles RV32IMF assembly and runs it either one instruction per cycle or on
 a 5-stage pipeline with hazard detection, forwarding, branch prediction and
 multi-cycle floating-point units. Both models end every program in the same
-architectural state; only the timing differs.
+architectural state; only the timing differs. `--batch` runs the handout's
+single-cycle engine and `--pipeline` the pipeline, which by default is the one
+simulator lab sheet 2 specifies and gives its reference figures exactly
+(`docs/notes/labs.md`).
 
 The handout exactly as it was given is the first commit of this repository
 (`chore: import the base simulator handout as given`), so `git diff` against
@@ -68,12 +71,14 @@ make clean
 ## Run
 
 ```bash
-./rvsim tests/sample1_sum_loop.s --batch                    # run, then dump the final state
-./rvsim tests/sample1_sum_loop.s --batch --single-cycle     # the handout's single-cycle model
-./rvsim prog.s --batch --hazard naive --bp static-nt        # no forwarding, no prediction
-./rvsim docs/examples/hazards.s --batch --trace             # one line per cycle per stage
-./rvsim docs/examples/hazards.s --batch --diagram           # instruction x cycle chart
-./rvsim tests/sample1_sum_loop.s                            # interactive step debugger
+./rvsim tests/sample1_sum_loop.s --batch           # single-cycle (the handout's output, byte for byte)
+./rvsim tests/sample1_sum_loop.s --pipeline        # the lab sheet's pipeline: 108 cycles, 40 stalls, 11 flushes
+./rvsim prog.s --pipeline --hazard forwarding --bp 2bit   # with forwarding and a 2-bit predictor
+./rvsim docs/examples/hazards.s --pipeline --trace        # one line per cycle per stage
+./rvsim docs/examples/hazards.s --pipeline --diagram      # instruction x cycle chart
+./rvsim tests/sample1_sum_loop.s                   # interactive step debugger (single-cycle)
+./rvsim tests/sample1_sum_loop.s --model pipeline  # interactive step debugger on the pipeline
+echo 5 | ./rvsim prog.s --batch                    # a program that reads input
 ```
 
 Debugger commands: `step [n]` (cycles), `run`, `regs`, `fregs`, `mem <addr>
@@ -88,10 +93,11 @@ state shown is the single-cycle model's.
 | `--batch` | run to completion without interaction, then dump the state | interactive |
 | `--max-cycles N` | stop after N instructions (batch mode); the pipeline issues N and lets them finish, so every model stops in the same state | 1000000 |
 | `--mem-size N` | main memory size in bytes | 1048576 (1 MB) |
-| `--model pipeline\|single` | execution model | `pipeline` |
-| `--single-cycle`, `--pipeline` | shorthands for `--model` | |
-| `--hazard forwarding\|naive` | pipeline hazard unit | `forwarding` |
-| `--bp NAME` | branch predictor: `static-nt`, `static-t`, `btfn`, `1bit`, `2bit`, `gshare` | `2bit` |
+| `--model single\|pipeline` | execution model | `single` |
+| `--single-cycle` | same as `--model single` | |
+| `--pipeline` | run the pipeline in batch mode (the lab sheet's command) | |
+| `--hazard naive\|forwarding` | pipeline hazard unit | `naive` (the lab sheet's 3-latch stalling) |
+| `--bp NAME` | branch predictor: `static-nt` (none: no BTB, fetch pc + 4), `static-t`, `btfn`, `1bit`, `2bit`, `gshare` | `static-nt` |
 | `--latency U=N,...` | EX latency (1-32 cycles) of a unit: `int`, `fpadd`, `mul`, `div` | 1, 4, 7, 25 |
 | `--trace` | print what every stage does each cycle | off |
 | `--diagram` | after the run, print the pipeline diagram (instruction x cycle) of the first 32 instructions | off |
@@ -105,9 +111,9 @@ Options may come before or after the program, and `--opt=value` also works.
 | Lab topic | What exists | Where |
 |-----------|-------------|-------|
 | Simulator basics | the handout's registry-driven design, generalised so each instruction is a pure `compute` function plus metadata; the single-cycle model kept as the reference; FP registers, `fcsr`, stack segment | `core/`, `isa/` |
-| Pipeline | IF, ID, EX, MEM, WB with IF/ID, ID/EX, EX/MEM, MEM/WB latches, stages run back to front each cycle, precise faults; `--trace` and `--diagram` show it | `pipeline/pipeline_state.*`, `pipeline/pipeline_stages.c`, `pipeline/pipeline_diagram.c` |
-| Hazard detection and forwarding | naive always-stall unit and a forwarding unit (EX/MEM and MEM/WB to EX, load-use stall); structural, WAW and serialization hazards for the multi-cycle units, and an ordering rule that keeps memory faults precise | `pipeline/hazard_*.c` |
-| Branch predictor | six predictors behind one interface; branches resolve in EX (2-cycle penalty) | `pipeline/branch_predictor_*.c` |
+| Pipeline | IF, ID, EX, MEM, WB with IF/ID, ID/EX, EX/MEM, MEM/WB latches, stages run back to front each cycle, precise faults, `ecall` at WB; the lab sheet's counters (`cycles = retired + stalls + flushes + 4`); `--trace` and `--diagram` show it | `pipeline/pipeline_state.*`, `pipeline/pipeline_stages.c`, `pipeline/pipeline_diagram.c` |
+| Hazard detection and forwarding | the naive unit (the lab sheet's 3-latch stalling) and a forwarding unit (EX/MEM and MEM/WB to EX, load-use stall); structural, WAW and serialization hazards for the multi-cycle units, and an ordering rule that keeps memory faults precise | `pipeline/hazard_*.c` |
+| Branch predictor | six predictors behind one interface; branches and jumps resolve in EX and a flush costs 1 cycle | `pipeline/branch_predictor_*.c` |
 | FP operations unit | full RV32F (IEEE rounding modes, canonical NaN, flags); FP add, multiply and divide units with H&P latencies, pipelined except the divider | `isa/rv32f.c`, `pipeline/functional_units.c` |
 | Extras | RV32M; Zicsr for `fflags`/`frm`/`fcsr` and the counters; RARS-compatible syscalls; disassembler; `--trace` | `isa/`, `core/` |
 
@@ -185,27 +191,33 @@ assembled 'prog.s' ok. entry point = 0x00000000
 x0 /zero=0x00000000  x8 /s0  =0x00000000  x16/a6  =0x00000000  x24/s8  =0x00000000
 ...                                                 (8 rows)
 pc = 0x00000038
-status = ECALL_EXIT   cycles = 61
+status = ECALL_EXIT   cycles = 108
   -> <fault message, exit code, or "stopped: reached max cycle limit">   (if any)
 --------------------------- fp registers --------------------------    (only if FP was used)
 f0 /ft0 =0x00000000  ...                            (8 rows, then fcsr and the values as floats)
 ----------------------------- pipeline ----------------------------    (pipeline, or --stats)
-hazard unit = forwarding   branch predictor = 2bit
-instructions retired = 53   cycles = 61   CPI = 1.151
-stall cycles, branch accuracy, squashed and forwarded counts ...
+hazard unit = naive   branch predictor = static-nt
+functional units: int 1, fpadd 4, mul 7, div 25 (not pipelined)
+instructions retired = 53   cycles = 108   CPI = 2.038
+stalls = 40   flushes = 11
+stall cycles by kind, branch accuracy, jumps, squashed and forwarded counts ...
 ------------------------- pipeline diagram ------------------------    (only with --diagram)
 ------------------------ memory 0x00000038 --------------------------  (only with --dump-mem)
 ```
 
 `status` is one of `ECALL_EXIT`, `HALTED` (ebreak), `ILLEGAL_INSTRUCTION`,
-`MEM_FAULT` or `RUNNING` (stopped by `--max-cycles`). With `--single-cycle`, an
-integer program that the handout simulator ran prints byte-for-byte what the
-handout printed (checked on the handout's samples).
+`MEM_FAULT` or `RUNNING` (stopped by `--max-cycles`). The example is
+`tests/sample1_sum_loop.s --pipeline`. With plain `--batch` (the single-cycle
+model) an integer program that the handout simulator ran prints byte-for-byte
+what the handout printed (checked on the handout's samples), and no
+statistics block. Every pipeline statistic counts committed instructions
+only, so for a program that ends with its exit `ecall`, `cycles = retired +
+stalls + flushes + 4`, as the lab sheet requires.
 
 ## Testing
 
 ```bash
-make check                    # 153 programs x 15 configurations, debugger and CLI checks
+make check                    # 154 programs x 15 configurations, debugger and CLI checks
 python3 tests/run_tests.py -k fp --quick -v
 python3 tests/check_rars.py   # the same expectations checked against RARS
 python3 tests/fuzz.py --count 500 --jobs 8
@@ -227,9 +239,13 @@ explained in `docs/notes/assignment.md`):
 
 * The handout's interface and output format are kept: `./rvsim prog.s
   --batch` prints the same lines; extra blocks come after the status line.
-* The default model is the pipeline (forwarding, 2-bit predictor). All
-  models give the same final state, so only the cycle count differs;
-  `--single-cycle` reproduces the handout's counts.
+* `--batch` runs the handout's single-cycle model (byte-identical output)
+  and `--pipeline` the pipeline, as the lab sheet's commands expect. All
+  models give the same final state, so only the cycle count differs.
+* The default pipeline is simulator lab sheet 2's: naive 3-latch stalling,
+  no prediction, branches and jumps resolved in EX with a 1-cycle flush,
+  `ecall` at WB. It reproduces the sheet's figures; forwarding and the
+  predictors are options for the later labs.
 * `--max-cycles` bounds instructions, so a program gets the same budget, and
   stops in the same state, in every model.
 * Registers start at 0 as in the handout, including `sp`; a stack segment at
@@ -242,6 +258,5 @@ explained in `docs/notes/assignment.md`):
   reading and float printing follow RARS; FP results follow the RISC-V spec
   even where RARS 1.6 does not.
 * Functional-unit latencies follow Hennessy & Patterson (int 1, FP add 4,
-  multiply 7, divide 25 unpipelined); branches resolve in EX; faults and
-  breakpoints are precise.
+  multiply 7, divide 25 unpipelined); faults and breakpoints are precise.
 * No custom ISA extension, no self-modifying code, process exit code 0.

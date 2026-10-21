@@ -2,27 +2,31 @@
 
 ## In short
 
-A branch's outcome is known only in EX, two stages after IF has to fetch the
+A branch's outcome is known only in EX, after IF has already fetched the
 next instruction. The pipeline does not wait: IF guesses, and if EX finds the
-guess wrong, the two younger instructions (in IF and ID) are thrown away and
-fetch restarts at the right address, costing 2 cycles. The target of a branch
-or `jal` is computed from the instruction bits at fetch, so only the
-direction of conditional branches is guessed. Six predictors implement the
-`BranchPredictor` interface: three fixed rules (`static-nt`, `static-t`,
-`btfn`) and three that learn (`1bit`, `2bit`, `gshare`). The default is
-`2bit`; `gshare` does best on branches whose outcome depends on other
-branches or follows a pattern. `jalr` (including `ret`) is always predicted to
-fall through, so every return costs 2 cycles.
+guess wrong, the younger instruction in ID is thrown away and IF fetches the
+right one in that same cycle, costing 1 cycle (one flush), as in simulator
+lab sheet 2. Six predictors implement the `BranchPredictor` interface: three
+fixed rules (`static-nt`, `static-t`, `btfn`) and three that learn (`1bit`,
+`2bit`, `gshare`). The default is `static-nt`, the lab sheet's pipeline with
+no prediction hardware at all: IF always continues at pc + 4, so every taken
+branch and every jump (`j`, `call`, `ret`) costs a flush. The other five
+assume a branch target buffer: the target of a branch or `jal` is computed
+from the instruction bits at fetch, so only the direction of conditional
+branches is guessed and `jal` is free. `gshare` does best on branches whose
+outcome depends on other branches or follows a pattern. `jalr` (including
+`ret`) is always predicted to fall through, so every return costs a flush.
 
 ## When the pipeline predicts and when it learns
 
 | Step | Where | What |
 |------|-------|------|
-| predict | `predict_next()` in `stage_if` | for a conditional branch, call `predictor->predict(pc, target)`; fetch the target if it says taken, else pc + 4. `jal` always goes to its target; `jalr` to pc + 4 |
+| predict | `predict_next()` in `stage_if` | for a conditional branch, call `predictor->predict(pc, target)`; fetch the target if it says taken, else pc + 4. `jal` goes to its target, except with `static-nt` (`predictor->sequential`: no BTB), where it goes to pc + 4; `jalr` to pc + 4 |
 | carry | `PipeSlot.predicted_next`, `PipeSlot.prediction` | the guess travels with the branch |
 | resolve | `resolve_control()` in `stage_ex` | real next pc = target if taken, else pc + 4; compare with `predicted_next` |
 | learn | same place | `predictor->update(pc, target, taken, prediction)` for every conditional branch that reaches EX |
-| recover | `p->redirect` | ID squashes its instruction, IF fetches nothing this cycle, then fetches the right address |
+| recover | `p->redirect` | ID squashes its instruction and IF fetches the right address in the same cycle |
+| count | `count_commit()` in `stage_wb` | branches, jumps, mispredictions, flushes and squashes count when the branch commits, so nothing fetched after the exit `ecall` counts |
 
 A branch that is itself squashed (fetched down a wrong path) never reaches
 EX, so it never trains the predictor.
@@ -30,10 +34,11 @@ EX, so it never trains the predictor.
 Taking targets from the instruction bits at fetch is what a branch target
 buffer (BTB) does in hardware. Here it always "hits", so a correctly
 predicted taken branch costs nothing, and only the direction matters.
+`static-nt` has no BTB: it is what the lab sheet builds first, a pipeline
+that simply fetches pc + 4 and lets EX correct it.
 
-`squashed instructions` in the statistics counts the instruction thrown away
-from ID: one per misprediction. The second lost cycle is the fetch slot of the
-resolving cycle, which is never filled.
+`squashed instructions` in the statistics counts the instructions thrown
+away from ID: one per misprediction, so it equals `flushes`.
 
 ## The interface
 
@@ -110,23 +115,23 @@ at resolve, not at fetch, so `update()` must train the same counter that
 ## Measured
 
 Accuracy (correct / conditional branches) and CPI, forwarding unit, default
-latencies (`./rvsim prog --batch --bp NAME`):
+latencies (`./rvsim prog --pipeline --hazard forwarding --bp NAME`):
 
 | program | branches | static-nt | static-t | btfn | 1bit | 2bit | gshare |
 |---|---|---|---|---|---|---|---|
-| `correlated.s` | 1200 | 41.8% / 1.50 | 58.2% / 1.36 | 58.2% / 1.36 | 16.6% / 1.71 | 24.8% / 1.64 | 97.9% / 1.02 |
-| `early_exit.s` | 60 | 50.0% / 2.92 | 50.0% / 2.92 | 81.7% / 2.78 | 70.0% / 2.83 | 73.3% / 2.82 | 50.0% / 2.92 |
-| `nested_loops.s` | 360 | 37.8% / 1.24 | 62.2% / 1.15 | 62.2% / 1.15 | 24.7% / 1.29 | 61.4% / 1.15 | 89.2% / 1.04 |
-| `patterns.s` | 500 | 28.6% / 1.42 | 71.4% / 1.17 | 48.2% / 1.31 | 43.2% / 1.34 | 60.4% / 1.24 | 86.8% / 1.08 |
-| `bubble_sort.s` | 128 | 39.1% / 1.50 | 60.9% / 1.40 | 71.9% / 1.34 | 64.8% / 1.38 | 73.4% / 1.34 | 61.7% / 1.39 |
-| `insertion_sort.s` | 57 | 64.9% / 1.36 | 35.1% / 1.47 | 84.2% / 1.29 | 70.2% / 1.34 | 80.7% / 1.30 | 61.4% / 1.37 |
-| `binary_search.s` | 78 | 78.2% / 1.23 | 21.8% / 1.49 | 78.2% / 1.23 | 79.5% / 1.22 | 83.3% / 1.21 | 82.1% / 1.21 |
-| `sieve.s` | 315 | 13.3% / 1.67 | 86.7% / 1.24 | 73.7% / 1.31 | 80.0% / 1.27 | 88.3% / 1.23 | 74.6% / 1.31 |
-| `collatz.s` | 555 | 58.7% / 1.32 | 41.3% / 1.44 | 82.5% / 1.14 | 65.8% / 1.27 | 81.4% / 1.15 | 83.1% / 1.14 |
-| `gcd.s` | 43 | 60.5% / 2.34 | 39.5% / 2.47 | 60.5% / 2.34 | 74.4% / 2.26 | 76.7% / 2.24 | 65.1% / 2.31 |
-| `matmul_int.s` | 100 | 22.0% / 1.50 | 78.0% / 1.41 | 78.0% / 1.41 | 56.0% / 1.45 | 74.0% / 1.42 | 63.0% / 1.44 |
-| `fibonacci.s` | 2150 | 50.0% / 1.32 | 50.0% / 1.32 | 50.0% / 1.32 | 61.8% / 1.31 | 50.0% / 1.32 | 90.8% / 1.27 |
-| `sample1_sum_loop.s` | 11 | 90.9% / 1.15 | 9.1% / 1.49 | 90.9% / 1.15 | 90.9% / 1.15 | 90.9% / 1.15 | 90.9% / 1.15 |
+| `correlated.s` | 1200 | 41.8% / 1.25 | 58.2% / 1.18 | 58.2% / 1.18 | 16.6% / 1.36 | 24.8% / 1.32 | 97.9% / 1.01 |
+| `early_exit.s` | 60 | 50.0% / 2.83 | 50.0% / 2.81 | 81.7% / 2.73 | 70.0% / 2.76 | 73.3% / 2.75 | 50.0% / 2.81 |
+| `nested_loops.s` | 360 | 37.8% / 1.12 | 62.2% / 1.07 | 62.2% / 1.07 | 24.7% / 1.15 | 61.4% / 1.08 | 89.2% / 1.02 |
+| `patterns.s` | 500 | 28.6% / 1.24 | 71.4% / 1.09 | 48.2% / 1.16 | 43.2% / 1.17 | 60.4% / 1.12 | 86.8% / 1.04 |
+| `bubble_sort.s` | 128 | 39.1% / 1.36 | 60.9% / 1.30 | 71.9% / 1.28 | 64.8% / 1.30 | 73.4% / 1.28 | 61.7% / 1.30 |
+| `insertion_sort.s` | 57 | 64.9% / 1.34 | 35.1% / 1.35 | 84.2% / 1.26 | 70.2% / 1.28 | 80.7% / 1.26 | 61.4% / 1.30 |
+| `binary_search.s` | 78 | 78.2% / 1.25 | 21.8% / 1.29 | 78.2% / 1.16 | 79.5% / 1.16 | 83.3% / 1.15 | 82.1% / 1.15 |
+| `sieve.s` | 315 | 13.3% / 1.42 | 86.7% / 1.20 | 73.7% / 1.23 | 80.0% / 1.22 | 88.3% / 1.19 | 74.6% / 1.23 |
+| `collatz.s` | 555 | 58.7% / 1.26 | 41.3% / 1.22 | 82.5% / 1.07 | 65.8% / 1.13 | 81.4% / 1.08 | 83.1% / 1.07 |
+| `gcd.s` | 43 | 60.5% / 2.39 | 39.5% / 2.26 | 60.5% / 2.19 | 74.4% / 2.15 | 76.7% / 2.14 | 65.1% / 2.18 |
+| `matmul_int.s` | 100 | 22.0% / 1.44 | 78.0% / 1.39 | 78.0% / 1.39 | 56.0% / 1.41 | 74.0% / 1.40 | 63.0% / 1.41 |
+| `fibonacci.s` | 2150 | 50.0% / 1.29 | 50.0% / 1.23 | 50.0% / 1.23 | 61.8% / 1.22 | 50.0% / 1.23 | 90.8% / 1.20 |
+| `sample1_sum_loop.s` | 11 | 90.9% / 1.28 | 9.1% / 1.26 | 90.9% / 1.09 | 90.9% / 1.09 | 90.9% / 1.09 | 90.9% / 1.09 |
 
 What it shows:
 
@@ -144,33 +149,46 @@ What it shows:
   (`fibonacci.s`, `patterns.s`) it wins clearly.
 * **Accuracy matters less than it looks for CPI** when branches are rare or
   other stalls dominate (`gcd.s` is mostly `remu`, a 25-cycle divide).
-* `2bit` is the default: the textbook baseline, close to the best on loops,
-  and never far behind on anything.
+* **A BTB matters as much as the direction.** `static-nt` and `btfn` have
+  the same accuracy on `sample1_sum_loop.s` (90.9%), but CPI 1.28 against
+  1.09: without a BTB every `j loop` costs a flush.
+* `2bit` is the textbook baseline: close to the best on loops, and never far
+  behind on anything. `static-nt` is the default only because it is the lab
+  sheet's pipeline.
 
 ## Why `jalr` always mispredicts here
 
 A `jalr` target comes from a register that is read in ID and possibly
 forwarded in EX, so IF cannot know it. It is predicted as pc + 4, which is
-never right for `ret`. In `fibonacci.s` all 2150 `ret`s mispredict
-(`jumps = 4300  mispredicted = 2150`) while the 2150 `call`s (`jal`, target
-known at fetch) cost nothing. Real processors keep a return address stack
+never right for `ret`. In `fibonacci.s` with `--bp 2bit` all 2150 `ret`s
+mispredict (`jumps = 4300  mispredicted = 2150`) while the 2150 `call`s
+(`jal`, target known at fetch) cost nothing. With `static-nt` the `call`s
+mispredict too (`mispredicted = 4300`). Real processors keep a return address stack
 for this; see the changes below.
 
 ## Demo
 
 ```bash
-./rvsim tests/programs/branches/patterns.s --batch --bp 2bit | tail -6
-./rvsim tests/programs/branches/patterns.s --batch --bp gshare | tail -6
-./rvsim tests/programs/branches/nested_loops.s --batch --bp 1bit | grep -E 'CPI|branches'
-./rvsim tests/programs/branches/nested_loops.s --batch --bp 2bit | grep -E 'CPI|branches'
-./rvsim docs/examples/hazards.s --batch --diagram      # squashed rows after the loop branch
-./rvsim tests/programs/calls/fibonacci.s --batch | grep jumps   # every ret mispredicts
+F="--pipeline --hazard forwarding"
+./rvsim tests/sample1_sum_loop.s --pipeline | grep -E 'flushes|branches|jumps'   # lab sheet: 11 flushes
+./rvsim tests/programs/branches/patterns.s $F --bp 2bit | tail -6
+./rvsim tests/programs/branches/patterns.s $F --bp gshare | tail -6
+./rvsim tests/programs/branches/nested_loops.s $F --bp 1bit | grep -E 'CPI|branches'
+./rvsim tests/programs/branches/nested_loops.s $F --bp 2bit | grep -E 'CPI|branches'
+./rvsim docs/examples/hazards.s $F --bp 2bit --diagram   # squashed rows after the loop branch
+./rvsim tests/programs/calls/fibonacci.s $F --bp 2bit | grep jumps   # every ret mispredicts
 ```
 
 ## Likely viva questions
 
-* **What does a misprediction cost and why?** 2 cycles. The branch resolves
-  in EX; by then IF and ID hold instructions from the wrong path.
+* **What does a misprediction cost and why?** 1 cycle. The branch resolves
+  in EX; by then ID holds an instruction from the wrong path, which is
+  squashed, and IF fetches from the right address in the same cycle. (The
+  lab sheet counts it as one flush: sample1's 11 flushes are its ten `j
+  loop` and the one taken `beq`.)
+* **Why does `static-nt` lose on jumps too?** It stands for no prediction
+  hardware: without a BTB, IF does not know a `jal`'s target and fetches
+  pc + 4 like for anything else.
 * **Why does a 2-bit counter beat a 1-bit one on loops?** One unusual outcome
   (the loop exit) moves a 2-bit counter from 3 to 2, which still predicts
   taken, so the next loop run starts right. A 1-bit predictor flips at once
@@ -185,7 +203,8 @@ for this; see the changes below.
   is saved with the branch so the update trains the counter that was read.
 * **Where is the branch target buffer?** There is none as a table: IF decodes
   the fetched word and computes pc + immediate. That is an ideal BTB: it
-  always hits for branches and `jal`, and never for `jalr`.
+  always hits for branches and `jal`, and never for `jalr`. `static-nt`
+  models having none.
 * **Why can't `jalr` be predicted?** Its target is a register value, unknown
   until ID/EX. A return address stack or a BTB that remembers the last target
   would fix most cases.

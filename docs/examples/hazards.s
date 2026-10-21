@@ -1,6 +1,6 @@
 # Every kind of pipeline hazard in one program. Run it with
-#   ./rvsim docs/examples/hazards.s --batch --trace
-# and compare --hazard naive with the default (forwarding).
+#   ./rvsim docs/examples/hazards.s --pipeline --hazard forwarding --bp 2bit --trace
+# and compare with plain --pipeline (naive, no prediction).
 #
 # @expect t1=7 t2=14 t3=15 t4=0
 # @expect-freg ft0=14.0 ft1=15.0 ft2=0x3f6eeeef ft3=0x3feeeeef
@@ -23,4 +23,4 @@ loop:
     fdiv.s ft2, ft0, ft1  # waits for both conversions; div unit, 25 cycles
     fadd.s ft3, ft2, ft2  # RAW on a unit result: waits for the divide
     li   a7, 10
-    ecall                 # serializing: waits until the units are empty
+    ecall                 # waits until the older units are empty

@@ -11,7 +11,7 @@ make check                  # 153/153 programs x 15 configurations, 14/14 debugg
 ## 1 - Simulator basics
 
 ```bash
-./rvsim tests/sample1_sum_loop.s --batch --single-cycle
+./rvsim tests/sample1_sum_loop.s --batch
 ```
 
 The handout's sample: prints 55, `status = ECALL_EXIT   cycles = 53`. This
@@ -38,30 +38,44 @@ ILLEGAL_INSTRUCTION`, "unknown instruction 0xffffffff at pc=0x00000008".
 Open `core/isa_registry.h` (the entry struct), one table in
 `isa/rv32i_base.c`, and `execute_cycle()` in `core/executor.c`.
 
-## 2 - Pipeline
+## 2 - Pipeline (simulator lab sheet 2)
 
 ```bash
-./rvsim docs/examples/pipeline_basics.s --batch --diagram | sed -n '/pipeline diagram/,$p'
+./rvsim tests/sample1_sum_loop.s --batch > ref.txt
+./rvsim tests/sample1_sum_loop.s --pipeline > pipe.txt
+diff <(grep '^x' ref.txt) <(grep '^x' pipe.txt) && echo MATCH
+grep -E 'retired|stalls' pipe.txt
 ```
 
-The classic chart: the first instruction commits in cycle 5, then one per
-cycle; `addi t4, t3, 1` shows `ID ID` (load-use). 11 instructions in 16
-cycles.
+The lab sheet's own verification: the registers match, and the counters are
+the sheet's reference figures, `cycles = 108`, `retired = 53`, `stalls = 40`,
+`flushes = 11`, CPI 2.038, with 108 = 53 + 40 + 11 + 4 (labs.md explains
+where each stall and flush comes from).
 
 ```bash
-./rvsim tests/sample1_sum_loop.s
+./rvsim docs/examples/no_hazards.s --pipeline --diagram | sed -n '/pipeline diagram/,$p'
+./rvsim docs/examples/pipeline_basics.s --pipeline --hazard forwarding --bp 2bit --diagram | sed -n '/pipeline diagram/,$p'
 ```
 
-In the debugger: `step 6`, then `pipe` shows five different instructions in
-IF, ID, EX, MEM, WB. `regs` shows `pc = 0x00000008`: only two instructions
-have committed, while IF is already at `0x14`. Then `break 0x14`, `run`,
-`regs`, `stats`, `quit`: the stop shows `t0 = 1`, `t1 = 0`, the state the
+The classic chart: the sheet's ideal pipeline (7 instructions in 7 + 4 = 11
+cycles), then with forwarding a load-use stall: `addi t4, t3, 1` shows `ID
+ID`, 11 instructions in 16 cycles.
+
+```bash
+./rvsim tests/sample1_sum_loop.s --model pipeline
+```
+
+In the debugger: `step 6`, then `pipe` shows IF, ID, MEM and WB busy and a
+bubble in EX: the `addi t0` in ID waits for the `addi t0, zero, 0` in WB (the
+3-latch rule). `regs` shows `pc = 0x00000008`: only two instructions have
+committed, while IF is already at `0x10`. Then `break 0x14`, `run`, `regs`,
+`stats`, `quit`: the stop shows `t0 = 1`, `t1 = 0`, the state the
 single-cycle model has before `0x14` in the first loop iteration, because ID
 holds the instruction at a breakpoint until everything older has committed.
 
 ```bash
+./rvsim docs/examples/precise_fault.s --pipeline --hazard forwarding --bp 2bit | grep -E 'ft1 =|status|->|pc ='
 ./rvsim docs/examples/precise_fault.s --batch | grep -E 'ft1 =|status|->|pc ='
-./rvsim docs/examples/precise_fault.s --batch --single-cycle | grep -E 'ft1 =|status|->|pc ='
 ```
 
 A load faults while an older `fsqrt` is still in the divider: both models stop
@@ -73,16 +87,16 @@ reverse order) and `PipeSlot` in `pipeline/pipeline_state.h`.
 ## 3 - Hazard detection and forwarding
 
 ```bash
-./rvsim docs/examples/pipeline_basics.s --batch --trace --hazard naive | sed -n '7,12p'
-./rvsim docs/examples/pipeline_basics.s --batch --trace | sed -n '8,12p'
+./rvsim docs/examples/pipeline_basics.s --pipeline --trace | sed -n '8,13p'
+./rvsim docs/examples/pipeline_basics.s --pipeline --hazard forwarding --bp 2bit --trace | sed -n '8,12p'
 ```
 
-Without forwarding, `add t2, t0, t1` waits two cycles (`stall: raw`) and the
-program takes 25 cycles; with forwarding only the load-use stall is left (16
-cycles).
+Without forwarding, `add t2, t0, t1` waits three cycles (`stall: raw`, the
+lab sheet's 3-latch rule) and the program takes 30 cycles; with forwarding
+only the load-use stall is left (16 cycles).
 
 ```bash
-./rvsim docs/examples/waw_structural.s --batch --trace | sed -n '12,14p;33,40p'
+./rvsim docs/examples/waw_structural.s --pipeline --hazard forwarding --bp 2bit --trace | sed -n '13,15p;35,39p'
 ```
 
 `stall: waw` (the `fadd` may not overtake the `fdiv` writing `ft2`), then
@@ -90,10 +104,10 @@ cycles).
 multiplier at once.
 
 ```bash
-for h in naive forwarding; do ./rvsim tests/programs/algorithms/matmul_int.s --batch --hazard $h | grep CPI; done
+for h in naive forwarding; do ./rvsim tests/programs/algorithms/matmul_int.s --pipeline --bp 2bit --hazard $h | grep CPI; done
 ```
 
-CPI 2.83 without forwarding, 1.42 with it.
+CPI 3.54 without forwarding, 1.40 with it.
 
 Open `forwarding_forward()` and `forwarding_check()` in
 `pipeline/hazard_forwarding.c` (the textbook conditions), and
@@ -102,25 +116,27 @@ Open `forwarding_forward()` and `forwarding_check()` in
 ## 4 - Branch predictor
 
 ```bash
-for bp in static-nt 1bit 2bit gshare; do printf '%-10s' $bp; ./rvsim tests/programs/branches/patterns.s --batch --bp $bp | grep -o 'accuracy = .*'; done
+for bp in static-nt 1bit 2bit gshare; do printf '%-10s' $bp; ./rvsim tests/programs/branches/patterns.s --pipeline --hazard forwarding --bp $bp | grep -o 'accuracy = .*'; done
 ```
 
 28.6%, 43.2%, 60.4%, 86.8%: gshare learns the periodic patterns from
 history.
 
 ```bash
-./rvsim docs/examples/hazards.s --batch --diagram | grep squashed
+./rvsim docs/examples/hazards.s --pipeline --hazard forwarding --bp 2bit --diagram | grep squashed
 ```
 
-The instruction fetched behind a mispredicted branch is squashed: 2 cycles
-lost each time.
+The instruction fetched behind a mispredicted branch is squashed, and IF
+fetches the right one in the same cycle: 1 cycle lost each time (one flush).
 
 ```bash
-./rvsim tests/programs/calls/fibonacci.s --batch | grep jumps
+./rvsim tests/programs/calls/fibonacci.s --pipeline --hazard forwarding --bp 2bit | grep jumps
+./rvsim tests/programs/calls/fibonacci.s --pipeline | grep jumps
 ```
 
-Every `ret` (a `jalr`) mispredicts: its target is in a register, so fetch
-can only guess pc + 4.
+With a predictor, every `ret` (a `jalr`) mispredicts: its target is in a
+register, so fetch can only guess pc + 4 (2150 of 4300 jumps). Without one
+(the default `static-nt`, no BTB), the `call`s mispredict too (4300).
 
 Open `predict_next()` and `resolve_control()` in
 `pipeline/pipeline_stages.c` and `branch_predictor_gshare.c`.
@@ -136,8 +152,8 @@ FP registers with their bits and values, `fcsr` with the flags, and floats
 printed exactly as RARS prints them (`1.0E7`, `3.1415927`).
 
 ```bash
-./rvsim docs/examples/waw_structural.s --batch --diagram | sed -n '/pipeline diagram/,$p'
-./rvsim tests/programs/hazards/long_latency.s --batch | grep CPI
+./rvsim docs/examples/waw_structural.s --pipeline --hazard forwarding --bp 2bit --diagram | sed -n '/pipeline diagram/,$p'
+./rvsim tests/programs/hazards/long_latency.s --pipeline --hazard forwarding --bp 2bit | grep CPI
 ./rvsim tests/programs/hazards/long_latency.s --batch --latency div=5 | grep CPI
 ```
 

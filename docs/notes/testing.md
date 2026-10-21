@@ -4,7 +4,7 @@
 
 Four layers. **147 hand-written programs** in `tests/programs/` each state
 their expected final state in comments; `run_tests.py` runs each one (plus the
-two handout samples and the four examples in `docs/examples/`) under 15
+two handout samples and the five examples in `docs/examples/`) under 15
 configurations and requires every run to match the expectations *and* every
 other run. **`check_repl.py`** and **`check_cli.py`** cover what a batch run
 cannot: debugger breakpoints and command-line details. **`check_rars.py`** checks those
@@ -16,7 +16,7 @@ bug shows up as a difference.
 
 | Command | What | Time |
 |---------|------|------|
-| `make check` | all 153 programs (handout samples, tests/programs, docs/examples) x 15 configurations, then `check_repl.py` and `check_cli.py` | about 3 s |
+| `make check` | all 154 programs (handout samples, tests/programs, docs/examples) x 15 configurations, then `check_repl.py` and `check_cli.py` | about 3 s |
 | `python3 tests/run_tests.py -k fp --quick -v` | a subset, 3 configurations | seconds |
 | `python3 tests/check_rars.py` | every `@rars yes` program against RARS | about 10 s |
 | `make fuzz` | 200 random programs against RARS and all configurations | about 2 min |
@@ -74,8 +74,8 @@ For each program, 15 runs:
 |------|---------|
 | `single` | `--model single` |
 | `pipe/naive/<bp>`, `pipe/forwarding/<bp>` | both hazard units x `static-nt`, `static-t`, `btfn`, `1bit`, `2bit`, `gshare` |
-| `pipe/fast-units` | `--latency fpadd=1,mul=1,div=1` |
-| `pipe/odd-units` | `--latency fpadd=2,mul=3,div=5` |
+| `pipe/fast-units` | forwarding, `2bit`, `--latency fpadd=1,mul=1,div=1` |
+| `pipe/odd-units` | forwarding, `2bit`, `--latency fpadd=2,mul=3,div=5` |
 
 Each run is parsed from the batch output (`parse_output()`: program output,
 registers, FP registers, `fcsr`, `pc`, status and fault message, `instructions
@@ -85,7 +85,10 @@ retired`, memory dumps) and then:
 2. compared with the first run on everything in `RunResult.state()`. All
    integer and FP registers (except `@varies`), `fcsr`, `pc`, status, fault
    message, output, retired-instruction count and dumped memory must be
-   identical. Cycle counts are not compared.
+   identical. Cycle counts are not compared;
+3. for a pipeline run that ends normally, checked against the lab sheet's
+   identity `cycles = retired + stalls + flushes + 4`
+   (`check_cycle_identity()`).
 
 The odd latencies matter: they change which instructions overlap, so a
 forwarding or WAW bug that the default latencies hide shows up there. A
@@ -107,9 +110,13 @@ model's (cycle counts aside). Its programs are the scenarios in `tests/repl/`
 units, a loop hitting its breakpoint again and again, `step` before `run`) and
 a breakpoint at every instruction of several test programs.
 
-`check_cli.py` checks the single-cycle CPI (cycles / instructions, also after
-a fault), any number of `--dump-mem` ranges, and that an unknown `--hazard` or
-`--bp` name is a usage error.
+`check_cli.py` runs the lab sheet's commands: plain `--batch` must be the
+single-cycle model, `--pipeline` must run to the end without input and match
+its register lines, and `sample1`, `sample2` and the sheet's ideal-pipeline
+example must give the sheet's cycles, stalls, flushes and CPI. It also checks
+the single-cycle CPI (cycles / instructions, also after a fault), any number
+of `--dump-mem` ranges, and that an unknown `--hazard` or `--bp` name is a
+usage error.
 
 ```
 $ python3 tests/run_tests.py -k branches --quick -v
@@ -197,6 +204,10 @@ fuzz: 8 programs x 13 configs vs RARS + single-cycle, seed 7 (indices 0-7): 0 fa
   architectural state has one.
 * **What is `@varies` for?** `rdcycle` reads the cycle counter, which differs
   between models by design.
+* **How do you know the pipeline's counters are right?** They reproduce
+  the lab sheet's figures exactly, and every program under every pipeline
+  configuration satisfies `cycles = retired + stalls + flushes + 4`, which
+  breaks as soon as one counter is incremented in the wrong place.
 * **How do you test the debugger?** `check_repl.py` drives it like a user
   would and compares every stop with the single-cycle model.
 

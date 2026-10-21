@@ -42,7 +42,8 @@ expectations updated too.
 | fault on misaligned loads/stores | `exec_memory_access()` in `core/exec.c`: check `x->addr % mem_bytes` and return an error |
 | default memory size or cycle limit | `DEFAULT_MEM_SIZE`, `DEFAULT_MAX_CYCLES` in `main.c` |
 | make `--max-cycles` count clock cycles in the pipeline | `limit_reached()` and `run_batch()` in `ui/cli_display.c`: compare `cpu->cycle_count` in both models and leave `issue_limit` unset (a stop then depends on timing) |
-| another default model, hazard unit or predictor | `o->model` in `parse_args()` (`main.c`); `pipeline_default_config()` in `pipeline/pipeline_state.c` |
+| another default model, hazard unit or predictor | `o->model` in `parse_args()` (`main.c`); `pipeline_default_config()` in `pipeline/pipeline_state.c` (now the lab sheet's naive / static-nt; a later sheet may want forwarding and its predictor) |
+| make `--pipeline` start the debugger instead of a batch run | the `--pipeline` branch of `parse_args()`: drop `o->batch = true` (the lab sheet's `--pipeline > pipe.txt` would then wait for input) |
 
 ## Pipeline
 
@@ -54,6 +55,8 @@ expectations updated too.
 | resolve branches in ID (1-cycle penalty) | call `resolve_control()` from `stage_id` after reading the operands; stall a branch in ID whose operands are not ready, forwarding into ID |
 | resolve branches in MEM (3-cycle penalty) | move `resolve_control()` into `stage_mem`, and also squash `cur.id_ex` on a redirect |
 | stop fetching after `ecall` | `stage_if`: set `fetch_blocked` after fetching a serializing instruction |
+| a 2-cycle flush (IF learns the target only at the end of the cycle) | `stage_if()`: on `p->redirect`, set `fetch_pc` and return without fetching; the lab sheet's figures then no longer match |
+| make `ecall` serialize (nothing younger starts until it commits) | `is_csr_slot()` in `hazard_common.c`: drop the `FMT_I_SYS` exclusion |
 | let a younger instruction issue while a CSR instruction is in flight | the serialization block of `hazard_check_common()` (only safe if it does not read what the CSR instruction writes) |
 | a bigger `--diagram` | `DIAGRAM_ROWS`, `DIAGRAM_CYCLES` in `pipeline/pipeline_state.h` |
 | change the watchdog | `WATCHDOG_CYCLES` in `pipeline/pipeline_stages.c` |
@@ -64,7 +67,7 @@ expectations updated too.
 |--------|-------|
 | remove the MEM/WB forwarding path | `forwarding_forward()`: drop the `wb` line; `forwarding_check()`: stall on `PRODUCER_MEM_WB` |
 | count a new kind of stall | a new `StallKind` in `hazard_interface.h`, its name in `stall_kind_name()`; it is printed automatically |
-| a hazard statistic (say, stalls caused by FP producers) | in `stage_id()` where `p->stats.stalls[why]++`, using the producer from `hazard_find_producer()`; add a counter to `PipelineStats` and print it in `pipeline_print_stats()` |
+| a hazard statistic (say, stalls caused by FP producers) | in `stage_id()` where `p->pending_stalls[why]++`, using the producer from `hazard_find_producer()`: keep it in the `PipeSlot`, add it to a new `PipelineStats` counter in `count_commit()` (so only committed instructions count) and print it in `pipeline_print_stats()` |
 | see what goes wrong without WAW checks | delete the WAW loop in `hazard_check_common()`; `tests/programs/hazards/long_latency.s` fails |
 | a third hazard unit | a new `hazard_*.c` defining a `HazardDetector`, listed in `hazard_detector_find()` and the Makefile |
 
@@ -77,7 +80,7 @@ expectations updated too.
 | 2-bit counters start strongly not taken / weakly taken | the `= 1` initialisation in `bp_two_bit_create()` and `bp_gshare_create()` |
 | a 3-bit counter | copy `branch_predictor_2bit.c`, saturate at 7, predict taken from 4 |
 | return address stack for `ret` | `predict_next()` in `pipeline_stages.c`: push pc + 4 on calls, pop on `jalr x0, 0(ra)` |
-| per-branch statistics | count by pc in `resolve_control()`, print in `pipeline_print_stats()` |
+| per-branch statistics | count by pc in `count_commit()` (committed branches only; `s->mispredicted` says if it flushed), print in `pipeline_print_stats()` |
 
 ## Output
 

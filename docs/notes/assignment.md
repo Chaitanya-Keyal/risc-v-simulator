@@ -37,6 +37,15 @@ final architectural state correct under every model and option.
 * The lectures follow Patterson & Hennessy (*Computer Organization and
   Design*): the 5-stage pipeline with the EX/MEM and MEM/WB forwarding
   conditions of chapter 4.
+* Simulator lab sheet 2 (week 7) builds the pipeline on the handout and
+  fixes its interface and timing: `./rvsim prog.s --batch` is the
+  single-cycle reference, `./rvsim prog.s --pipeline` the pipeline, the two
+  must leave identical registers and retire the same number of instructions,
+  and the counters must satisfy `cycles = retired + stalls + flushes + 4`.
+  It gives reference figures for "naive 3-latch stalling, branches resolved
+  in EX" (sample1: 108 cycles, 40 stalls, 11 flushes) and allows stalls and
+  flushes to differ "if you made a defensible design choice". labs.md maps
+  it to this code.
 
 ## Assumptions
 
@@ -50,18 +59,24 @@ Each assumption, and why it was made.
    statistics, the `--diagram` chart, memory dumps) is printed only after the
    status line. *Why:* a grading script written for the handout's format
    keeps working.
-2. **The single-cycle model is kept and is byte-identical to the handout.**
-   `--single-cycle` on the handout samples prints exactly what the original
-   simulator prints, cycle counts included. *Why:* it is the reference every
-   other model is checked against, and a safe fallback.
-3. **The default model is the pipeline with forwarding and the 2-bit
-   predictor.** *Why:* the labs replace the single-cycle executor with a
-   pipeline, so the finished simulator runs pipelined. Every model reaches
-   the same final state (checked by the test suite), so the default only
-   changes the `cycles =` value and adds the statistics block.
-4. **Cycle counts are not expected to match anyone else's.** They depend on
-   design choices (where branches resolve, unit latencies) that were never
-   specified. Registers, memory, status and output do not.
+2. **The single-cycle model is kept, is the default, and is byte-identical
+   to the handout.** `./rvsim prog.s --batch` on the handout samples prints
+   exactly what the original simulator prints, cycle counts included.
+   `--pipeline` runs the pipeline, in batch mode. *Why:* lab sheet 2 uses
+   exactly these two commands (`--batch` as the reference, `--pipeline >
+   pipe.txt`), and the single-cycle model is the reference every other model
+   is checked against.
+3. **The default pipeline is lab sheet 2's: naive stalling, no prediction.**
+   `--hazard forwarding` and `--bp NAME` select the later labs' units. *Why:*
+   it is the only pipeline whose figures the course has published, and they
+   are reproduced exactly. Every configuration reaches the same final state
+   (checked by the test suite), so the choice only changes timing; when the
+   forwarding and predictor sheets give their own figures, the defaults
+   should follow them.
+4. **Cycle counts follow the lab sheet where it is specific, and are
+   design choices elsewhere.** The sheet fixes the basic pipeline's timing;
+   forwarding, prediction and the FP unit latencies are not fixed yet.
+   Registers, memory, status and output never depend on timing.
 5. **`--max-cycles N` bounds the number of instructions** (default
    1,000,000, as in the handout). In the single-cycle model one instruction
    is one cycle, exactly the handout's loop. The pipeline issues at most N
@@ -178,11 +193,17 @@ Each assumption, and why it was made.
 
 28. **The pipeline is the classic in-order 5-stage IF, ID, EX, MEM, WB.**
     The register file is written in the first half of a cycle and read in the
-    second.
-29. **Branches and `jalr` resolve in EX; a misprediction costs 2 cycles.**
-    Branch and `jal` targets are taken from the instruction bits at fetch
-    (as if a branch target buffer always hit). `jalr` targets come from a
-    register, so they are predicted as `pc + 4`.
+    second (the forwarding unit relies on it). The naive unit stalls while
+    a producer is in EX, MEM or WB, the lab sheet's "3-latch" rule, so a
+    back-to-back dependence costs 3 cycles there.
+29. **Branches and jumps resolve in EX, and a flush costs 1 cycle.** IF
+    fetches from the corrected address in the same cycle EX finds it, as
+    the lab sheet's IF does, so only the instruction in ID is lost. Without
+    a predictor (`static-nt`, the default) IF always fetches `pc + 4`, so
+    every taken branch and every jump flushes. With a predictor, branch and
+    `jal` targets come from the instruction bits at fetch (as if a branch
+    target buffer always hit); `jalr` targets come from a register, so they
+    are predicted as `pc + 4`.
 30. **Functional units follow Hennessy & Patterson, Appendix C:** integer 1
     cycle; FP add/convert/compare 4 cycles, pipelined; multiply (integer, FP,
     fused) 7 cycles, pipelined; divide and square root (integer and FP) 25
@@ -191,24 +212,31 @@ Each assumption, and why it was made.
     finish in the same cycle cause a structural stall; WAW hazards stall so
     a fast instruction never overtakes a slow one that writes the same
     register.
-32. **`ecall`, `ebreak` and CSR instructions serialize:** they start only
-    when nothing older is executing, and nothing younger starts until they
-    have committed. They read and write architectural state directly.
-33. **Faults are precise, for any latencies.** A fault becomes visible only
+32. **`ecall`, `ebreak` and CSR instructions run at WB** and start only when
+    nothing older is still in a functional unit. A CSR instruction also
+    holds everything younger back until it has committed (it may change
+    `frm`). `ecall` and `ebreak` do not, as in the lab sheet; an instruction
+    that reads `a0` or `fa0`, which an `ecall` may write, waits for it.
+33. **Statistics count committed instructions only.** Stalls, flushes,
+    branches, jumps and forwards are added when an instruction commits, so
+    instructions fetched behind the exit `ecall` count nothing and `cycles
+    = retired + stalls + flushes + 4` holds exactly for every program that
+    ends normally, in every configuration.
+34. **Faults are precise, for any latencies.** A fault becomes visible only
     when the faulting instruction reaches WB; younger instructions are
     discarded and older long-latency ones finish first. Wrong-path
     instructions never fault. No instruction may finish EX before an older
     load or store that can still fault (a `precise` stall; it only happens
     with `--latency int=3` or more).
-34. **Debugger breakpoints are precise too.** In the pipeline, `run` holds the
+35. **Debugger breakpoints are precise too.** In the pipeline, `run` holds the
     instruction at a breakpoint in ID until everything older has committed,
     so the state shown is the single-cycle model's at that point. `step`
     counts clock cycles in the pipeline and instructions in the single-cycle
     model.
-35. **Branch predictor tables have 1024 entries**, indexed by pc bits
+36. **Branch predictor tables have 1024 entries**, indexed by pc bits
     [11:2]. 2-bit counters start weakly not taken; gshare keeps 10 bits of
     global history, updated when a branch resolves.
-36. **Not modelled:** caches, virtual memory, traps and interrupts (a fault
+37. **Not modelled:** caches, virtual memory, traps and interrupts (a fault
     stops the machine), compressed and double-precision instructions, and
     self-modifying code (instructions already fetched are not fetched again
     after a store to them; `fence.i` is a no-op).
@@ -218,7 +246,7 @@ Each assumption, and why it was made.
 | Topic | Files | Notes |
 |-------|-------|-------|
 | Simulator basics | `core/`, `isa/rv32i_base.c`, `assembler/`, `ui/`, `main.c` | [01-simulator-basics.md](01-simulator-basics.md) |
-| Pipeline | `pipeline/pipeline_state.*`, `pipeline/pipeline_stages.c`, `pipeline/pipeline_diagram.c`, `machine.c` | [02-pipeline.md](02-pipeline.md) |
+| Pipeline | `pipeline/pipeline_state.*`, `pipeline/pipeline_stages.c`, `pipeline/pipeline_diagram.c`, `machine.c` | [02-pipeline.md](02-pipeline.md), [labs.md](labs.md) |
 | Hazard detection and forwarding | `pipeline/hazard_interface.h`, `hazard_common.c`, `hazard_naive.c`, `hazard_forwarding.c` | [03-hazards-forwarding.md](03-hazards-forwarding.md) |
 | Branch predictor | `pipeline/branch_predictor_interface.h`, `branch_predictor*.c` | [04-branch-prediction.md](04-branch-prediction.md) |
 | FP operations unit | `isa/rv32f.c`, `isa/zicsr.c`, `core/csr.c`, `pipeline/functional_units.*` | [05-floating-point.md](05-floating-point.md) |

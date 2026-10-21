@@ -208,11 +208,11 @@ C leaves both undefined, so `exec_div` and `exec_rem` check them first.
 
 ```bash
 make && make test                                         # handout samples, no warnings
-./rvsim tests/sample1_sum_loop.s --batch --single-cycle   # same output as the handout
+./rvsim tests/sample1_sum_loop.s --batch                  # same output as the handout
 ./rvsim tests/programs/calls/factorial.s --batch          # recursion with sp starting at 0
 ./rvsim tests/programs/errors/illegal_word.s --batch      # ILLEGAL_INSTRUCTION with the pc
 ./rvsim tests/programs/syscalls/print_formats.s --batch   # RARS syscalls
-./rvsim tests/programs/algorithms/strings.s --batch --single-cycle --trace | head   # disassembly
+./rvsim tests/programs/algorithms/strings.s --batch --trace | head   # disassembly
 ```
 
 Point at `core/isa_registry.h` (the struct) and one table in

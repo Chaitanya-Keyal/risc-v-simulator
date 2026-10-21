@@ -15,6 +15,13 @@ younger ones pass it. Faults are raised only in WB, so wrong-path
 instructions never fault and the final state always equals the single-cycle
 model's.
 
+`./rvsim prog.s --pipeline` runs it in batch mode. By default it is the
+pipeline of simulator lab sheet 2 (no forwarding, no prediction, branches
+and jumps resolved in EX with a 1-cycle flush), which reproduces the sheet's
+reference figures exactly; `--hazard forwarding` and `--bp NAME` add the
+forwarding unit and a branch predictor. labs.md maps the sheet's tasks to
+this code.
+
 ## Stages
 
 | Stage | Function in `pipeline_stages.c` | Does |
@@ -59,11 +66,14 @@ Two reasons for this order:
 
 1. **The register file is written in the first half of a cycle and read in
    the second.** WB runs first and writes the register file; ID runs later in
-   the same cycle and reads the new value. An instruction can therefore leave
-   ID in the cycle its producer is in WB.
+   the same cycle and reads the new value. With the forwarding unit an
+   instruction can therefore leave ID in the cycle its producer is in WB.
+   The naive unit (the lab sheet's) does not rely on this and waits until
+   the producer has left WB.
 2. **Later stages decide things earlier stages need.** EX finds a
    mispredicted branch and sets `p->redirect`; ID (squash the instruction in
-   ID) and IF (fetch from the right address) run after it in the same cycle.
+   ID) and IF (fetch from the right address, in this same cycle) run after
+   it.
    ID also needs to know where every older instruction will be next cycle,
    which `next` already says once WB, MEM and EX have run.
 
@@ -73,14 +83,16 @@ values between stages within a cycle: EX's forwarding reads `cur.ex_mem` and
 
 ## One program, cycle by cycle
 
-`--diagram` prints the textbook chart (one row per instruction in fetch
-order, one column per cycle) for `docs/examples/pipeline_basics.s` with the
-default forwarding unit:
+The examples in these notes use the forwarding unit and the 2-bit
+predictor (`--hazard forwarding --bp 2bit`); plain `--pipeline` runs the lab
+sheet's pipeline, without forwarding or prediction. `--diagram` prints the
+textbook chart (one row per instruction in fetch order, one column per
+cycle) for `docs/examples/pipeline_basics.s`:
 
 ```
-$ ./rvsim docs/examples/pipeline_basics.s --batch --diagram
+$ ./rvsim docs/examples/pipeline_basics.s --pipeline --hazard forwarding --bp 2bit --diagram
 ------------------------- pipeline diagram ------------------------
-first 12 instructions in fetch order, cycles 1-16
+first 14 instructions in fetch order, cycles 1-16
                                   1   2   3   4   5   6   7   8   9   10  11  12  13  14  15  16
 0004 auipc s0, 0x0                IF  ID  EX  MEM WB
 0008 addi s0, s0, -4                  IF  ID  EX  MEM WB
@@ -93,22 +105,26 @@ first 12 instructions in fetch order, cycles 1-16
 0024 lui a7, 0x0                                                      IF  ID  EX  MEM WB
 0028 addi a7, a7, 10                                                      IF  ID  EX  MEM WB
 002c ecall                                                                    IF  ID  EX  MEM WB
-0030 .word 0x00000000                                                             IF  ID  ID
+0030 .word 0x00000000                                                             IF  ID  EX
+0034 .word 0x00000000                                                                 IF  ID
+0038 .word 0x00000000                                                                     IF
 ```
 
 11 instructions in 16 cycles: 4 to fill the pipeline, 11 commits, and 1 bubble
-for the load-use hazard (`addi t4` sits in ID twice, cycles 9 and 10). The
-`add` in cycle 7 gets `t1` from EX/MEM and `t0` from MEM/WB. The last row is
-the word after the program, fetched but never executed (see "Precise faults"
-below). A stall shows as a repeated stage, a multi-cycle unit as a repeated
-`EX`, and a wrong-path instruction ends with `squashed`. The chart covers the
-first 32 instructions and 64 cycles (`DIAGRAM_ROWS`, `DIAGRAM_CYCLES` in
-`pipeline_state.h`).
+for the load-use hazard (`addi t4` sits in ID twice, cycles 9 and 10):
+16 = 11 + 1 stall + 0 flushes + 4. The `add` in cycle 7 gets `t1` from EX/MEM
+and `t0` from MEM/WB. The last rows are the words after the program: zero
+words, decoded as illegal, that flow on behind the exit `ecall` (as in the
+lab sheet) and never commit, because the run ends when the `ecall` reaches
+WB (see "Precise faults" below). A stall shows as a repeated stage, a
+multi-cycle unit as a repeated `EX`, and a wrong-path instruction ends with
+`squashed`. The chart covers the first 32 instructions and 64 cycles
+(`DIAGRAM_ROWS`, `DIAGRAM_CYCLES` in `pipeline_state.h`).
 
 `--trace` prints the same run one cycle per line instead. Cycles 7-10:
 
 ```
-$ ./rvsim docs/examples/pipeline_basics.s --batch --trace
+$ ./rvsim docs/examples/pipeline_basics.s --pipeline --hazard forwarding --bp 2bit --trace
 [     7] IF 001c lw        ID 0018 sw        EX 0014 add       MEM 0010 addi      WB 000c addi
 [     8] IF 0020 addi      ID 001c lw        EX 0018 sw        MEM 0014 add       WB 0010 addi
 [     9] IF 0024 lui      (stall)  ID 0020 addi     (stall: load-use)  EX 001c lw        MEM 0018 sw        WB 0014 add
@@ -119,37 +135,45 @@ Each column shows the pc and mnemonic the stage handled that cycle. In
 cycle 9 ID holds `addi`, IF is frozen on the next instruction, and a bubble
 goes into EX (the `EX -` in cycle 10). The diagram draws the `lui` fetch only
 once, in cycle 10, when IF/ID has room again; the trace shows IF waiting on
-it in cycle 9. With `--hazard naive` the same program takes 25 cycles (see
-03-hazards-forwarding.md).
+it in cycle 9. Without forwarding (plain `--pipeline`) the same program
+takes 30 cycles (see 03-hazards-forwarding.md).
 
 A longer chart with a branch loop, squashed wrong-path fetches and the FP
-units comes from `./rvsim docs/examples/hazards.s --batch --diagram`. Two
-slices of it, cycles 9-20 and 19-34:
+units comes from `./rvsim docs/examples/hazards.s --pipeline --hazard
+forwarding --bp 2bit --diagram`. Two slices of it, cycles 8-19 and 16-33:
 
 ```
-                                9   10  11  12  13  14  15  16  17  18  19  20
-0020 addi t4, t4, -1            IF  ID  EX  MEM WB
-0024 bne t4, zero, 0x20             IF  ID  EX  MEM WB
-0028 fcvt.s.w ft0, t2                   IF  ID  squashed
+                                8   9   10  11  12  13  14  15  16  17  18  19
+0010 add t2, t1, t1             MEM WB
+0014 addi t3, t2, 1             EX  MEM WB
+0018 lui t4, 0x0                ID  EX  MEM WB
+001c addi t4, t4, 3             IF  ID  EX  MEM WB
+0020 addi t4, t4, -1                IF  ID  EX  MEM WB
+0024 bne t4, zero, 0x20                 IF  ID  EX  MEM WB
+0028 fcvt.s.w ft0, t2                       IF  ID  squashed
 0020 addi t4, t4, -1                            IF  ID  EX  MEM WB
 0024 bne t4, zero, 0x20                             IF  ID  EX  MEM WB
 0020 addi t4, t4, -1                                    IF  ID  EX  MEM WB
 0024 bne t4, zero, 0x20                                     IF  ID  EX  MEM WB
 0020 addi t4, t4, -1                                            IF  ID  squashed
+0028 fcvt.s.w ft0, t2                                               IF  ID  EX
+002c fcvt.s.w ft1, t3                                                   IF  ID
+0030 fdiv.s ft2, ft0, ft1                                                   IF
 
-                                19  20  21  22  23  24  25  26  27  28  29  30  31  32  33  34
-0028 fcvt.s.w ft0, t2           IF  ID  EX  EX  EX  EX  MEM WB
-002c fcvt.s.w ft1, t3               IF  ID  EX  EX  EX  EX  MEM WB
-0030 fdiv.s ft2, ft0, ft1               IF  ID  ID  ID  ID  EX  EX  EX  EX  EX  EX  EX  EX  EX
-0034 fadd.s ft3, ft2, ft2                               IF  ID  ID  ID  ID  ID  ID  ID  ID  ID
+                                16  17  18  19  20  21  22  23  24  25  26  27  28  29  30  31  32  33
+0028 fcvt.s.w ft0, t2               IF  ID  EX  EX  EX  EX  MEM WB
+002c fcvt.s.w ft1, t3                   IF  ID  EX  EX  EX  EX  MEM WB
+0030 fdiv.s ft2, ft0, ft1                   IF  ID  ID  ID  ID  EX  EX  EX  EX  EX  EX  EX  EX  EX  EX
+0034 fadd.s ft3, ft2, ft2                                   IF  ID  ID  ID  ID  ID  ID  ID  ID  ID  ID
 ```
 
 The first `bne` is taken (back to the loop) but was predicted not taken, so
-the `fcvt.s.w` fetched behind it is squashed; the last `bne` falls through but
-was predicted taken, so the `addi` fetched behind it is squashed. Each
-`fcvt.s.w` spends 4 cycles in the FP adder (`EX EX EX EX`); the `fdiv.s` waits
-in ID for both, then occupies the divider for 25 cycles while the `fadd.s`
-waits in ID for its result.
+the `fcvt.s.w` fetched behind it is squashed in ID in cycle 12, the cycle
+the `bne` is in EX, and IF fetches the loop's `addi` in that same cycle: one
+lost cycle. The last `bne` falls through but was predicted taken, so the
+`addi` fetched behind it is squashed. Each `fcvt.s.w` spends 4 cycles in the
+FP adder (`EX EX EX EX`); the `fdiv.s` waits in ID for both, then occupies
+the divider for 25 cycles while the `fadd.s` waits in ID for its result.
 
 ## Multi-cycle EX: functional units
 
@@ -192,38 +216,73 @@ after an `fdiv` reaches WB long before it. That is safe because:
 
 | Instruction | Next fetch |
 |-------------|------------|
-| `jal` | the target (pc + immediate is known from the bits) |
+| `jal` | the target (pc + immediate is known from the bits), except with `static-nt`: pc + 4 |
 | conditional branch | target if the predictor says taken, else pc + 4 |
 | `jalr` | pc + 4 (the target is in a register, unknown at fetch) |
 | anything else | pc + 4 |
 
+`static-nt` stands for no prediction hardware at all, the lab sheet's
+pipeline: without a branch target buffer nothing is known at fetch, so IF
+always continues at pc + 4 and EX redirects every taken branch and every
+jump. The other predictors assume a target buffer that always hits.
+
 `resolve_control()` in EX compares the real next pc with `predicted_next`.
-If they differ, it sets `p->redirect`: ID squashes its instruction, IF fetches
-nothing this cycle and restarts at the right address. The cost is 2 cycles
-(the instruction in ID and the fetch slot of this cycle). The trace marks it:
+If they differ, it sets `p->redirect`: ID squashes its instruction, and IF
+fetches from the right address in the same cycle (as the lab sheet's IF
+"fetches from redirect_pc if a flush is in progress this cycle"). The cost
+is 1 cycle, the instruction squashed in ID, counted as one flush. The trace
+marks it:
 
 ```
-[    12] IF -             (redirect)  ID 0028 fcvt.s.w (squashed)  EX 0024 bne ...
+[    12] IF 0020 addi     (redirect)  ID 0028 fcvt.s.w (squashed)  EX 0024 bne ...
 ```
 
 ## Serializing instructions
 
 `ecall`, `ebreak` and the CSR instructions do their work with the old
-"whole machine" function at commit, reading and writing registers, `fcsr`
-and memory directly. Two rules in `hazard_check_common()` make that safe:
+"whole machine" function at commit (WB), reading and writing registers,
+`fcsr` and memory directly, as the lab sheet's WB calls the registry's
+handler for `ecall`. Rules in `hazard_check_common()` make that safe:
 
-1. A serializing instruction leaves ID only when no older instruction is
-   still in a functional unit. Older ones in EX/MEM or MEM/WB commit before
-   it reaches WB.
-2. Nothing younger leaves ID while a serializing instruction is in EX/MEM or
-   MEM/WB.
+1. Such an instruction leaves ID only when no older instruction is still in
+   a functional unit. Older ones in EX/MEM or MEM/WB commit before it
+   reaches WB, so the handler sees exactly the state the single-cycle model
+   would.
+2. Nothing younger leaves ID while a CSR instruction is in EX/MEM or MEM/WB:
+   `fsrm` changes how later FP instructions round, and they read `frm` at
+   issue.
+3. `ecall` and `ebreak` do not hold younger instructions back (the lab
+   sheet's `ecall` does not either). Only one that reads `a0` or `fa0`, which
+   an `ecall` may write (read int, sbrk, read float, ...), waits until the
+   `ecall` has committed. Memory needs no care: WB runs before MEM within a
+   cycle, so a younger load or store sees what the handler did.
 
-So the handler sees exactly the state the single-cycle model would, and
-nothing younger has read a register it might change (an `ecall` that reads
-an integer writes `a0`; `fsrm` changes how later FP instructions round). The
-cost shows up as `serialize` stall cycles. When the exit `ecall` commits,
-`pipeline_cycle()` stops right after WB; the instructions behind it never
-run.
+The waiting shows up as `serialize` (or `raw`) stall cycles. When the exit
+`ecall` commits, `pipeline_cycle()` stops right after WB; the instructions
+behind it never commit, and what they cost is not counted.
+
+## Counting cycles: stalls and flushes
+
+The statistics block prints the lab sheet's counters:
+
+```
+instructions retired = 53   cycles = 108   CPI = 2.038
+stalls = 40   flushes = 11
+```
+
+(`tests/sample1_sum_loop.s --pipeline`, the lab sheet's reference figures.)
+Every cycle either retires an instruction, is lost to a stall (ID held an
+instruction and sent a bubble into EX), is lost to a flush (ID's instruction
+was squashed), or is one of the 4 cycles before the first instruction
+reaches WB, so a program that ends with its exit `ecall` satisfies
+
+    cycles = retired + stalls + flushes + 4        (108 = 53 + 40 + 11 + 4)
+
+To make that exact, an instruction carries its own cost down the pipeline
+(`PipeSlot.stalls`, `PipeSlot.flushed`) and the counters only grow when it
+commits: an instruction fetched after the exit `ecall` may stall or
+mispredict, but those cycles happen after the end. `tests/run_tests.py`
+checks the identity for every program in every pipeline configuration.
 
 ## Precise faults
 
@@ -238,14 +297,16 @@ data address) carries the fault down to WB. In `stage_wb`:
    `pc` = the faulting instruction.
 
 `docs/examples/precise_fault.s` faults on a load while an older `fsqrt` is in
-the divider: the fault reaches WB in cycle 14, the `fsqrt` commits in cycle
+the divider. With forwarding, the fault reaches WB in cycle 14, the `fsqrt` commits in cycle
 35, then the machine stops with `MEM_FAULT` at `pc = 0x18`, `ft1 = 3.0` and
 the next `addi` not executed. That is the single-cycle model's final state.
 
 A fault on the wrong path is squashed with everything else, so it never
 happens. This matters constantly: after the final `ecall`, IF keeps fetching
-past the end of the program (zero words, illegal), and those slots just wait
-in ID until the machine stops.
+past the end of the program (zero words, illegal), and those slots flow down
+behind the `ecall` until the machine stops (the lab sheet warns about exactly
+this: raise the fault in ID and the program dies before its `ecall` reaches
+WB).
 
 ## Watchdog
 
@@ -316,11 +377,14 @@ before it has committed, nothing from it on has started.
 ## Demo
 
 ```bash
-./rvsim docs/examples/pipeline_basics.s --batch --diagram     # the chart above
-./rvsim docs/examples/pipeline_basics.s --batch --trace       # the same, cycle by cycle
-./rvsim docs/examples/hazards.s --batch --diagram             # loop, squashes, FP units
-./rvsim docs/examples/precise_fault.s --batch --trace | tail -30
-./rvsim docs/examples/precise_fault.s --batch --single-cycle  # same state, 7 cycles
+F="--hazard forwarding --bp 2bit"
+./rvsim docs/examples/no_hazards.s --pipeline --diagram       # the lab sheet's ideal pipeline: 7 + 4 cycles
+./rvsim tests/sample1_sum_loop.s --pipeline                   # the lab sheet's 108 / 40 / 11
+./rvsim docs/examples/pipeline_basics.s --pipeline $F --diagram  # the chart above
+./rvsim docs/examples/pipeline_basics.s --pipeline $F --trace    # the same, cycle by cycle
+./rvsim docs/examples/hazards.s --pipeline $F --diagram       # loop, squashes, FP units
+./rvsim docs/examples/precise_fault.s --pipeline $F --trace | tail -30
+./rvsim docs/examples/precise_fault.s --batch                 # single-cycle: same state, 7 cycles
 ./rvsim tests/sample1_sum_loop.s            # then: step, step, step, pipe, run, stats
 ```
 
@@ -351,8 +415,15 @@ before it has committed, nothing from it on has started.
   directly and may write `a0`. Without serializing, an older instruction
   might not have written `a0` yet, or a younger one might already have read
   the old value.
-* **What does a misprediction cost?** 2 cycles: the branch resolves in EX,
-  and the instructions in IF and ID are the wrong ones.
+* **What does a misprediction cost?** 1 cycle: the branch resolves in EX,
+  the instruction in ID is the wrong one and is squashed, and IF fetches the
+  right one in that same cycle. (If IF only learned the target at the end
+  of the cycle, the instruction it fetched then would be lost too: 2
+  cycles.)
+* **Why does `cycles = retired + stalls + flushes + 4` hold?** Each cycle
+  is either a commit, a bubble from a stall or a flush, or part of the
+  initial fill; costs are counted when an instruction commits, so nothing
+  after the exit is counted.
 
 ## Likely code changes
 

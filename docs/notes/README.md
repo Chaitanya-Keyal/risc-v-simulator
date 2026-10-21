@@ -5,6 +5,8 @@ the demo and viva. Read them in this order:
 
 - [assignment.md](assignment.md): what was asked, every assumption made (and
   why), and where each lab topic lives in the code
+- [labs.md](labs.md): where the labs are, simulator lab sheet 2 (the
+  pipeline) task by task against this code, and its reference figures
 - [01-simulator-basics.md](01-simulator-basics.md): the handout's
   registry-driven design, what was generalised (compute functions, register
   classes, mask/match decoding), the memory map, one instruction end to end,

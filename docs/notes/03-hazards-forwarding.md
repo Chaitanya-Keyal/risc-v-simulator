@@ -8,13 +8,15 @@ and a bubble goes into EX. In EX the forwarding unit picks each operand from
 the newest place it exists: the EX/MEM latch, the MEM/WB latch, or the value
 read from the register file. Two units exist behind one interface:
 `hazard_naive.c` has no forwarding, so a consumer waits until its producer
-has written the register file (2 bubbles for a back-to-back dependence);
+has left WB (3 bubbles for a back-to-back dependence: the lab sheet's "naive
+3-latch stalling", the default pipeline);
 `hazard_forwarding.c` forwards from EX/MEM and MEM/WB, so the only data stalls
 left are load-use (1 bubble) and results still inside a multi-cycle unit.
 Both share the checks that do not depend on forwarding: structural hazards
 (one instruction may leave EX per cycle, the divider is not pipelined), WAW
 hazards (a fast instruction may not overtake a slow one writing the same
-register), serialization (`ecall`, CSR instructions), and an ordering rule
+register), serialization (CSR instructions; `ecall` only waits for older
+units), and an ordering rule
 that keeps memory faults precise when the integer unit is slow.
 
 ## The hazards
@@ -58,6 +60,7 @@ EX:
 
 | Where the producer is | It will be | Naive | Forwarding |
 |-----------------------|-----------|-------|------------|
+| `p->cur.mem_wb` | in WB now (writing the register file) | stall (3-latch rule) | issue: read the register file |
 | `p->next.mem_wb` | in WB in `t+1` | stall (register file not written yet) | issue: forward from MEM/WB |
 | `p->next.ex_mem`, not a load | in MEM in `t+1` | stall | issue: forward from EX/MEM |
 | `p->next.ex_mem`, a load | in MEM in `t+1` | stall | stall (load-use) |
@@ -77,9 +80,10 @@ that with the `ex_done` of the instructions already in units.
 
 In this order; the first that fires is the reason counted:
 
-1. **Serialization.** Stall if a serializing instruction is in EX/MEM or
-   MEM/WB (nothing younger may start before it commits), or if the
-   instruction in ID is serializing and any unit is still busy.
+1. **Serialization.** Stall if a CSR instruction is in EX/MEM or MEM/WB
+   (nothing younger may start before it commits, as it may change `frm`),
+   or if the instruction in ID is serializing (`ecall`, `ebreak`, CSR) and
+   any unit is still busy.
 2. **Structural.** Stall if some instruction in a unit has
    `ex_done == finish` (EX/MEM can take one instruction per cycle), or if the
    instruction needs an unpipelined unit (`div`) that holds another
@@ -92,6 +96,9 @@ In this order; the first that fires is the reason counted:
    bad, and by then nothing younger may have committed. Loads and stores
    use the integer unit, so this only fires when it is slower than another
    unit (`--latency int=3` or more).
+5. **An `ecall`'s result.** Stall (counted as RAW) if the instruction reads
+   `a0` or `fa0` and an older `ecall` has not reached WB yet: a syscall may
+   write them, at commit, too late to forward.
 
 Then each unit adds its own RAW rule.
 
@@ -99,26 +106,33 @@ Then each unit adds its own RAW rule.
 
 ```c
 if (hazard_find_producer(p, id, cls[i], reg[i], &producer) != PRODUCER_NONE)
-    return STALL_RAW;      /* not in the register file yet */
+    return STALL_RAW;      /* in EX or MEM */
+const PipeSlot* wb = &p->cur.mem_wb;   /* in WB this cycle */
+if (slot_writes(wb, cls[i], reg[i]) && wb->seq < id->seq) return STALL_RAW;
 ...
 static ForwardSource naive_forward(...) { return FWD_NONE; }
 ```
 
-The value must come from the register file, which WB writes in the first
-half of the cycle. So a consumer right behind its producer issues in the
-producer's WB cycle: 2 bubbles. With `docs/examples/pipeline_basics.s`:
+This is the lab sheet's "naive 3-latch stalling": the instruction in ID
+waits while its producer is in any of the ID/EX, EX/MEM or MEM/WB latches,
+that is in EX, MEM or WB, and reads the register file once the producer has
+gone. So a consumer right behind its producer loses 3 cycles. (Patterson &
+Hennessy's register file, written in the first half of a cycle and read in
+the second, would let it read in the producer's WB cycle: 2 bubbles. The
+lab sheet's check does not rely on that, and its reference figures count
+3.) With `docs/examples/pipeline_basics.s`, plain `--pipeline`:
 
 ```
-$ ./rvsim docs/examples/pipeline_basics.s --batch --trace --hazard naive
-[     7] IF 0014 add       ID 0010 addi      EX 000c addi      MEM 0008 addi      WB -
-[     8] IF 0018 sw       (stall)  ID 0014 add      (stall: raw)  EX 0010 addi      MEM 000c addi      WB 0008 addi
-[     9] IF 0018 sw       (stall)  ID 0014 add      (stall: raw)  EX -              MEM 0010 addi      WB 000c addi
-[    10] IF 0018 sw        ID 0014 add       EX -              MEM -              WB 0010 addi
+$ ./rvsim docs/examples/pipeline_basics.s --pipeline --trace
+[     8] IF 0014 add       ID 0010 addi      EX 000c addi      MEM 0008 addi      WB -
+[     9] IF 0018 sw       (stall)  ID 0014 add      (stall: raw)  EX 0010 addi      MEM 000c addi      WB 0008 addi
+[    10] IF 0018 sw       (stall)  ID 0014 add      (stall: raw)  EX -              MEM 0010 addi      WB 000c addi
+[    11] IF 0018 sw       (stall)  ID 0014 add      (stall: raw)  EX -              MEM -              WB 0010 addi
 ```
 
-The `add` needs `t1` from `addi t1` (in EX in cycle 8). It waits until that
-`addi` is in WB (cycle 10) and reads `t1` in the same cycle. The program takes
-25 cycles, against 16 with forwarding.
+The `add` needs `t1` from `addi t1` (in EX in cycle 9). It waits while that
+`addi` is in EX, MEM and WB (cycles 9-11) and issues in cycle 12. The program
+takes 30 cycles, against 16 with forwarding.
 
 ## The forwarding unit (`hazard_forwarding.c`)
 
@@ -209,32 +223,33 @@ Each cycle that ID holds an instruction adds 1 to one of the `stall cycles`
 counters (`stats.stalls[]`), with the first reason found, in the order
 serialize, structural, WAW, precise, RAW/load-use. Cycles in which ID holds
 an instruction for a breakpoint or the `--max-cycles` limit are not stalls
-and are not counted. `squashed instructions` counts
+and are not counted. The counts are added when the instruction commits, so
+an instruction behind the exit `ecall` adds nothing; `stalls =` is their
+sum, the lab sheet's counter. `squashed instructions` counts
 wrong-path instructions thrown away, `forwarded operands` the operands taken
-from EX/MEM or MEM/WB. The `serialize` count includes cycles in which the
-(never executed) words fetched after the final `ecall` wait in ID.
+from EX/MEM or MEM/WB.
 
 ## Naive vs forwarding, measured
 
-Default 2-bit predictor, H&P latencies (`./rvsim prog --batch --hazard ...`):
+2-bit predictor, H&P latencies (`./rvsim prog --pipeline --bp 2bit --hazard ...`):
 
 | program | instructions | naive: cycles (CPI) | forwarding: cycles (CPI) | naive RAW stalls | forwarding RAW + load-use stalls |
 |---|---|---|---|---|---|
-| `sample1_sum_loop.s` | 53 | 87 (1.64) | 61 (1.15) | 26 | 0 + 0 |
-| `raw_chain.s` | 38 | 100 (2.63) | 42 (1.10) | 58 | 0 + 0 |
-| `load_use.s` | 69 | 145 (2.10) | 91 (1.32) | 68 | 0 + 14 |
-| `fp_chain.s` | 27 | 141 (5.22) | 112 (4.15) | 78 | 47 + 2 |
-| `long_latency.s` | 47 | 331 (7.04) | 302 (6.43) | 123 | 88 + 0 |
-| `bubble_sort.s` | 551 | 1046 (1.90) | 737 (1.34) | 413 | 50 + 54 |
-| `matmul_int.s` | 1243 | 3513 (2.83) | 1763 (1.42) | 2150 | 320 + 80 |
-| `matmul_float.s` | 603 | 1901 (3.15) | 1071 (1.78) | 853 | 3 + 36 |
-| `sieve.s` | 1056 | 2270 (2.15) | 1294 (1.23) | 1127 | 45 + 106 |
-| `fibonacci.s` | 33325 | 73103 (2.19) | 44075 (1.32) | 33326 | 0 + 4298 |
+| `sample1_sum_loop.s` | 53 | 98 (1.85) | 58 (1.09) | 40 | 0 + 0 |
+| `raw_chain.s` | 38 | 129 (3.39) | 42 (1.11) | 87 | 0 + 0 |
+| `load_use.s` | 69 | 177 (2.57) | 89 (1.29) | 102 | 0 + 14 |
+| `fp_chain.s` | 27 | 156 (5.78) | 111 (4.11) | 94 | 47 + 2 |
+| `long_latency.s` | 47 | 346 (7.36) | 302 (6.43) | 141 | 88 + 0 |
+| `bubble_sort.s` | 551 | 1216 (2.21) | 703 (1.28) | 617 | 50 + 54 |
+| `matmul_int.s` | 1243 | 4403 (3.54) | 1737 (1.40) | 3066 | 320 + 80 |
+| `matmul_float.s` | 603 | 2339 (3.88) | 1052 (1.75) | 1309 | 3 + 36 |
+| `sieve.s` | 1056 | 2778 (2.63) | 1257 (1.19) | 1672 | 45 + 106 |
+| `fibonacci.s` | 33325 | 87079 (2.61) | 40851 (1.23) | 50526 | 0 + 4298 |
 
 What it shows:
 
 * Forwarding removes almost all integer stalls. `raw_chain.s` goes from CPI
-  2.63 to 1.10, and the RAW stalls that remain come from the multiply unit
+  3.39 to 1.11, and the RAW stalls that remain come from the multiply unit
   (`matmul_int.s`: `mul` takes 7 cycles) or FP units.
 * Load-use stalls remain, one per dependent load (`fibonacci.s` restores
   `ra` and saved registers and uses them at once).
@@ -244,12 +259,13 @@ What it shows:
 ## Demo
 
 ```bash
-./rvsim docs/examples/pipeline_basics.s --batch --trace                 # load-use, forwarding
-./rvsim docs/examples/pipeline_basics.s --batch --trace --hazard naive  # 2-cycle RAW stalls
-./rvsim docs/examples/hazards.s --batch --trace                         # all kinds in one
-./rvsim docs/examples/waw_structural.s --batch --trace                  # WAW, structural
-./rvsim tests/programs/algorithms/matmul_int.s --batch --hazard naive | tail -7
-./rvsim tests/programs/algorithms/matmul_int.s --batch | tail -7
+F="--hazard forwarding --bp 2bit"
+./rvsim docs/examples/pipeline_basics.s --pipeline --trace           # 3-cycle RAW stalls (lab sheet)
+./rvsim docs/examples/pipeline_basics.s --pipeline $F --trace        # load-use, forwarding
+./rvsim docs/examples/hazards.s --pipeline $F --trace                # all kinds in one
+./rvsim docs/examples/waw_structural.s --pipeline $F --trace         # WAW, structural
+./rvsim tests/programs/algorithms/matmul_int.s --pipeline | tail -8
+./rvsim tests/programs/algorithms/matmul_int.s --pipeline $F | tail -8
 ```
 
 ## Likely viva questions
@@ -264,8 +280,10 @@ What it shows:
 * **Why must x0 never be forwarded?** An instruction "writing" x0 produces a
   value, but x0 must still read as 0. `slot_writes` returns false for x0.
 * **How many cycles does the naive unit lose on a back-to-back dependence?**
-  2: the consumer waits in ID until the producer is in WB, and reads the
-  register file in that same cycle.
+  3: the consumer waits in ID while the producer is in EX, MEM and WB (the
+  lab sheet's 3-latch check). With a register file written in the first
+  half of the cycle and read in the second it could read during the
+  producer's WB: 2.
 * **What is a WAW hazard and why does it exist here but not in the integer
   pipeline?** Two writes to one register completing in the wrong order. With
   one latency for everything, instructions finish in order. With a 25-cycle
@@ -284,7 +302,8 @@ What it shows:
 | Change | Where |
 |--------|-------|
 | forward only from EX/MEM (no MEM/WB path) | `forwarding_forward()`: drop the MEM/WB line; in `forwarding_check()` stall when the producer is `PRODUCER_MEM_WB` |
-| count stalls per instruction kind, or per register | `stage_id()` where `p->stats.stalls[why]++` |
+| count stalls per instruction kind, or per register | `stage_id()` where `p->pending_stalls[why]++`, and where `stage_wb()` adds a committed slot's `stalls` |
+| let the naive unit read in the producer's WB cycle (2 bubbles) | drop the `p->cur.mem_wb` check in `naive_check()`; the lab sheet's figures then no longer match |
 | report how many operands came from each forwarding path | split `stats.forwarded` in `forward()` (`pipeline_stages.c`) and print both in `pipeline_print_stats()` |
 | let FP results bypass EX/MEM (forward from the end of a unit) | in `forwarding_check()`, allow a producer in a unit whose `ex_done == p->cycle + 1`, and add that source to `forward()` |
 | a third hazard unit | a new `hazard_*.c` defining a `HazardDetector`, listed in `hazard_detector_find()` and the Makefile |
