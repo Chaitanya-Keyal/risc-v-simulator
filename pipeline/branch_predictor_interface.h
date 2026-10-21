@@ -10,10 +10,13 @@
  * branch's target is computed from the instruction bits right there (the
  * pipeline pre-decodes fetched words, which plays the role of a branch
  * target buffer that always hits), so a predictor only decides the
- * direction. When the branch resolves in EX, the pipeline calls update()
- * with the real outcome and the BranchPrediction that predict() returned,
- * so a predictor can stash private state in `meta` (gshare stores the table
- * index it used). Branches squashed before EX are never updated.
+ * direction. A `sequential` predictor (static-nt) stands for no prediction
+ * hardware at all: no target is computed at fetch, so jal too is fixed in
+ * EX, as in the lab sheet's pipeline. When the branch resolves in EX, the
+ * pipeline calls update() with the real outcome and the BranchPrediction that
+ * predict() returned, so a predictor can stash private state in `meta` (gshare
+ * stores the table index it used). Branches squashed before EX are never
+ * updated.
  */
 
 #include <stdbool.h>
@@ -33,7 +36,8 @@ struct BranchPredictor {
     void (*update)(BranchPredictor* bp, uint32_t pc, uint32_t target,
                    bool taken, BranchPrediction prediction);
     void (*destroy)(BranchPredictor* bp);
-    void* state; /* the predictor's tables */
+    void* state;     /* the predictor's tables */
+    bool sequential; /* no BTB: fetch always continues at pc + 4 */
 };
 
 /* Creates a predictor by name (see BRANCH_PREDICTOR_NAMES); NULL if the name

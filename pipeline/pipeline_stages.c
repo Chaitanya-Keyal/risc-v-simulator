@@ -67,10 +67,18 @@ static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
         return;
     }
 
+    /* what it cost counts now that it commits (see PipeSlot.stalls) */
+    for (int k = 0; k < NUM_STALL_KINDS; k++) {
+        p->stats.stalls[k] += s->stalls[k];
+    }
+    p->stats.flushes += s->flushed;
     if (isa_is_serializing(s->h)) {
-        /* ecall / CSR access: every older instruction has committed and no
-         * younger one has started (see hazard_common.c), so the handler
-         * sees exactly the state the single-cycle model would show it. */
+        /* ecall / ebreak / CSR access: every older instruction has
+         * committed (see hazard_common.c), so the handler sees exactly the
+         * state the single-cycle model would show it. A younger one may be
+         * in flight behind an ecall, but none has read a0 or fa0, and none
+         * has touched memory (MEM runs after WB). No handler changes the
+         * next pc, so the redirect below never happens behind an ecall. */
         cpu->pc = s->pc;
         exec_commit_serializing(cpu, mem, s->h, &s->d);
         if (cpu->status != CPU_RUNNING) return; /* exit, ebreak or fault */
@@ -139,6 +147,7 @@ static void resolve_control(Pipeline* p, PipeSlot* e) {
         p->stats.jump_mispredicts += wrong;
     }
     if (wrong && !p->draining) {
+        e->flushed = true;
         p->redirect = true;
         p->redirect_pc = actual;
     }
@@ -198,6 +207,7 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
     set_view(p, ST_ID, s, NULL);
     if (!s->valid) return;
     if (p->redirect) { /* fetched down the wrong path */
+        memset(p->pending_stalls, 0, sizeof(p->pending_stalls));
         p->stats.squashed++;
         diagram_squash(p, s->seq);
         set_view(p, ST_ID, s, "squashed");
@@ -222,7 +232,7 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
 
     StallKind why = p->hazard->check(p, &out);
     if (why != STALL_NONE) {
-        p->stats.stalls[why]++;
+        p->pending_stalls[why]++;
         char note[24];
         snprintf(note, sizeof(note), "stall: %s", stall_kind_name(why));
         set_view(p, ST_ID, s, note);
@@ -232,6 +242,8 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
     if (slot_ok(&out) && out.h->compute) {
         exec_read_operands(cpu, out.h, &out.d, &out.x);
     }
+    memcpy(out.stalls, p->pending_stalls, sizeof(out.stalls));
+    memset(p->pending_stalls, 0, sizeof(p->pending_stalls));
     p->next.id_ex = out;
     p->issued++;
     p->release = false;
@@ -241,13 +253,16 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
 /* IF: fetch and predict                                              */
 /* ------------------------------------------------------------------ */
 
-/* Where to fetch after `s`. Targets of branches and jal come straight from
- * the instruction bits; only jalr's target (a register) is unknown here. */
+/* Where to fetch after `s`. With a predictor, targets of branches and jal
+ * come straight from the instruction bits (a branch target buffer that
+ * always hits); only jalr's target (a register) is unknown here. static-nt
+ * has no such hardware: fetch just goes on at pc + 4, and EX redirects it
+ * for every taken branch and every jump. */
 static uint32_t predict_next(Pipeline* p, PipeSlot* s) {
     uint32_t target = s->pc + (uint32_t)s->d.imm;
     switch (s->h->ctrl) {
-        case CTRL_JAL:
-            return target;
+        case CTRL_JAL: /* the target is known at fetch only with a BTB */
+            return p->predictor->sequential ? s->pc + 4 : target;
         case CTRL_BRANCH:
             s->prediction = p->predictor->predict(p->predictor, s->pc, target);
             return s->prediction.taken ? target : s->pc + 4;
@@ -258,11 +273,10 @@ static uint32_t predict_next(Pipeline* p, PipeSlot* s) {
 
 static void stage_if(Pipeline* p, const Memory* mem) {
     if (p->redirect) {
-        /* the instruction fetched this cycle was on the wrong path too */
+        /* EX (or WB) found the real next pc this cycle: fetch from there at
+         * once, so a flush costs only the instruction squashed in ID */
         p->fetch_pc = p->redirect_pc;
         p->fetch_blocked = false;
-        set_view(p, ST_IF, NULL, "redirect");
-        return;
     }
     if (p->fetch_blocked) {
         set_view(p, ST_IF, NULL, NULL);
@@ -297,7 +311,7 @@ static void stage_if(Pipeline* p, const Memory* mem) {
     }
     p->fetch_pc = s.predicted_next;
     p->next.if_id = s;
-    set_view(p, ST_IF, &s, NULL);
+    set_view(p, ST_IF, &s, p->redirect ? "redirect" : NULL);
 }
 
 /* ------------------------------------------------------------------ */

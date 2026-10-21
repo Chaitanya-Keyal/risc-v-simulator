@@ -50,6 +50,11 @@ typedef struct PipeSlot {
     ExecCtx x;        /* operands (from ID), results (from EX and MEM) */
     unsigned latency; /* EX cycles this instruction needs */
     uint64_t ex_done; /* cycle in which it finishes EX */
+    /* What it cost, added to the statistics when it commits (so nothing
+     * fetched after the exit ecall counts): the cycles it stalled in ID,
+     * and whether it flushed IF/ID as a mispredicted branch or jump. */
+    uint32_t stalls[NUM_STALL_KINDS];
+    bool flushed;
 } PipeSlot;
 
 typedef struct {
@@ -81,8 +86,15 @@ typedef struct {
     uint8_t stage[DIAGRAM_ROWS][DIAGRAM_CYCLES]; /* StageId + 1, 0 = none */
 } PipelineDiagram;
 
+/* Stalls and flushes are counted for committed instructions only, so for a
+ * program that ends with an exit ecall
+ *     cycles = retired + stalls + flushes + 4
+ * (every cycle either retires an instruction, is lost to a stall or to a
+ * flush, or is one of the 4 cycles it takes the first instruction to reach
+ * WB). tests/run_tests.py checks it for every program. */
 typedef struct {
     uint64_t stalls[NUM_STALL_KINDS]; /* cycles ID held an instruction */
+    uint64_t flushes;                 /* redirects (each costs 1 cycle) */
     uint64_t squashed;                /* wrong-path instructions flushed */
     uint64_t branches, branch_mispredicts;
     uint64_t jumps, jump_mispredicts; /* jal + jalr */
@@ -122,6 +134,8 @@ typedef struct Pipeline {
     const uint32_t* breakpoints; /* see pipeline_set_breakpoints */
     int nbreak;
     bool release; /* the next instruction to issue passes the breakpoints */
+
+    uint32_t pending_stalls[NUM_STALL_KINDS]; /* of the instruction in ID */
 
     StageView view[NUM_STAGES];
     uint64_t last_commit_cycle; /* for the deadlock watchdog */

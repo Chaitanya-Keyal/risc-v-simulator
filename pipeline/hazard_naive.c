@@ -4,11 +4,13 @@
 /*
  * The always-stall hazard unit: no forwarding paths exist, so the only way
  * to get a value is to read it from the register file in ID. An instruction
- * therefore waits in ID until every older instruction that writes one of its
- * source registers has gone through WB. (WB writes in the first half of the
- * cycle and ID reads in the second, so it may issue in the producer's WB
- * cycle.) A dependent ALU instruction right behind its producer waits two
- * cycles.
+ * therefore waits in ID while any older instruction that writes one of its
+ * source registers is in EX, MEM or WB -- the lab sheet's "naive 3-latch
+ * stalling", which checks the ID/EX, EX/MEM and MEM/WB latches. A dependent
+ * ALU instruction right behind its producer waits three cycles. (With a
+ * register file written in the first half of a cycle and read in the
+ * second, as Patterson & Hennessy draw it, the WB cycle would not count and
+ * it would wait two.)
  */
 
 static StallKind naive_check(const Pipeline* p, const PipeSlot* id) {
@@ -23,7 +25,11 @@ static StallKind naive_check(const Pipeline* p, const PipeSlot* id) {
         const PipeSlot* producer;
         if (hazard_find_producer(p, id, cls[i], reg[i], &producer) !=
             PRODUCER_NONE) {
-            return STALL_RAW; /* not in the register file yet */
+            return STALL_RAW; /* in EX or MEM */
+        }
+        const PipeSlot* wb = &p->cur.mem_wb; /* in WB this cycle */
+        if (slot_writes(wb, cls[i], reg[i]) && wb->seq < id->seq) {
+            return STALL_RAW;
         }
     }
     return STALL_NONE;

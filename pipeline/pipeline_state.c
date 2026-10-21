@@ -7,8 +7,9 @@
 #include "disasm.h"
 
 void pipeline_default_config(PipelineConfig* cfg) {
-    cfg->hazard = "forwarding";
-    cfg->predictor = "2bit";
+    /* the lab sheet's pipeline: no forwarding, no prediction */
+    cfg->hazard = "naive";
+    cfg->predictor = "static-nt";
     functional_units_default(cfg->units);
 }
 
@@ -156,6 +157,10 @@ void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out) {
     fprintf(out, "instructions retired = %llu   cycles = %llu   CPI = %.3f\n",
             (unsigned long long)cpu->instret,
             (unsigned long long)cpu->cycle_count, cpi);
+    uint64_t stalls = 0;
+    for (int k = STALL_RAW; k < NUM_STALL_KINDS; k++) stalls += s->stalls[k];
+    fprintf(out, "stalls = %llu   flushes = %llu\n", (unsigned long long)stalls,
+            (unsigned long long)s->flushes);
     fprintf(out, "stall cycles:");
     for (int k = STALL_RAW; k < NUM_STALL_KINDS; k++) {
         fprintf(out, " %s = %llu%s", stall_kind_name((StallKind)k),

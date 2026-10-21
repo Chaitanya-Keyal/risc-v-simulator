@@ -4,8 +4,8 @@
 
 /*
  * Static predictors: a fixed rule, no tables, nothing learned.
- *   static-nt  always not taken (equivalent to having no predictor: fetch
- *              just continues at pc + 4)
+ *   static-nt  always not taken: no predictor at all, and no branch target
+ *              buffer, so fetch just continues at pc + 4 (jal included)
  *   static-t   always taken
  *   btfn       backward taken, forward not taken: loops branch backwards
  *              and usually repeat, if-statements branch forwards
@@ -49,7 +49,9 @@ static BranchPredictor* make_static(
 }
 
 BranchPredictor* bp_static_not_taken_create(void) {
-    return make_static("static-nt", predict_not_taken);
+    BranchPredictor* bp = make_static("static-nt", predict_not_taken);
+    if (bp) bp->sequential = true;
+    return bp;
 }
 
 BranchPredictor* bp_static_taken_create(void) {

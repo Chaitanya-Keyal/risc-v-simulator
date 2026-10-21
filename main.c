@@ -26,14 +26,15 @@ static void usage(const char* prog) {
         "  --max-cycles N       stop --batch mode after N instructions "
         "(default %llu)\n"
         "  --mem-size N         memory size in bytes (default %u)\n"
-        "  --model M            execution model: pipeline (default) or "
-        "single\n"
+        "  --model M            execution model: single (default) or "
+        "pipeline\n"
         "  --single-cycle       same as --model single\n"
-        "  --pipeline           same as --model pipeline\n"
-        "  --hazard H           pipeline hazard unit: forwarding (default) or "
-        "naive\n"
+        "  --pipeline           run the pipeline in batch mode (as the lab "
+        "sheet does)\n"
+        "  --hazard H           pipeline hazard unit: naive (default) or "
+        "forwarding\n"
         "  --bp P               branch predictor: " BRANCH_PREDICTOR_NAMES
-        " (default 2bit)\n"
+        " (default static-nt)\n"
         "  --latency U=N,...    EX latency of a unit: int, fpadd, mul, div\n"
         "  --trace              print every cycle (batch mode)\n"
         "  --stats              print statistics (always on for the "
@@ -73,7 +74,7 @@ static bool pipeline_names_ok(const PipelineConfig* cfg) {
 
 static bool parse_args(int argc, char** argv, Options* o) {
     memset(o, 0, sizeof(*o));
-    o->model = MODEL_PIPELINE;
+    o->model = MODEL_SINGLE_CYCLE; /* the handout's engine, the reference */
     o->mem_size = DEFAULT_MEM_SIZE;
     o->opts.max_cycles = DEFAULT_MAX_CYCLES;
     pipeline_default_config(&o->pipeline);
@@ -91,7 +92,9 @@ static bool parse_args(int argc, char** argv, Options* o) {
         } else if (strcmp(a, "--single-cycle") == 0) {
             o->model = MODEL_SINGLE_CYCLE;
         } else if (strcmp(a, "--pipeline") == 0) {
+            /* the lab sheet runs "./rvsim prog.s --pipeline > pipe.txt" */
             o->model = MODEL_PIPELINE;
+            o->batch = true;
         } else if ((v = option_value(argc, argv, &i, "--max-cycles"))) {
             o->opts.max_cycles = strtoull(v, NULL, 0);
         } else if ((v = option_value(argc, argv, &i, "--mem-size"))) {

@@ -41,19 +41,52 @@ const HazardDetector* hazard_detector_find(const char* name) {
     return NULL;
 }
 
-static bool is_serializing_slot(const PipeSlot* s) {
-    return slot_ok(s) && isa_is_serializing(s->h);
+/* A CSR instruction (serializing, but not ecall/ebreak) */
+static bool is_csr_slot(const PipeSlot* s) {
+    return slot_ok(s) && isa_is_serializing(s->h) && s->h->format != FMT_I_SYS;
+}
+
+static bool is_ecall_slot(const PipeSlot* s) {
+    return slot_ok(s) && strcmp(s->h->mnemonic, "ecall") == 0;
+}
+
+/* Does `id` read a0 or fa0, the registers an ecall may write (read int,
+ * read char, sbrk, read float, ...)? */
+static bool reads_ecall_result(const PipeSlot* id) {
+    const InstructionHandler* h = id->h;
+    const RegClass cls[3] = {h->rs1_class, h->rs2_class, h->rs3_class};
+    const uint32_t reg[3] = {id->d.rs1, id->d.rs2, id->d.rs3};
+    for (int i = 0; i < 3; i++) {
+        if ((cls[i] == REG_INT || cls[i] == REG_FP) && reg[i] == 10) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* An older ecall that has not reached WB (its handler runs there) */
+static bool ecall_pending(const Pipeline* p) {
+    if (is_ecall_slot(&p->next.ex_mem) || is_ecall_slot(&p->next.mem_wb)) {
+        return true;
+    }
+    for (int i = 0; i < p->nfu; i++) {
+        if (is_ecall_slot(&p->fu[i])) return true;
+    }
+    return false;
 }
 
 StallKind hazard_check_common(const Pipeline* p, const PipeSlot* id) {
     bool ok = slot_ok(id);
 
-    /* Serialization: ecall and CSR instructions read and write the
-     * architectural state directly when they commit. So one may start only
-     * when nothing older is still executing (everything older then commits
-     * before it), and nothing younger may start until it has committed. */
-    if (is_serializing_slot(&p->next.ex_mem) ||
-        is_serializing_slot(&p->next.mem_wb)) {
+    /* Serialization: ecall, ebreak and the CSR instructions read and write
+     * the architectural state directly when they commit (in WB). So one may
+     * start only when nothing older is still in a functional unit:
+     * everything older then commits before it. A CSR instruction also holds
+     * back everything younger until it has committed, since it may change
+     * frm, which a younger FP instruction reads at issue. ecall and ebreak
+     * do not: as in the lab sheet, younger instructions keep moving (see
+     * the ecall check at the end). */
+    if (is_csr_slot(&p->next.ex_mem) || is_csr_slot(&p->next.mem_wb)) {
         return STALL_SERIALIZE;
     }
     if (ok && isa_is_serializing(id->h) && p->nfu > 0) return STALL_SERIALIZE;
@@ -93,6 +126,12 @@ StallKind hazard_check_common(const Pipeline* p, const PipeSlot* id) {
             return STALL_PRECISE;
         }
     }
+
+    /* An ecall writes its result (a0 or fa0) in WB, too late to forward:
+     * an instruction that reads one of them waits until the ecall has
+     * committed. A memory access needs no such care, since WB runs before
+     * MEM within a cycle. */
+    if (ok && reads_ecall_result(id) && ecall_pending(p)) return STALL_RAW;
     return STALL_NONE;
 }
 
