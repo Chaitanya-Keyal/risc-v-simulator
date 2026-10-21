@@ -174,9 +174,10 @@ void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out) {
     fprintf(out, "branches = %llu   mispredicted = %llu   accuracy = %.1f%%\n",
             (unsigned long long)s->branches,
             (unsigned long long)s->branch_mispredicts, accuracy);
-    fprintf(out, "jumps = %llu   mispredicted = %llu (jalr targets)\n",
-            (unsigned long long)s->jumps,
-            (unsigned long long)s->jump_mispredicts);
+    fprintf(
+        out, "jumps = %llu   mispredicted = %llu (%s)\n",
+        (unsigned long long)s->jumps, (unsigned long long)s->jump_mispredicts,
+        p->predictor->sequential ? "no BTB: every taken jump" : "jalr targets");
     fprintf(out, "squashed instructions = %llu   forwarded operands = %llu\n",
             (unsigned long long)s->squashed, (unsigned long long)s->forwarded);
 }

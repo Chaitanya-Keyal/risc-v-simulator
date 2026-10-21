@@ -48,6 +48,24 @@ static void squash_younger(Pipeline* p, uint64_t seq) {
 /* WB: commit                                                         */
 /* ------------------------------------------------------------------ */
 
+/* What an instruction cost and did enters the statistics when it commits
+ * (see PipeSlot.stalls). */
+static void count_commit(Pipeline* p, const PipeSlot* s) {
+    for (int k = 0; k < NUM_STALL_KINDS; k++) {
+        p->stats.stalls[k] += s->stalls[k];
+    }
+    if (s->h->ctrl == CTRL_BRANCH) {
+        p->stats.branches++;
+        p->stats.branch_mispredicts += s->mispredicted;
+    } else if (s->h->ctrl != CTRL_NONE) {
+        p->stats.jumps++;
+        p->stats.jump_mispredicts += s->mispredicted;
+    }
+    p->stats.flushes += s->mispredicted;
+    p->stats.squashed += s->squashed;
+    p->stats.forwarded += s->forwarded;
+}
+
 static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
     PipeSlot* s = &p->cur.mem_wb;
     set_view(p, ST_WB, s, NULL);
@@ -67,11 +85,7 @@ static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
         return;
     }
 
-    /* what it cost counts now that it commits (see PipeSlot.stalls) */
-    for (int k = 0; k < NUM_STALL_KINDS; k++) {
-        p->stats.stalls[k] += s->stalls[k];
-    }
-    p->stats.flushes += s->flushed;
+    count_commit(p, s);
     if (isa_is_serializing(s->h)) {
         /* ecall / ebreak / CSR access: every older instruction has
          * committed (see hazard_common.c), so the handler sees exactly the
@@ -85,6 +99,7 @@ static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
         if (cpu->next_pc != s->predicted_next) {
             p->redirect = true;
             p->redirect_pc = cpu->next_pc;
+            p->redirect_seq = 0;
         }
         cpu->pc = cpu->next_pc;
     } else {
@@ -115,15 +130,15 @@ static void stage_mem(Pipeline* p, Memory* mem) {
 /* ------------------------------------------------------------------ */
 
 /* An operand's value after the forwarding multiplexer. */
-static uint32_t forward(Pipeline* p, const PipeSlot* e, RegClass cls,
-                        uint32_t reg, uint32_t from_id) {
+static uint32_t forward(Pipeline* p, PipeSlot* e, RegClass cls, uint32_t reg,
+                        uint32_t from_id) {
     if (cls == REG_NONE) return from_id;
     switch (p->hazard->forward(p, e, cls, reg)) {
         case FWD_EX_MEM:
-            p->stats.forwarded++;
+            e->forwarded++;
             return p->cur.ex_mem.x.result;
         case FWD_MEM_WB:
-            p->stats.forwarded++;
+            e->forwarded++;
             return p->cur.mem_wb.x.result;
         case FWD_NONE:
             break;
@@ -132,25 +147,32 @@ static uint32_t forward(Pipeline* p, const PipeSlot* e, RegClass cls,
 }
 
 /* Branches and jumps resolve here: compare where execution really goes with
- * where IF guessed, and on a mismatch flush the two younger instructions
- * (in IF and ID) and restart fetch at the right address. */
+ * where IF guessed, and on a mismatch flush the younger instruction in ID
+ * and make IF fetch from the right address in this same cycle. */
 static void resolve_control(Pipeline* p, PipeSlot* e) {
     uint32_t actual = e->x.taken ? e->x.target : e->pc + 4;
-    bool wrong = actual != e->predicted_next;
+    e->mispredicted = actual != e->predicted_next;
     if (e->h->ctrl == CTRL_BRANCH) {
-        p->stats.branches++;
-        p->stats.branch_mispredicts += wrong;
         p->predictor->update(p->predictor, e->pc, e->x.target, e->x.taken,
                              e->prediction);
-    } else {
-        p->stats.jumps++;
-        p->stats.jump_mispredicts += wrong;
     }
-    if (wrong && !p->draining) {
-        e->flushed = true;
+    if (e->mispredicted && !p->draining) {
         p->redirect = true;
         p->redirect_pc = actual;
+        p->redirect_seq = e->seq;
     }
+}
+
+/* The branch or jump (now in a unit or in EX/MEM) whose redirect squashes
+ * the instruction in ID, so that the squash counts when it commits. */
+static PipeSlot* redirecting_slot(Pipeline* p) {
+    if (p->next.ex_mem.valid && p->next.ex_mem.seq == p->redirect_seq) {
+        return &p->next.ex_mem;
+    }
+    for (int i = 0; i < p->nfu; i++) {
+        if (p->fu[i].seq == p->redirect_seq) return &p->fu[i];
+    }
+    return NULL;
 }
 
 static void stage_ex(Pipeline* p) {
@@ -208,7 +230,12 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
     if (!s->valid) return;
     if (p->redirect) { /* fetched down the wrong path */
         memset(p->pending_stalls, 0, sizeof(p->pending_stalls));
-        p->stats.squashed++;
+        PipeSlot* cause = redirecting_slot(p);
+        if (cause) {
+            cause->squashed++;
+        } else {
+            p->stats.squashed++; /* a redirect from WB */
+        }
         diagram_squash(p, s->seq);
         set_view(p, ST_ID, s, "squashed");
         return;

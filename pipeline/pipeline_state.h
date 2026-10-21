@@ -52,9 +52,13 @@ typedef struct PipeSlot {
     uint64_t ex_done; /* cycle in which it finishes EX */
     /* What it cost, added to the statistics when it commits (so nothing
      * fetched after the exit ecall counts): the cycles it stalled in ID,
-     * and whether it flushed IF/ID as a mispredicted branch or jump. */
+     * whether EX found its branch/jump guess wrong (one flush), how many
+     * instructions that flush threw away, and how many of its operands
+     * were forwarded. */
     uint32_t stalls[NUM_STALL_KINDS];
-    bool flushed;
+    bool mispredicted;
+    uint32_t squashed;
+    uint32_t forwarded;
 } PipeSlot;
 
 typedef struct {
@@ -86,8 +90,8 @@ typedef struct {
     uint8_t stage[DIAGRAM_ROWS][DIAGRAM_CYCLES]; /* StageId + 1, 0 = none */
 } PipelineDiagram;
 
-/* Stalls and flushes are counted for committed instructions only, so for a
- * program that ends with an exit ecall
+/* Everything is counted for committed instructions only, so for a program
+ * that ends with an exit ecall
  *     cycles = retired + stalls + flushes + 4
  * (every cycle either retires an instruction, is lost to a stall or to a
  * flush, or is one of the 4 cycles it takes the first instruction to reach
@@ -112,9 +116,10 @@ typedef struct Pipeline {
     uint64_t cycle; /* number of the cycle being simulated (1-based) */
     uint32_t fetch_pc;
     uint64_t next_seq;
-    bool fetch_blocked;   /* a fetch faulted: wait for a redirect */
-    bool redirect;        /* this cycle: flush IF/ID and fetch from ... */
-    uint32_t redirect_pc; /* ... here (set by EX or WB) */
+    bool fetch_blocked;    /* a fetch faulted: wait for a redirect */
+    bool redirect;         /* this cycle: flush IF/ID and fetch from ... */
+    uint32_t redirect_pc;  /* ... here (set by EX or WB) */
+    uint64_t redirect_seq; /* the branch/jump that redirected (0: WB) */
 
     const HazardDetector* hazard;
     BranchPredictor* predictor;
