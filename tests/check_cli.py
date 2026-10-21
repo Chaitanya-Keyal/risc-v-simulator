@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Command-line checks that a test program cannot express.
 
+  * the lab sheet's interface and figures (simulator lab sheet 2): plain
+    --batch is the single-cycle reference, --pipeline runs the pipeline
+    without waiting for input, the register lines match, and the pipeline
+    gives the sheet's cycles, stalls, flushes and CPI;
   * the statistics' CPI is cycles / instructions retired in both models, also
     after a fault (a faulting instruction uses a cycle but does not retire),
     and 0 before anything has retired;
@@ -22,6 +26,17 @@ from run_tests import ROOT, RVSIM
 MODELS = (["--model", "single"], ["--model", "pipeline"])
 STATS_LINE = re.compile(r"instructions retired = (\d+)   cycles = (\d+)   CPI = (\S+)")
 # a normal exit, and faults in a load and in a CSR access
+# Simulator lab sheet 2, section 7 ("naive 3-latch stalling, branches
+# resolved in EX"): single-cycle cycles, pipeline cycles, retired, stalls,
+# flushes, CPI. no_hazards.s is the sheet's ideal-pipeline example.
+LAB_SHEET_FIGURES = {
+    "tests/sample1_sum_loop.s": (53, 108, 53, 40, 11, "2.038"),
+    "tests/sample2_mem_and_branches.s": (13, 26, 13, 8, 1, "2.000"),
+    "docs/examples/no_hazards.s": (7, 11, 7, 0, 0, "1.571"),
+}
+STATUS_LINE = re.compile(r"status = ECALL_EXIT   cycles = (\d+)")
+PIPE_COUNTERS = re.compile(r"stalls = (\d+)   flushes = (\d+)")
+
 CPI_PROGRAMS = [
     "tests/sample1_sum_loop.s",
     "tests/programs/errors/load_out_of_range.s",
@@ -43,6 +58,42 @@ def cpi_problem(out: str) -> str | None:
     retired, cycles = int(m.group(1)), int(m.group(2))
     want = f"{cycles / retired:.3f}" if retired else "0.000"
     return None if m.group(3) == want else f"{m.group(0)!r}: CPI should be {want}"
+
+
+def register_lines(out: str) -> list[str]:
+    return [line for line in out.splitlines() if line.startswith("x")]
+
+
+def check_lab_sheet() -> list[str]:
+    """The lab sheet's commands give its reference figures."""
+    problems = []
+    for program, figures in LAB_SHEET_FIGURES.items():
+        single, cycles, retired, stalls, flushes, cpi = figures
+        ref = rvsim(str(ROOT / program), "--batch").stdout
+        m = STATUS_LINE.search(ref)
+        if not m or int(m.group(1)) != single or "pipeline ---" in ref:
+            problems.append(f"{program} --batch: not the single-cycle model's {single} cycles")
+        pipe = rvsim(str(ROOT / program), "--pipeline").stdout  # stdin at EOF
+        if "(sim)" in pipe:
+            problems.append(f"{program} --pipeline: started the interactive debugger")
+            continue
+        if register_lines(pipe) != register_lines(ref) or not register_lines(ref):
+            problems.append(f"{program}: --pipeline registers differ from --batch")
+        m, stats = STATUS_LINE.search(pipe), STATS_LINE.search(pipe)
+        counters = PIPE_COUNTERS.search(pipe)
+        got = (
+            int(m.group(1)) if m else None,
+            int(stats.group(1)) if stats else None,
+            int(counters.group(1)) if counters else None,
+            int(counters.group(2)) if counters else None,
+            stats.group(3) if stats else None,
+        )
+        if got != (cycles, retired, stalls, flushes, cpi):
+            problems.append(
+                f"{program} --pipeline: cycles, retired, stalls, flushes, CPI = {got},"
+                f" lab sheet {(cycles, retired, stalls, flushes, cpi)}"
+            )
+    return problems
 
 
 def check_cpi() -> list[str]:
@@ -94,7 +145,7 @@ def check_bad_names() -> list[str]:
     return problems
 
 
-CHECKS = [check_cpi, check_dump_mem, check_bad_names]
+CHECKS = [check_lab_sheet, check_cpi, check_dump_mem, check_bad_names]
 
 
 def main() -> int:

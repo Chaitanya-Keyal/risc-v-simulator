@@ -14,7 +14,9 @@ Each run is checked against the expectations written in the program's
 comments (see tests/programs/README.md), and all runs of a program must end in
 exactly the same architectural state: registers, FP registers, fcsr, pc,
 status, program output and number of retired instructions. Timing (cycle
-counts) is allowed to differ -- that is the whole point of the models.
+counts) is allowed to differ -- that is the whole point of the models -- but
+every pipeline run that ends normally must satisfy the lab sheet's identity
+cycles = retired + stalls + flushes + 4.
 
 A program's @args come after each configuration's own options. --latency only
 changes the units it names, so "@args --latency int=10" runs every pipeline
@@ -45,6 +47,7 @@ ROOT = TESTS_DIR.parent
 RVSIM = ROOT / "rvsim"
 
 PREDICTORS = ["static-nt", "static-t", "btfn", "1bit", "2bit", "gshare"]
+FORWARDING_2BIT = ["--model", "pipeline", "--hazard", "forwarding", "--bp", "2bit"]
 CONFIGS: list[tuple[str, list[str]]] = [("single", ["--model", "single"])]
 CONFIGS += [
     (f"pipe/{hazard}/{bp}", ["--model", "pipeline", "--hazard", hazard, "--bp", bp])
@@ -52,8 +55,8 @@ CONFIGS += [
     for bp in PREDICTORS
 ]
 CONFIGS += [
-    ("pipe/fast-units", ["--model", "pipeline", "--latency", "fpadd=1,mul=1,div=1"]),
-    ("pipe/odd-units", ["--model", "pipeline", "--latency", "fpadd=2,mul=3,div=5"]),
+    ("pipe/fast-units", [*FORWARDING_2BIT, "--latency", "fpadd=1,mul=1,div=1"]),
+    ("pipe/odd-units", [*FORWARDING_2BIT, "--latency", "fpadd=2,mul=3,div=5"]),
 ]
 QUICK = {"single", "pipe/forwarding/2bit", "pipe/naive/static-nt"}
 
@@ -78,6 +81,9 @@ class RunResult:
     fault: str = ""
     instret: int | None = None
     mem: dict[int, int] = field(default_factory=dict)
+    cycles: int = 0
+    stalls: int | None = None  # pipeline only
+    flushes: int | None = None
 
     def state(self, varies: set[int] = frozenset()) -> tuple:
         """Everything that must be identical across execution models."""
@@ -120,6 +126,11 @@ def parse_output(text: str) -> RunResult:
     res.fault = m.group(1) if m else ""
     m = re.search(r"instructions retired = (\d+)", tail)
     res.instret = int(m.group(1)) if m else None
+    m = re.search(r"status = \S+\s+cycles = (\d+)", tail)
+    res.cycles = int(m.group(1)) if m else 0
+    m = re.search(r"stalls = (\d+)   flushes = (\d+)", tail)
+    if m:
+        res.stalls, res.flushes = int(m.group(1)), int(m.group(2))
     for addr, data in re.findall(r"0x([0-9a-f]{8}): ((?:[0-9a-f?]{2} )+)", tail):
         octets = data.split()
         if len(octets) >= 4 and "??" not in octets[:4]:
@@ -174,6 +185,21 @@ def check_expectations(res: RunResult, exp: dict) -> list[str]:
     return problems
 
 
+def check_cycle_identity(res: RunResult) -> list[str]:
+    """The lab sheet's identity for a pipeline run that ends normally:
+    every cycle retires an instruction, is lost to a stall or a flush, or
+    is one of the 4 cycles before the first instruction reaches WB."""
+    if res.stalls is None or res.status not in ("ECALL_EXIT", "HALTED"):
+        return []
+    total = res.instret + res.stalls + res.flushes + 4
+    if res.cycles == total:
+        return []
+    return [
+        f"cycles = {res.cycles}, but retired + stalls + flushes + 4 = "
+        f"{res.instret} + {res.stalls} + {res.flushes} + 4 = {total}"
+    ]
+
+
 def describe_difference(a: RunResult, b: RunResult, varies: set[int]) -> str:
     for idx in range(32):
         if a.regs[idx] != b.regs[idx] and idx not in varies:
@@ -201,6 +227,7 @@ def test_program(program: Path, configs: list[tuple[str, list[str]]]) -> list[st
             continue
         results[name] = res
         failures += [f"[{name}] {p}" for p in check_expectations(res, exp)]
+        failures += [f"[{name}] {p}" for p in check_cycle_identity(res)]
     if results:
         ref_name, ref = next(iter(results.items()))
         for name, res in results.items():
