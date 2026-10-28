@@ -47,10 +47,10 @@ diff <(grep '^x' ref.txt) <(grep '^x' pipe.txt) && echo MATCH
 grep -E 'retired|stalls' pipe.txt
 ```
 
-The lab sheet's own verification: the registers match, and the counters are
-the sheet's reference figures, `cycles = 108`, `retired = 53`, `stalls = 40`,
-`flushes = 11`, CPI 2.038, with 108 = 53 + 40 + 11 + 4 (labs.md explains
-where each stall and flush comes from).
+The lab sheet's own verification: the registers match, and the last line is
+the sheet's reference figures, `pipeline: mode=stall cycles=108 retired=53
+stalls=40 flushes=11 CPI=2.038 ...`, with 108 = 53 + 40 + 11 + 4 (labs.md
+explains where each stall and flush comes from).
 
 ```bash
 ./rvsim docs/examples/no_hazards.s --pipeline --diagram | sed -n '/pipeline diagram/,$p'
@@ -84,7 +84,18 @@ at `pc = 0x00000018` with `MEM_FAULT` and `ft1 = 3.0`, after 35 and 7 cycles.
 Open `pipeline_cycle()` in `pipeline/pipeline_stages.c` (the five stages in
 reverse order) and `PipeSlot` in `pipeline/pipeline_state.h`.
 
-## 3 - Hazard detection and forwarding
+## 3 - Hazard detection and forwarding (simulator lab sheet 3)
+
+```bash
+for f in tests/micro.s tests/sample4_data_hazards.s; do
+  ./rvsim $f --pipeline | tail -1; ./rvsim $f --pipeline-forward | tail -1
+done
+./rvsim tests/micro.s --pipeline-forward --diagram | sed -n '/pipeline diagram/,$p'
+```
+
+The sheet's figures: `micro.s` 15 cycles with stalling, 9 with forwarding
+(`fwd_ex=2 fwd_mem=1`); `sample4` 69 against 36 cycles, its 2 remaining
+stalls both load-use (`load_use=2`), and it prints 36 either way.
 
 ```bash
 ./rvsim docs/examples/pipeline_basics.s --pipeline --trace | sed -n '8,13p'

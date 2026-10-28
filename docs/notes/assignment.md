@@ -46,6 +46,12 @@ final architectural state correct under every model and option.
   in EX" (sample1: 108 cycles, 40 stalls, 11 flushes) and allows stalls and
   flushes to differ "if you made a defensible design choice". labs.md maps
   it to this code.
+* Simulator lab sheet 3 (after the midsem) adds the hazard detection unit,
+  forwarding and load-use detection: `--pipeline` stays the stalling
+  pipeline and `--pipeline-forward` is the forwarding one, with reference
+  figures for both (sample1 forwarding: 68 cycles, 0 stalls, 13 + 11
+  forwards) and one summary line in a fixed format. Its appendix says the
+  course's test harness cross-checks programs against RARS.
 
 ## Assumptions
 
@@ -66,10 +72,11 @@ Each assumption, and why it was made.
    exactly these two commands (`--batch` as the reference, `--pipeline >
    pipe.txt`), and the single-cycle model is the reference every other model
    is checked against.
-3. **The default pipeline is lab sheet 2's: naive stalling, no prediction.**
-   `--hazard forwarding` and `--bp NAME` select the later labs' units. *Why:*
-   it is the only pipeline whose figures the course has published, and they
-   are reproduced exactly. Every configuration reaches the same final state
+3. **`--pipeline` is lab sheet 2's pipeline (naive stalling, no
+   prediction) and `--pipeline-forward` lab sheet 3's (the same with
+   forwarding and load-use detection).** `--bp NAME` selects a predictor for
+   the next lab. *Why:* these are the sheets' commands, and their published
+   figures are reproduced exactly. Every configuration reaches the same final state
    (checked by the test suite), so the choice only changes timing; when the
    forwarding and predictor sheets give their own figures, the defaults
    should follow them.

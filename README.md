@@ -5,9 +5,9 @@ assembles RV32IMF assembly and runs it either one instruction per cycle or on
 a 5-stage pipeline with hazard detection, forwarding, branch prediction and
 multi-cycle floating-point units. Both models end every program in the same
 architectural state; only the timing differs. `--batch` runs the handout's
-single-cycle engine and `--pipeline` the pipeline, which by default is the one
-simulator lab sheet 2 specifies and gives its reference figures exactly
-(`docs/notes/labs.md`).
+single-cycle engine, `--pipeline` the stalling pipeline of simulator lab
+sheet 2 and `--pipeline-forward` the forwarding pipeline of lab sheet 3, and
+both give their sheet's reference figures exactly (`docs/notes/labs.md`).
 
 The handout exactly as it was given is the first commit of this repository
 (`chore: import the base simulator handout as given`), so `git diff` against
@@ -72,8 +72,9 @@ make clean
 
 ```bash
 ./rvsim tests/sample1_sum_loop.s --batch           # single-cycle (the handout's output, byte for byte)
-./rvsim tests/sample1_sum_loop.s --pipeline        # the lab sheet's pipeline: 108 cycles, 40 stalls, 11 flushes
-./rvsim prog.s --pipeline --hazard forwarding --bp 2bit   # with forwarding and a 2-bit predictor
+./rvsim tests/sample1_sum_loop.s --pipeline        # lab sheet 2, stalling: 108 cycles, 40 stalls, 11 flushes
+./rvsim tests/sample1_sum_loop.s --pipeline-forward   # lab sheet 3, forwarding: 68 cycles, 0 stalls
+./rvsim prog.s --pipeline-forward --bp 2bit        # forwarding and a 2-bit predictor
 ./rvsim docs/examples/hazards.s --pipeline --trace        # one line per cycle per stage
 ./rvsim docs/examples/hazards.s --pipeline --diagram      # instruction x cycle chart
 ./rvsim tests/sample1_sum_loop.s                   # interactive step debugger (single-cycle)
@@ -95,7 +96,8 @@ state shown is the single-cycle model's.
 | `--mem-size N` | main memory size in bytes | 1048576 (1 MB) |
 | `--model single\|pipeline` | execution model | `single` |
 | `--single-cycle` | same as `--model single` | |
-| `--pipeline` | run the pipeline in batch mode (the lab sheet's command) | |
+| `--pipeline` | run the pipeline in batch mode, stalling on hazards (lab sheet 2) | |
+| `--pipeline-forward` | the same with forwarding and load-use detection (lab sheet 3); same as `--pipeline --hazard forwarding` | |
 | `--hazard naive\|forwarding` | pipeline hazard unit | `naive` (the lab sheet's 3-latch stalling) |
 | `--bp NAME` | branch predictor: `static-nt` (none: no BTB, fetch pc + 4), `static-t`, `btfn`, `1bit`, `2bit`, `gshare` | `static-nt` |
 | `--latency U=N,...` | EX latency (1-32 cycles) of a unit: `int`, `fpadd`, `mul`, `div` | 1, 4, 7, 25 |
@@ -199,8 +201,8 @@ f0 /ft0 =0x00000000  ...                            (8 rows, then fcsr and the v
 hazard unit = naive   branch predictor = static-nt
 functional units: int 1, fpadd 4, mul 7, div 25 (not pipelined)
 instructions retired = 53   cycles = 108   CPI = 2.038
-stalls = 40   flushes = 11
 stall cycles by kind, branch accuracy, jumps, squashed and forwarded counts ...
+pipeline: mode=stall cycles=108 retired=53 stalls=40 flushes=11 CPI=2.038 fwd_ex=0 fwd_mem=0 load_use=0
 ------------------------- pipeline diagram ------------------------    (only with --diagram)
 ------------------------ memory 0x00000038 --------------------------  (only with --dump-mem)
 ```
@@ -210,14 +212,15 @@ stall cycles by kind, branch accuracy, jumps, squashed and forwarded counts ...
 `tests/sample1_sum_loop.s --pipeline`. With plain `--batch` (the single-cycle
 model) an integer program that the handout simulator ran prints byte-for-byte
 what the handout printed (checked on the handout's samples), and no
-statistics block. Every pipeline statistic counts committed instructions
-only, so for a program that ends with its exit `ecall`, `cycles = retired +
-stalls + flushes + 4`, as the lab sheet requires.
+statistics block. The pipeline's last line is lab sheet 3's summary line
+(`mode=stall` or `mode=forward`). Every pipeline statistic counts committed
+instructions only, so for a program that ends with its exit `ecall`,
+`cycles = retired + stalls + flushes + 4`, as the lab sheets require.
 
 ## Testing
 
 ```bash
-make check                    # 154 programs x 15 configurations, debugger and CLI checks
+make check                    # 156 programs x 15 configurations, debugger and CLI checks
 python3 tests/run_tests.py -k fp --quick -v
 python3 tests/check_rars.py   # the same expectations checked against RARS
 python3 tests/fuzz.py --count 500 --jobs 8
@@ -242,10 +245,11 @@ explained in `docs/notes/assignment.md`):
 * `--batch` runs the handout's single-cycle model (byte-identical output)
   and `--pipeline` the pipeline, as the lab sheet's commands expect. All
   models give the same final state, so only the cycle count differs.
-* The default pipeline is simulator lab sheet 2's: naive 3-latch stalling,
+* `--pipeline` is simulator lab sheet 2's pipeline: naive 3-latch stalling,
   no prediction, branches and jumps resolved in EX with a 1-cycle flush,
-  `ecall` at WB. It reproduces the sheet's figures; forwarding and the
-  predictors are options for the later labs.
+  `ecall` at WB. `--pipeline-forward` adds lab sheet 3's forwarding and
+  load-use detection. Both reproduce their sheet's figures; the predictors
+  are options for the next lab.
 * `--max-cycles` bounds instructions, so a program gets the same budget, and
   stops in the same state, in every model.
 * Registers start at 0 as in the handout, including `sp`; a stack segment at

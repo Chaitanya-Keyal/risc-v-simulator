@@ -19,6 +19,38 @@ register), serialization (CSR instructions; `ecall` only waits for older
 units), and an ordering rule
 that keeps memory faults precise when the integer unit is slow.
 
+## Distance: what a dependence costs
+
+Simulator lab sheet 3 looks at a RAW dependence by its distance (consumer
+minus producer, in instructions). When the consumer is in ID, the three
+older instructions are in ID/EX, EX/MEM and MEM/WB; anything older has
+written back. So the cost depends only on the distance:
+
+| Distance | Producer when the consumer is in ID | stalls, `--pipeline` | stalls, `--pipeline-forward` |
+|---|---|---|---|
+| 1 | EX | 3 | 0 (EX/MEM -> EX next cycle), or 1 if the producer is a load |
+| 2 | MEM | 2 | 0 (MEM/WB -> EX next cycle) |
+| 3 | WB | 1 (the 3-latch check) | 0 (WB writes the register file before ID reads it) |
+| 4 or more | retired | 0 | 0 |
+
+Never a hazard: a producer writing x0, an instruction that writes no
+register (store, branch, `ecall`), and an empty latch (a bubble). Missing
+one of these makes a pipeline stall forever or for nothing.
+
+The sheet's two policies are the two units here: `--pipeline` uses the naive
+unit, `--pipeline-forward` the forwarding unit, with the same branch policy.
+On the sheet's programs (`./rvsim prog --pipeline` / `--pipeline-forward`):
+
+| Program | stall: cycles (CPI) | stalls | forward: cycles (CPI) | stalls | fwd EX/MEM | fwd MEM/WB | cycles saved |
+|---|---|---|---|---|---|---|---|
+| `tests/micro.s` | 15 (3.000) | 6 | 9 (1.800) | 0 | 2 | 1 | 40% |
+| `sample1_sum_loop.s` | 108 (2.038) | 40 | 68 (1.283) | 0 | 13 | 11 | 37% |
+| `sample2_mem_and_branches.s` | 26 (2.000) | 8 | 18 (1.385) | 0 | 2 | 2 | 31% |
+| `tests/sample4_data_hazards.s` | 69 (2.379) | 35 | 36 (1.241) | 2 (load-use) | 9 | 7 | 48% |
+
+Exactly the sheet's reference figures (labs.md has the cycle-by-cycle
+charts of `micro.s`).
+
 ## The hazards
 
 | Hazard | Example | Who handles it |
@@ -259,6 +291,9 @@ What it shows:
 ## Demo
 
 ```bash
+./rvsim tests/micro.s --pipeline --diagram                          # lab sheet 3: 6 stalls
+./rvsim tests/micro.s --pipeline-forward --diagram                  # 0 stalls, fwd_ex=2 fwd_mem=1
+./rvsim tests/sample4_data_hazards.s --pipeline-forward | tail -1   # load_use=2
 F="--hazard forwarding --bp 2bit"
 ./rvsim docs/examples/pipeline_basics.s --pipeline --trace           # 3-cycle RAW stalls (lab sheet)
 ./rvsim docs/examples/pipeline_basics.s --pipeline $F --trace        # load-use, forwarding
@@ -273,7 +308,15 @@ F="--hazard forwarding --bp 2bit"
 * **Why is a load-use stall still needed with forwarding?** The loaded value
   only exists at the end of MEM, but the consumer needs it at the start of
   EX, one cycle earlier. Forwarding from MEM/WB after one bubble is the
-  earliest possible.
+  earliest possible. It applies whatever the consumer does with the value:
+  an ALU operand, a branch operand, store data or an address base.
+* **Why does a distance-3 dependence need no forwarding path?** The
+  producer is in WB while the consumer is in ID, and WB writes the register
+  file in the first half of the cycle, before ID reads it.
+* **What would a MEM -> MEM path save?** `lw t0, ...` followed by `sw t0,
+  ...` needs the loaded value only in the store's MEM stage, one cycle
+  after the load's MEM, so a MEM/WB -> MEM path would remove that load-use
+  stall. Here the store still waits one cycle (lab sheet 3, section 11).
 * **Why does EX/MEM have priority over MEM/WB?** If both hold a write to the
   same register, EX/MEM holds the younger instruction, whose value is the
   one program order wants.

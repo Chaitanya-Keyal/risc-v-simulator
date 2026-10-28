@@ -17,10 +17,10 @@ model's.
 
 `./rvsim prog.s --pipeline` runs it in batch mode. By default it is the
 pipeline of simulator lab sheet 2 (no forwarding, no prediction, branches
-and jumps resolved in EX with a 1-cycle flush), which reproduces the sheet's
-reference figures exactly; `--hazard forwarding` and `--bp NAME` add the
-forwarding unit and a branch predictor. labs.md maps the sheet's tasks to
-this code.
+and jumps resolved in EX with a 1-cycle flush); `--pipeline-forward` adds lab
+sheet 3's forwarding unit and load-use detection; both reproduce their
+sheet's reference figures exactly. `--bp NAME` adds a branch predictor.
+labs.md maps the sheets' tasks to this code.
 
 ## Stages
 
@@ -263,14 +263,15 @@ behind it never commit, and what they cost is not counted.
 
 ## Counting cycles: stalls and flushes
 
-The statistics block prints the lab sheet's counters:
+The statistics block ends with the lab sheets' summary line:
 
 ```
-instructions retired = 53   cycles = 108   CPI = 2.038
-stalls = 40   flushes = 11
+pipeline: mode=stall cycles=108 retired=53 stalls=40 flushes=11 CPI=2.038 fwd_ex=0 fwd_mem=0 load_use=0
 ```
 
-(`tests/sample1_sum_loop.s --pipeline`, the lab sheet's reference figures.)
+(`tests/sample1_sum_loop.s --pipeline`, lab sheet 2's reference figures.
+`mode` is `stall` or `forward`, `fwd_ex`/`fwd_mem` count operands taken
+from EX/MEM and MEM/WB, `load_use` the load-use stalls.)
 Every cycle either retires an instruction, is lost to a stall (ID held an
 instruction and sent a bubble into EX), is lost to a flush (ID's instruction
 was squashed), or is one of the 4 cycles before the first instruction

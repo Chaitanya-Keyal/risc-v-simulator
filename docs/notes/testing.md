@@ -16,7 +16,7 @@ bug shows up as a difference.
 
 | Command | What | Time |
 |---------|------|------|
-| `make check` | all 154 programs (handout samples, tests/programs, docs/examples) x 15 configurations, then `check_repl.py` and `check_cli.py` | about 3 s |
+| `make check` | all 156 programs (the handout samples and lab sheet programs in tests/, tests/programs, docs/examples) x 15 configurations, then `check_repl.py` and `check_cli.py` | about 3 s |
 | `python3 tests/run_tests.py -k fp --quick -v` | a subset, 3 configurations | seconds |
 | `python3 tests/check_rars.py` | every `@rars yes` program against RARS | about 10 s |
 | `make fuzz` | 200 random programs against RARS and all configurations | about 2 min |
@@ -110,10 +110,11 @@ model's (cycle counts aside). Its programs are the scenarios in `tests/repl/`
 units, a loop hitting its breakpoint again and again, `step` before `run`) and
 a breakpoint at every instruction of several test programs.
 
-`check_cli.py` runs the lab sheet's commands: plain `--batch` must be the
-single-cycle model, `--pipeline` must run to the end without input and match
-its register lines, and `sample1`, `sample2` and the sheet's ideal-pipeline
-example must give the sheet's cycles, stalls, flushes and CPI. It also checks
+`check_cli.py` runs the lab sheets' commands: plain `--batch` must be the
+single-cycle model, `--pipeline` and `--pipeline-forward` must run to the end
+without input and match its register lines, and the summary line of
+`micro.s`, `sample1`, `sample2`, `sample4` and the ideal-pipeline example
+must be exactly the sheets' reference figures, in both modes. It also checks
 the single-cycle CPI (cycles / instructions, also after a fault), any number
 of `--dump-mem` ranges, and that an unknown `--hazard` or `--bp` name is a
 usage error.
