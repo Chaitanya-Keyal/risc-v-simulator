@@ -63,7 +63,8 @@ static void count_commit(Pipeline* p, const PipeSlot* s) {
     }
     p->stats.flushes += s->mispredicted;
     p->stats.squashed += s->squashed;
-    p->stats.forwarded += s->forwarded;
+    p->stats.fwd_ex += s->fwd_ex;
+    p->stats.fwd_mem += s->fwd_mem;
 }
 
 static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
@@ -135,10 +136,10 @@ static uint32_t forward(Pipeline* p, PipeSlot* e, RegClass cls, uint32_t reg,
     if (cls == REG_NONE) return from_id;
     switch (p->hazard->forward(p, e, cls, reg)) {
         case FWD_EX_MEM:
-            e->forwarded++;
+            e->fwd_ex++;
             return p->cur.ex_mem.x.result;
         case FWD_MEM_WB:
-            e->forwarded++;
+            e->fwd_mem++;
             return p->cur.mem_wb.x.result;
         case FWD_NONE:
             break;

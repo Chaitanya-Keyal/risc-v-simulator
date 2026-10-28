@@ -159,8 +159,6 @@ void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out) {
             (unsigned long long)cpu->cycle_count, cpi);
     uint64_t stalls = 0;
     for (int k = STALL_RAW; k < NUM_STALL_KINDS; k++) stalls += s->stalls[k];
-    fprintf(out, "stalls = %llu   flushes = %llu\n", (unsigned long long)stalls,
-            (unsigned long long)s->flushes);
     fprintf(out, "stall cycles:");
     for (int k = STALL_RAW; k < NUM_STALL_KINDS; k++) {
         fprintf(out, " %s = %llu%s", stall_kind_name((StallKind)k),
@@ -178,6 +176,23 @@ void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out) {
         out, "jumps = %llu   mispredicted = %llu (%s)\n",
         (unsigned long long)s->jumps, (unsigned long long)s->jump_mispredicts,
         p->predictor->sequential ? "no BTB: every taken jump" : "jalr targets");
-    fprintf(out, "squashed instructions = %llu   forwarded operands = %llu\n",
-            (unsigned long long)s->squashed, (unsigned long long)s->forwarded);
+    fprintf(out,
+            "squashed instructions = %llu   forwarded operands = %llu "
+            "(EX/MEM %llu, MEM/WB %llu)\n",
+            (unsigned long long)s->squashed,
+            (unsigned long long)(s->fwd_ex + s->fwd_mem),
+            (unsigned long long)s->fwd_ex, (unsigned long long)s->fwd_mem);
+    /* The lab sheets' summary line, in their format: mode is the hazard
+     * policy (lab sheet 3: "stall" for --pipeline, "forward" for
+     * --pipeline-forward). For a program that ends with its exit ecall,
+     * cycles = retired + stalls + flushes + 4. */
+    fprintf(out,
+            "pipeline: mode=%s cycles=%llu retired=%llu stalls=%llu "
+            "flushes=%llu CPI=%.3f fwd_ex=%llu fwd_mem=%llu load_use=%llu\n",
+            p->hazard == &hazard_forwarding ? "forward" : "stall",
+            (unsigned long long)cpu->cycle_count,
+            (unsigned long long)cpu->instret, (unsigned long long)stalls,
+            (unsigned long long)s->flushes, cpi, (unsigned long long)s->fwd_ex,
+            (unsigned long long)s->fwd_mem,
+            (unsigned long long)s->stalls[STALL_LOAD_USE]);
 }

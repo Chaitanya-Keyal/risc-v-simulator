@@ -54,11 +54,11 @@ typedef struct PipeSlot {
      * fetched after the exit ecall counts): the cycles it stalled in ID,
      * whether EX found its branch/jump guess wrong (one flush), how many
      * instructions that flush threw away, and how many of its operands
-     * were forwarded. */
+     * came from the EX/MEM and the MEM/WB latch. */
     uint32_t stalls[NUM_STALL_KINDS];
     bool mispredicted;
     uint32_t squashed;
-    uint32_t forwarded;
+    uint32_t fwd_ex, fwd_mem;
 } PipeSlot;
 
 typedef struct {
@@ -102,7 +102,7 @@ typedef struct {
     uint64_t squashed;                /* wrong-path instructions flushed */
     uint64_t branches, branch_mispredicts;
     uint64_t jumps, jump_mispredicts; /* jal + jalr */
-    uint64_t forwarded;               /* operands taken from EX/MEM, MEM/WB */
+    uint64_t fwd_ex, fwd_mem;         /* operands taken from EX/MEM, MEM/WB */
 } PipelineStats;
 
 #define MAX_FU_SLOTS 64 /* > total latency of all units */

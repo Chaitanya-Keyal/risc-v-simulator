@@ -29,8 +29,10 @@ static void usage(const char* prog) {
         "  --model M            execution model: single (default) or "
         "pipeline\n"
         "  --single-cycle       same as --model single\n"
-        "  --pipeline           run the pipeline in batch mode (as the lab "
-        "sheet does)\n"
+        "  --pipeline           run the pipeline in batch mode, stalling on "
+        "hazards (lab sheet 2)\n"
+        "  --pipeline-forward   the same with forwarding and load-use "
+        "detection (lab sheet 3)\n"
         "  --hazard H           pipeline hazard unit: naive (default) or "
         "forwarding\n"
         "  --bp P               branch predictor: " BRANCH_PREDICTOR_NAMES
@@ -91,10 +93,15 @@ static bool parse_args(int argc, char** argv, Options* o) {
             o->opts.diagram = true;
         } else if (strcmp(a, "--single-cycle") == 0) {
             o->model = MODEL_SINGLE_CYCLE;
-        } else if (strcmp(a, "--pipeline") == 0) {
-            /* the lab sheet runs "./rvsim prog.s --pipeline > pipe.txt" */
+        } else if (strcmp(a, "--pipeline") == 0 ||
+                   strcmp(a, "--pipeline-forward") == 0) {
+            /* the lab sheets run "./rvsim prog.s --pipeline > pipe.txt" and
+             * "./rvsim prog.s --pipeline-forward > fwd.txt" */
             o->model = MODEL_PIPELINE;
             o->batch = true;
+            if (strcmp(a, "--pipeline-forward") == 0) {
+                o->pipeline.hazard = "forwarding";
+            }
         } else if ((v = option_value(argc, argv, &i, "--max-cycles"))) {
             o->opts.max_cycles = strtoull(v, NULL, 0);
         } else if ((v = option_value(argc, argv, &i, "--mem-size"))) {
