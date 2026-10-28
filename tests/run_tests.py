@@ -128,7 +128,9 @@ def parse_output(text: str) -> RunResult:
     res.instret = int(m.group(1)) if m else None
     m = re.search(r"status = \S+\s+cycles = (\d+)", tail)
     res.cycles = int(m.group(1)) if m else 0
-    m = re.search(r"stalls = (\d+)   flushes = (\d+)", tail)
+    m = re.search(
+        r"^pipeline: mode=\S+ cycles=\d+ retired=\d+ stalls=(\d+) flushes=(\d+)", tail, re.M
+    )
     if m:
         res.stalls, res.flushes = int(m.group(1)), int(m.group(2))
     for addr, data in re.findall(r"0x([0-9a-f]{8}): ((?:[0-9a-f?]{2} )+)", tail):

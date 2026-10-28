@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Command-line checks that a test program cannot express.
 
-  * the lab sheet's interface and figures (simulator lab sheet 2): plain
-    --batch is the single-cycle reference, --pipeline runs the pipeline
-    without waiting for input, the register lines match, and the pipeline
-    gives the sheet's cycles, stalls, flushes and CPI;
+  * the lab sheets' interface and figures (simulator lab sheets 2 and 3):
+    plain --batch is the single-cycle reference, --pipeline and
+    --pipeline-forward run without waiting for input, the register lines
+    match, and the summary line gives the sheets' reference figures;
   * the statistics' CPI is cycles / instructions retired in both models, also
     after a fault (a faulting instruction uses a cycle but does not retire),
     and 0 before anything has retired;
@@ -26,16 +26,60 @@ from run_tests import ROOT, RVSIM
 MODELS = (["--model", "single"], ["--model", "pipeline"])
 STATS_LINE = re.compile(r"instructions retired = (\d+)   cycles = (\d+)   CPI = (\S+)")
 # a normal exit, and faults in a load and in a CSR access
-# Simulator lab sheet 2, section 7 ("naive 3-latch stalling, branches
-# resolved in EX"): single-cycle cycles, pipeline cycles, retired, stalls,
-# flushes, CPI. no_hazards.s is the sheet's ideal-pipeline example.
+# The lab sheets' reference figures, as the summary line the pipeline prints
+# (lab sheet 3, section 8). Stalling (--pipeline) is lab sheet 2's policy:
+# "naive 3-latch stalling, branches resolved in EX"; forwarding
+# (--pipeline-forward) adds lab sheet 3's forwarding unit and load-use
+# detection. Each entry: the single-cycle cycle count, then the line.
+# no_hazards.s is lab sheet 2's ideal-pipeline example (plus an exit).
 LAB_SHEET_FIGURES = {
-    "tests/sample1_sum_loop.s": (53, 108, 53, 40, 11, "2.038"),
-    "tests/sample2_mem_and_branches.s": (13, 26, 13, 8, 1, "2.000"),
-    "docs/examples/no_hazards.s": (7, 11, 7, 0, 0, "1.571"),
+    ("tests/micro.s", "--pipeline"): (
+        5,
+        "pipeline: mode=stall cycles=15 retired=5 stalls=6 flushes=0 CPI=3.000"
+        " fwd_ex=0 fwd_mem=0 load_use=0",
+    ),
+    ("tests/sample1_sum_loop.s", "--pipeline"): (
+        53,
+        "pipeline: mode=stall cycles=108 retired=53 stalls=40 flushes=11 CPI=2.038"
+        " fwd_ex=0 fwd_mem=0 load_use=0",
+    ),
+    ("tests/sample2_mem_and_branches.s", "--pipeline"): (
+        13,
+        "pipeline: mode=stall cycles=26 retired=13 stalls=8 flushes=1 CPI=2.000"
+        " fwd_ex=0 fwd_mem=0 load_use=0",
+    ),
+    ("tests/sample4_data_hazards.s", "--pipeline"): (
+        29,
+        "pipeline: mode=stall cycles=69 retired=29 stalls=35 flushes=1 CPI=2.379"
+        " fwd_ex=0 fwd_mem=0 load_use=0",
+    ),
+    ("docs/examples/no_hazards.s", "--pipeline"): (
+        7,
+        "pipeline: mode=stall cycles=11 retired=7 stalls=0 flushes=0 CPI=1.571"
+        " fwd_ex=0 fwd_mem=0 load_use=0",
+    ),
+    ("tests/micro.s", "--pipeline-forward"): (
+        5,
+        "pipeline: mode=forward cycles=9 retired=5 stalls=0 flushes=0 CPI=1.800"
+        " fwd_ex=2 fwd_mem=1 load_use=0",
+    ),
+    ("tests/sample1_sum_loop.s", "--pipeline-forward"): (
+        53,
+        "pipeline: mode=forward cycles=68 retired=53 stalls=0 flushes=11 CPI=1.283"
+        " fwd_ex=13 fwd_mem=11 load_use=0",
+    ),
+    ("tests/sample2_mem_and_branches.s", "--pipeline-forward"): (
+        13,
+        "pipeline: mode=forward cycles=18 retired=13 stalls=0 flushes=1 CPI=1.385"
+        " fwd_ex=2 fwd_mem=2 load_use=0",
+    ),
+    ("tests/sample4_data_hazards.s", "--pipeline-forward"): (
+        29,
+        "pipeline: mode=forward cycles=36 retired=29 stalls=2 flushes=1 CPI=1.241"
+        " fwd_ex=9 fwd_mem=7 load_use=2",
+    ),
 }
 STATUS_LINE = re.compile(r"status = ECALL_EXIT   cycles = (\d+)")
-PIPE_COUNTERS = re.compile(r"stalls = (\d+)   flushes = (\d+)")
 
 CPI_PROGRAMS = [
     "tests/sample1_sum_loop.s",
@@ -65,34 +109,24 @@ def register_lines(out: str) -> list[str]:
 
 
 def check_lab_sheet() -> list[str]:
-    """The lab sheet's commands give its reference figures."""
+    """The lab sheets' commands give their reference figures: plain --batch is
+    the single-cycle model, and --pipeline / --pipeline-forward run to the end
+    without input, leave the same registers and print the sheet's line."""
     problems = []
-    for program, figures in LAB_SHEET_FIGURES.items():
-        single, cycles, retired, stalls, flushes, cpi = figures
+    for (program, option), (single, line) in LAB_SHEET_FIGURES.items():
         ref = rvsim(str(ROOT / program), "--batch").stdout
         m = STATUS_LINE.search(ref)
         if not m or int(m.group(1)) != single or "pipeline ---" in ref:
             problems.append(f"{program} --batch: not the single-cycle model's {single} cycles")
-        pipe = rvsim(str(ROOT / program), "--pipeline").stdout  # stdin at EOF
+        pipe = rvsim(str(ROOT / program), option).stdout  # stdin at EOF
         if "(sim)" in pipe:
-            problems.append(f"{program} --pipeline: started the interactive debugger")
+            problems.append(f"{program} {option}: started the interactive debugger")
             continue
         if register_lines(pipe) != register_lines(ref) or not register_lines(ref):
-            problems.append(f"{program}: --pipeline registers differ from --batch")
-        m, stats = STATUS_LINE.search(pipe), STATS_LINE.search(pipe)
-        counters = PIPE_COUNTERS.search(pipe)
-        got = (
-            int(m.group(1)) if m else None,
-            int(stats.group(1)) if stats else None,
-            int(counters.group(1)) if counters else None,
-            int(counters.group(2)) if counters else None,
-            stats.group(3) if stats else None,
-        )
-        if got != (cycles, retired, stalls, flushes, cpi):
-            problems.append(
-                f"{program} --pipeline: cycles, retired, stalls, flushes, CPI = {got},"
-                f" lab sheet {(cycles, retired, stalls, flushes, cpi)}"
-            )
+            problems.append(f"{program}: {option} registers differ from --batch")
+        got = next((ln for ln in pipe.splitlines() if ln.startswith("pipeline: ")), None)
+        if got != line:
+            problems.append(f"{program} {option}:\n       got  {got}\n       want {line}")
     return problems
 
 
