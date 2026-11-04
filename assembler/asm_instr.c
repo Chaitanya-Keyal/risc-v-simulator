@@ -624,14 +624,21 @@ static int p_zext_b(Assembler* as, char** op, int n) {
     return emit_named(as, "andi", fields(rd, rs, 0, 0xFF));
 }
 
-/* li rd, value  ->  lui rd, upper ; addi rd, rd, lower  (value may also
- * be a label: it then loads that label's absolute address) */
+/* li rd, value  ->  addi rd, x0, value  when the value fits in 12 bits, as
+ * RARS does (and lab sheet 4's instruction counts assume); otherwise
+ * lui rd, upper ; addi rd, rd, lower. A label (li then loads its address)
+ * or a constant not known yet always takes the two-instruction form, so the
+ * layout only depends on values that pass 1 has settled. */
 static int p_li(Assembler* as, char** op, int n) {
     TRY(expect_count(as, n, 2, "li rd, imm"));
     uint32_t rd;
-    int32_t v;
+    ExprValue ev;
     TRY(asm_parse_register(as, op[0], REG_INT, &rd));
-    TRY(value(as, op[1], &v));
+    TRY(asm_eval(as, op[1], &ev));
+    int32_t v = (int32_t)ev.value;
+    if (!ev.uses_label && !ev.unresolved && v >= -2048 && v <= 2047) {
+        return emit_named(as, "addi", fields(rd, 0, 0, v));
+    }
     uint32_t upper = (((uint32_t)v + 0x800) >> 12) & 0xFFFFF;
     int32_t lower = (int32_t)((uint32_t)v - (upper << 12));
     TRY(emit_named(as, "lui", fields(rd, 0, 0, (int32_t)upper)));
