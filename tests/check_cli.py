@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Command-line checks that a test program cannot express.
 
-  * the lab sheets' interface and figures (simulator lab sheets 2 and 3):
-    plain --batch is the single-cycle reference, --pipeline and
-    --pipeline-forward run without waiting for input, the register lines
-    match, and the summary line gives the sheets' reference figures;
+  * the lab sheets' interface and figures: --single-cycle is the reference;
+    --pipeline and --pipeline-forward (simulator lab sheets 2 and 3) run
+    without waiting for input, the register lines match, and the summary line
+    gives the sheets' reference figures; plain --batch is lab sheet 4's
+    pipeline (forward, 2bit), and every --predictor gives the sheet's cycles,
+    branches, mispredicts, jal, jalr and redirects;
   * the statistics' CPI is cycles / instructions retired in both models, also
     after a fault (a faulting instruction uses a cycle but does not retire),
     and 0 before anything has retired;
   * --dump-mem may be given any number of times;
-  * an unknown --hazard or --bp name is a usage error with either model, before
+  * an unknown --hazard or --predictor name is a usage error with either model, before
     anything is printed on stdout.
 
 Usage: python3 tests/check_cli.py
@@ -24,7 +26,9 @@ import sys
 from run_tests import ROOT, RVSIM
 
 MODELS = (["--model", "single"], ["--model", "pipeline"])
+# the single-cycle model's statistics line, and the pipeline's block
 STATS_LINE = re.compile(r"instructions retired = (\d+)   cycles = (\d+)   CPI = (\S+)")
+STATS_BLOCK = re.compile(r"^retired += (\d+)\ncycles += (\d+) .*\nCPI += (\S+)$", re.M)
 # a normal exit, and faults in a load and in a CSR access
 # The lab sheets' reference figures, as the summary line the pipeline prints
 # (lab sheet 3, section 8). Stalling (--pipeline) is lab sheet 2's policy:
@@ -81,6 +85,18 @@ LAB_SHEET_FIGURES = {
 }
 STATUS_LINE = re.compile(r"status = ECALL_EXIT   cycles = (\d+)")
 
+# Lab sheet 4, section 9: each program's instructions retired, its cycles on
+# lab sheet 2's pipeline (no prediction, so every jal costs 2 cycles too),
+# then per predictor (cycles, mispredicts), then branches, jal and jalr.
+LAB4_PREDICTORS = ("not-taken", "btfn", "1bit", "2bit")
+LAB4_FIGURES = {
+    "tests/t1_counted_loop.s": (37, 59, ((59, 9), (43, 1), (45, 2), (45, 2)), 10, 0, 0),
+    "tests/t2_nested_loops.s": (52, 78, ((78, 11), (66, 5), (76, 10), (70, 7)), 16, 0, 0),
+    "tests/t3_alternating.s": (50, 84, ((76, 11), (64, 5), (74, 10), (74, 10)), 16, 4, 0),
+    "tests/t4_calls.s": (219, 344, ((278, 2), (278, 2), (280, 3), (278, 2)), 20, 33, 18),
+}
+BLOCK_VALUE = re.compile(r"^([a-z]+(?: [a-z]+)?) += (\S+)", re.M)
+
 CPI_PROGRAMS = [
     "tests/sample1_sum_loop.s",
     "tests/programs/errors/load_out_of_range.s",
@@ -96,7 +112,7 @@ def rvsim(*args: str, commands: str = "") -> subprocess.CompletedProcess:
 
 def cpi_problem(out: str) -> str | None:
     """What is wrong with the statistics line's CPI, if anything."""
-    m = STATS_LINE.search(out)
+    m = STATS_LINE.search(out) or STATS_BLOCK.search(out)
     if not m:
         return "no statistics line"
     retired, cycles = int(m.group(1)), int(m.group(2))
@@ -114,19 +130,62 @@ def check_lab_sheet() -> list[str]:
     without input, leave the same registers and print the sheet's line."""
     problems = []
     for (program, option), (single, line) in LAB_SHEET_FIGURES.items():
-        ref = rvsim(str(ROOT / program), "--batch").stdout
+        ref = rvsim(str(ROOT / program), "--batch", "--single-cycle").stdout
         m = STATUS_LINE.search(ref)
-        if not m or int(m.group(1)) != single or "pipeline ---" in ref:
-            problems.append(f"{program} --batch: not the single-cycle model's {single} cycles")
+        if not m or int(m.group(1)) != single or "pipeline: " in ref:
+            problems.append(f"{program} --single-cycle: not {single} cycles")
         pipe = rvsim(str(ROOT / program), option).stdout  # stdin at EOF
         if "(sim)" in pipe:
             problems.append(f"{program} {option}: started the interactive debugger")
             continue
         if register_lines(pipe) != register_lines(ref) or not register_lines(ref):
-            problems.append(f"{program}: {option} registers differ from --batch")
+            problems.append(f"{program}: {option} registers differ from --single-cycle")
         got = next((ln for ln in pipe.splitlines() if ln.startswith("pipeline: ")), None)
         if got != line:
             problems.append(f"{program} {option}:\n       got  {got}\n       want {line}")
+    return problems
+
+
+def block_values(out: str) -> dict[str, str]:
+    """The pipeline statistics block, as {name: value}."""
+    return dict(BLOCK_VALUE.findall(out))
+
+
+def check_lab_sheet_4() -> list[str]:
+    """Lab sheet 4's tables: plain --batch is the forward/2bit pipeline, and
+    each predictor gives the sheet's figures and the oracle's registers."""
+    problems = []
+    for program, (retired, lab2, per_bp, branches, jal, jalr) in LAB4_FIGURES.items():
+        path = str(ROOT / program)
+        ref = rvsim(path, "--batch", "--single-cycle").stdout
+        m = STATUS_LINE.search(ref)
+        if not m or int(m.group(1)) != retired:
+            problems.append(f"{program} --single-cycle: not {retired} cycles")
+        runs = [("2bit (default)", [], per_bp[3]), ("lab 2", ["--predictor", "static-nt"], None)]
+        for bp, fig in zip(LAB4_PREDICTORS, per_bp, strict=True):
+            runs.append((bp, ["--predictor", bp], fig))
+        for name, args, fig in runs:
+            out = rvsim(path, "--batch", *args).stdout
+            v = block_values(out)
+            m = STATUS_LINE.search(out)
+            got_cycles = int(m.group(1)) if m else None
+            if register_lines(out) != register_lines(ref):
+                problems.append(f"{program} {name}: registers differ from --single-cycle")
+            if fig is None:  # lab sheet 2's pipeline: only the cycles are given
+                if got_cycles != lab2:
+                    problems.append(f"{program} {name}: {got_cycles} cycles, want {lab2}")
+                continue
+            if not args and "hazard unit 'forward', predictor '2bit'" not in out:
+                problems.append(f"{program}: plain --batch is not the forward/2bit pipeline")
+            want = {
+                "cycles": fig[0], "retired": retired, "branches": branches,
+                "mispredicts": fig[1], "jal": jal, "jalr": jalr, "redirects": fig[1] + jalr,
+            }  # fmt: skip
+            got = {k: int(v[k]) if k in v else None for k in want}
+            got["cycles"] = got_cycles if got["cycles"] == got_cycles else None
+            if got != want:
+                bad = ", ".join(f"{k} {got[k]} (want {want[k]})" for k in want if got[k] != want[k])
+                problems.append(f"{program} {name}: {bad}")
     return problems
 
 
@@ -162,7 +221,12 @@ def check_bad_names() -> list[str]:
     """Misspelt pipeline options are rejected while the options are parsed."""
     problems = []
     for model in MODELS:
-        for option in (["--hazard", "forwrding"], ["--bp", "2-bit"], ["--bp=gshare2"]):
+        for option in (
+            ["--hazard", "forwrding"],
+            ["--predictor", "nottaken"],
+            ["--bp", "2-bit"],
+            ["--bp=gshare2"],
+        ):
             proc = rvsim(str(ROOT / "tests/sample1_sum_loop.s"), "--batch", *model, *option)
             name = option[-1].partition("=")[2] or option[-1]
             if (
@@ -179,7 +243,7 @@ def check_bad_names() -> list[str]:
     return problems
 
 
-CHECKS = [check_lab_sheet, check_cpi, check_dump_mem, check_bad_names]
+CHECKS = [check_lab_sheet, check_lab_sheet_4, check_cpi, check_dump_mem, check_bad_names]
 
 
 def main() -> int:
