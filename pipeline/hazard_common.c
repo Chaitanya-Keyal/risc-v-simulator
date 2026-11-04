@@ -35,9 +35,15 @@ const char* stall_kind_name(StallKind kind) {
     }
 }
 
+/* Lab sheet 4 calls the units "stall" and "forward"; "naive" and
+ * "forwarding" are their older names. */
 const HazardDetector* hazard_detector_find(const char* name) {
-    if (strcmp(name, hazard_naive.name) == 0) return &hazard_naive;
-    if (strcmp(name, hazard_forwarding.name) == 0) return &hazard_forwarding;
+    if (strcmp(name, "stall") == 0 || strcmp(name, "naive") == 0) {
+        return &hazard_naive;
+    }
+    if (strcmp(name, "forward") == 0 || strcmp(name, "forwarding") == 0) {
+        return &hazard_forwarding;
+    }
     return NULL;
 }
 

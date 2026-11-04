@@ -8,11 +8,14 @@ typedef struct {
 } PredictorEntry;
 
 static const PredictorEntry predictors[] = {
-    {"static-nt", bp_static_not_taken_create},
-    {"static-t", bp_static_taken_create},
+    /* lab sheet 4's four */
+    {"not-taken", bp_not_taken_create},
     {"btfn", bp_btfn_create},
     {"1bit", bp_one_bit_create},
     {"2bit", bp_two_bit_create},
+    /* the pipeline of lab sheets 2 and 3, and two more for comparison */
+    {"static-nt", bp_static_not_taken_create},
+    {"static-t", bp_static_taken_create},
     {"gshare", bp_gshare_create},
 };
 

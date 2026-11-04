@@ -55,5 +55,5 @@ static ForwardSource forwarding_forward(const Pipeline* p, const PipeSlot* ex,
     return FWD_NONE;
 }
 
-const HazardDetector hazard_forwarding = {"forwarding", forwarding_check,
+const HazardDetector hazard_forwarding = {"forward", forwarding_check,
                                           forwarding_forward};

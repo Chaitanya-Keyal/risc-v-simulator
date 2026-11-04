@@ -52,7 +52,8 @@ typedef struct HazardDetector {
 extern const HazardDetector hazard_naive;
 extern const HazardDetector hazard_forwarding;
 
-/* By name ("naive", "forwarding"); NULL if unknown. */
+/* By name ("stall" or "forward", also "naive" or "forwarding"); NULL if
+ * unknown. */
 const HazardDetector* hazard_detector_find(const char* name);
 
 const char* stall_kind_name(StallKind kind);

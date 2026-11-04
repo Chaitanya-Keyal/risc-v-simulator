@@ -6,17 +6,19 @@ examples in docs/examples/) is run
 in batch mode under every execution model:
 
   * the single-cycle model (the reference),
-  * the pipeline with each hazard unit (naive, forwarding) and each branch
-    predictor (static-nt, static-t, btfn, 1bit, 2bit, gshare),
-  * the pipeline with two unusual functional-unit latency settings.
+  * the pipeline with each hazard unit (stall, forward) and each branch
+    predictor (not-taken, btfn, 1bit, 2bit, static-nt, static-t, gshare),
+  * the pipeline with two unusual functional-unit latency settings, and
+    with lab sheets 2 and 3's 1-cycle mispredict penalty.
 
 Each run is checked against the expectations written in the program's
 comments (see tests/programs/README.md), and all runs of a program must end in
 exactly the same architectural state: registers, FP registers, fcsr, pc,
 status, program output and number of retired instructions. Timing (cycle
 counts) is allowed to differ -- that is the whole point of the models -- but
-every pipeline run that ends normally must satisfy the lab sheet's identity
-cycles = retired + stalls + flushes + 4.
+every pipeline run that ends normally must satisfy the lab sheets' identity
+cycles = retired + stalls + flushes + 4 (flushes: the cycles lost to
+redirects, 2 or 1 per redirect).
 
 A program's @args come after each configuration's own options. --latency only
 changes the units it names, so "@args --latency int=10" runs every pipeline
@@ -46,19 +48,23 @@ from annotations import FP_ABI, INT_ABI, PROGRAMS_DIR, TESTS_DIR, parse_annotati
 ROOT = TESTS_DIR.parent
 RVSIM = ROOT / "rvsim"
 
-PREDICTORS = ["static-nt", "static-t", "btfn", "1bit", "2bit", "gshare"]
-FORWARDING_2BIT = ["--model", "pipeline", "--hazard", "forwarding", "--bp", "2bit"]
+PREDICTORS = ["not-taken", "btfn", "1bit", "2bit", "static-nt", "static-t", "gshare"]
+FORWARD_2BIT = ["--model", "pipeline", "--hazard", "forward", "--predictor", "2bit"]
+STALL_STATIC_NT = ["--model", "pipeline", "--hazard", "stall", "--predictor", "static-nt"]
 CONFIGS: list[tuple[str, list[str]]] = [("single", ["--model", "single"])]
 CONFIGS += [
-    (f"pipe/{hazard}/{bp}", ["--model", "pipeline", "--hazard", hazard, "--bp", bp])
-    for hazard in ("naive", "forwarding")
+    (f"pipe/{hazard}/{bp}", ["--model", "pipeline", "--hazard", hazard, "--predictor", bp])
+    for hazard in ("stall", "forward")
     for bp in PREDICTORS
 ]
 CONFIGS += [
-    ("pipe/fast-units", [*FORWARDING_2BIT, "--latency", "fpadd=1,mul=1,div=1"]),
-    ("pipe/odd-units", [*FORWARDING_2BIT, "--latency", "fpadd=2,mul=3,div=5"]),
+    ("pipe/fast-units", [*FORWARD_2BIT, "--latency", "fpadd=1,mul=1,div=1"]),
+    ("pipe/odd-units", [*FORWARD_2BIT, "--latency", "fpadd=2,mul=3,div=5"]),
+    # lab sheets 2 and 3: a redirect from EX costs 1 cycle, not 2
+    ("pipe/stall/static-nt/1", [*STALL_STATIC_NT, "--mispredict-penalty", "1"]),
+    ("pipe/forward/gshare/1", [*FORWARD_2BIT[:-1], "gshare", "--mispredict-penalty", "1"]),
 ]
-QUICK = {"single", "pipe/forwarding/2bit", "pipe/naive/static-nt"}
+QUICK = {"single", "pipe/forward/2bit", "pipe/stall/static-nt/1"}
 
 REG_HEADER = "---------------------------- registers ----------------------------"
 
@@ -124,7 +130,7 @@ def parse_output(text: str) -> RunResult:
     res.status = m.group(1) if m else "?"
     m = re.search(r"status = .*\n  -> (.*)", tail)
     res.fault = m.group(1) if m else ""
-    m = re.search(r"instructions retired = (\d+)", tail)
+    m = re.search(r"^(?:instructions )?retired += (\d+)", tail, re.M)
     res.instret = int(m.group(1)) if m else None
     m = re.search(r"status = \S+\s+cycles = (\d+)", tail)
     res.cycles = int(m.group(1)) if m else 0

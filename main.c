@@ -26,17 +26,22 @@ static void usage(const char* prog) {
         "  --max-cycles N       stop --batch mode after N instructions "
         "(default %llu)\n"
         "  --mem-size N         memory size in bytes (default %u)\n"
-        "  --model M            execution model: single (default) or "
-        "pipeline\n"
-        "  --single-cycle       same as --model single\n"
-        "  --pipeline           run the pipeline in batch mode, stalling on "
-        "hazards (lab sheet 2)\n"
+        "  --model M            execution model: pipeline (default) or "
+        "single\n"
+        "  --single-cycle       same as --model single (the reference)\n"
+        "  --pipeline           batch run of lab sheet 2's pipeline: stall "
+        "on hazards,\n"
+        "                       no prediction, 1-cycle mispredicts\n"
         "  --pipeline-forward   the same with forwarding and load-use "
         "detection (lab sheet 3)\n"
-        "  --hazard H           pipeline hazard unit: naive (default) or "
-        "forwarding\n"
-        "  --bp P               branch predictor: " BRANCH_PREDICTOR_NAMES
-        " (default static-nt)\n"
+        "  --hazard H           pipeline hazard unit: forward (default) or "
+        "stall\n"
+        "  --predictor P        branch predictor: " BRANCH_PREDICTOR_NAMES
+        "\n"
+        "                       (default 2bit; --bp P is the same)\n"
+        "  --mispredict-penalty N  cycles a branch/jump redirect from EX "
+        "costs: 2\n"
+        "                       (default) or 1\n"
         "  --latency U=N,...    EX latency of a unit: int, fpadd, mul, div\n"
         "  --trace              print every cycle (batch mode)\n"
         "  --stats              print statistics (always on for the "
@@ -54,6 +59,9 @@ typedef struct {
     uint32_t mem_size;
     PipelineConfig pipeline;
     BatchOptions opts;
+    /* given on the command line, so --pipeline(-forward) keeps them */
+    bool hazard_set, predictor_set, penalty_set;
+    const char* lab_hazard; /* set by --pipeline / --pipeline-forward */
 } Options;
 
 /* Value of an option given as "--name value" or "--name=value". */
@@ -66,7 +74,7 @@ static const char* option_value(int argc, char** argv, int* i,
     return NULL;
 }
 
-/* An unknown --hazard or --bp name is an error with either model. */
+/* An unknown --hazard or --predictor name is an error with either model. */
 static bool pipeline_names_ok(const PipelineConfig* cfg) {
     char msg[160];
     if (pipeline_check_config(cfg, msg, sizeof(msg))) return true;
@@ -76,7 +84,7 @@ static bool pipeline_names_ok(const PipelineConfig* cfg) {
 
 static bool parse_args(int argc, char** argv, Options* o) {
     memset(o, 0, sizeof(*o));
-    o->model = MODEL_SINGLE_CYCLE; /* the handout's engine, the reference */
+    o->model = MODEL_PIPELINE; /* lab sheet 4: --single-cycle is the oracle */
     o->mem_size = DEFAULT_MEM_SIZE;
     o->opts.max_cycles = DEFAULT_MAX_CYCLES;
     pipeline_default_config(&o->pipeline);
@@ -95,13 +103,13 @@ static bool parse_args(int argc, char** argv, Options* o) {
             o->model = MODEL_SINGLE_CYCLE;
         } else if (strcmp(a, "--pipeline") == 0 ||
                    strcmp(a, "--pipeline-forward") == 0) {
-            /* the lab sheets run "./rvsim prog.s --pipeline > pipe.txt" and
-             * "./rvsim prog.s --pipeline-forward > fwd.txt" */
+            /* lab sheets 2 and 3 run "./rvsim prog.s --pipeline > pipe.txt"
+             * and "./rvsim prog.s --pipeline-forward > fwd.txt" on a
+             * pipeline with no prediction (see the end of parse_args) */
             o->model = MODEL_PIPELINE;
             o->batch = true;
-            if (strcmp(a, "--pipeline-forward") == 0) {
-                o->pipeline.hazard = "forwarding";
-            }
+            o->lab_hazard =
+                strcmp(a, "--pipeline-forward") == 0 ? "forward" : "stall";
         } else if ((v = option_value(argc, argv, &i, "--max-cycles"))) {
             o->opts.max_cycles = strtoull(v, NULL, 0);
         } else if ((v = option_value(argc, argv, &i, "--mem-size"))) {
@@ -117,10 +125,20 @@ static bool parse_args(int argc, char** argv, Options* o) {
             }
         } else if ((v = option_value(argc, argv, &i, "--hazard"))) {
             o->pipeline.hazard = v;
+            o->hazard_set = true;
             if (!pipeline_names_ok(&o->pipeline)) return false;
-        } else if ((v = option_value(argc, argv, &i, "--bp"))) {
+        } else if ((v = option_value(argc, argv, &i, "--predictor")) ||
+                   (v = option_value(argc, argv, &i, "--bp"))) {
             o->pipeline.predictor = v;
+            o->predictor_set = true;
             if (!pipeline_names_ok(&o->pipeline)) return false;
+        } else if ((v = option_value(argc, argv, &i, "--mispredict-penalty"))) {
+            if (strcmp(v, "1") != 0 && strcmp(v, "2") != 0) {
+                fprintf(stderr, "bad --mispredict-penalty '%s' (1 or 2)\n", v);
+                return false;
+            }
+            o->pipeline.late_redirect = v[0] == '2';
+            o->penalty_set = true;
         } else if ((v = option_value(argc, argv, &i, "--latency"))) {
             if (!functional_units_parse(o->pipeline.units, v)) {
                 fprintf(stderr,
@@ -146,6 +164,11 @@ static bool parse_args(int argc, char** argv, Options* o) {
             fprintf(stderr, "unrecognized option '%s'\n", a);
             return false;
         }
+    }
+    if (o->lab_hazard) { /* options given explicitly still win */
+        if (!o->hazard_set) o->pipeline.hazard = o->lab_hazard;
+        if (!o->predictor_set) o->pipeline.predictor = "static-nt";
+        if (!o->penalty_set) o->pipeline.late_redirect = false;
     }
     return o->program != NULL;
 }

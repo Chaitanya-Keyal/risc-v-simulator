@@ -917,7 +917,7 @@ FREG = re.compile(r"f(\d+)\s*/\S+?\s*=0x([0-9a-f]{8})")
 PC_LINE = re.compile(r"^pc = 0x([0-9a-f]{8})$", re.MULTILINE)
 STATUS_LINE = re.compile(r"^status = (\S+)\s+cycles = (\d+)", re.MULTILINE)
 FCSR_LINE = re.compile(r"fcsr = 0x([0-9a-f]{8})")
-INSTRET_LINE = re.compile(r"instructions retired = (\d+)")
+INSTRET_LINE = re.compile(r"^(?:instructions )?retired += (\d+)", re.M)
 
 
 def run_rars(jar: Path, prog: Path) -> State:
@@ -1104,15 +1104,10 @@ def flag_quirk_only(ref: State, got: State) -> bool:
 
 
 def all_configs(quick: bool) -> list[tuple[str, list[str]]]:
-    configs = [("single", ["--model", "single"])]
-    for hazard in ("naive", "forwarding"):
-        for bp in ("static-nt", "static-t", "btfn", "1bit", "2bit", "gshare"):
-            args = ["--model", "pipeline", "--hazard", hazard, "--bp", bp]
-            configs.append((f"pipeline/{hazard}/{bp}", args))
-    if quick:
-        keep = ("single", "pipeline/forwarding/2bit", "pipeline/naive/static-nt")
-        configs = [c for c in configs if c[0] in keep]
-    return configs
+    """run_tests.py's configurations, or its quick subset."""
+    from run_tests import CONFIGS, QUICK
+
+    return [c for c in CONFIGS if not quick or c[0] in QUICK]
 
 
 def run_case(index: int, opts: Options) -> CaseResult:
@@ -1220,7 +1215,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--configs",
         choices=("all", "quick"),
         default="all",
-        help="all 13 configurations, or single + forwarding/2bit + naive/static-nt",
+        help="all of run_tests.py's configurations, or its quick subset",
     )
     parser.add_argument(
         "--emit", action="store_true", help="print the program for --seed/--start and exit"

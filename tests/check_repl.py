@@ -66,7 +66,7 @@ CASES = [
 ]
 
 TRACE_PC = re.compile(r"^\[ *\d+\] 0x([0-9a-f]{8})", re.MULTILINE)
-RETIRED = re.compile(r"instructions retired = (\d+)")
+RETIRED = re.compile(r"^(?:instructions )?retired += (\d+)", re.M)
 CYCLES = re.compile(r"cycles = \d+")
 
 
@@ -102,7 +102,7 @@ def comparable(command: str, output: str) -> str:
     """The part of a command's output that every model must print alike."""
     if command == "stats":
         m = RETIRED.search(output)
-        return m.group(0) if m else output
+        return f"retired = {m.group(1)}" if m else output
     return CYCLES.sub("cycles = ?", output)
 
 

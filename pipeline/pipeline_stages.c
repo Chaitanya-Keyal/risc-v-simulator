@@ -61,7 +61,9 @@ static void count_commit(Pipeline* p, const PipeSlot* s) {
         p->stats.jumps++;
         p->stats.jump_mispredicts += s->mispredicted;
     }
-    p->stats.flushes += s->mispredicted;
+    if (s->h->ctrl == CTRL_JAL) p->stats.jal++;
+    if (s->h->ctrl == CTRL_JALR) p->stats.jalr++;
+    p->stats.redirects += s->mispredicted;
     p->stats.squashed += s->squashed;
     p->stats.fwd_ex += s->fwd_ex;
     p->stats.fwd_mem += s->fwd_mem;
@@ -148,8 +150,9 @@ static uint32_t forward(Pipeline* p, PipeSlot* e, RegClass cls, uint32_t reg,
 }
 
 /* Branches and jumps resolve here: compare where execution really goes with
- * where IF guessed, and on a mismatch flush the younger instruction in ID
- * and make IF fetch from the right address in this same cycle. */
+ * where IF guessed, and on a mismatch flush the younger instructions (in ID,
+ * and with a late redirect the one IF fetches this cycle) and send IF to
+ * the right address (see stage_if). */
 static void resolve_control(Pipeline* p, PipeSlot* e) {
     uint32_t actual = e->x.taken ? e->x.target : e->pc + 4;
     e->mispredicted = actual != e->predicted_next;
@@ -165,7 +168,8 @@ static void resolve_control(Pipeline* p, PipeSlot* e) {
 }
 
 /* The branch or jump (now in a unit or in EX/MEM) whose redirect squashes
- * the instruction in ID, so that the squash counts when it commits. */
+ * the instructions in ID and IF, so that the squash counts when it
+ * commits. */
 static PipeSlot* redirecting_slot(Pipeline* p) {
     if (p->next.ex_mem.valid && p->next.ex_mem.seq == p->redirect_seq) {
         return &p->next.ex_mem;
@@ -300,14 +304,23 @@ static uint32_t predict_next(Pipeline* p, PipeSlot* s) {
 }
 
 static void stage_if(Pipeline* p, const Memory* mem) {
-    if (p->redirect) {
-        /* EX (or WB) found the real next pc this cycle: fetch from there at
-         * once, so a flush costs only the instruction squashed in ID */
+    /* EX found the real next pc this cycle. With a same-cycle redirect (lab
+     * sheets 2 and 3) IF fetches from there at once, so a mispredict costs
+     * only the instruction squashed in ID. With a late one (lab sheet 4,
+     * the default) the new pc reaches IF at the clock edge: what IF fetches
+     * now is on the wrong path too, and a mispredict costs 2 cycles. A
+     * redirect from WB (redirect_seq 0) is always taken at once. */
+    bool late = p->redirect && p->late_redirect && p->redirect_seq != 0;
+    if (p->redirect && !late) {
         p->fetch_pc = p->redirect_pc;
         p->fetch_blocked = false;
     }
     if (p->fetch_blocked) {
         set_view(p, ST_IF, NULL, NULL);
+        if (late) {
+            p->fetch_pc = p->redirect_pc;
+            p->fetch_blocked = false;
+        }
         return;
     }
     if (p->next.if_id.valid) {
@@ -336,6 +349,16 @@ static void stage_if(Pipeline* p, const Memory* mem) {
     } else {
         s.x = exec_begin(&s.d, s.pc, RM_RNE);
         s.predicted_next = predict_next(p, &s);
+    }
+
+    if (late) { /* squashed at the clock edge, before it reaches ID */
+        PipeSlot* cause = redirecting_slot(p);
+        if (cause) cause->squashed++;
+        diagram_squash(p, s.seq);
+        set_view(p, ST_IF, &s, "squashed");
+        p->fetch_pc = p->redirect_pc;
+        p->fetch_blocked = false;
+        return;
     }
     p->fetch_pc = s.predicted_next;
     p->next.if_id = s;

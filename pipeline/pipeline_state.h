@@ -92,17 +92,19 @@ typedef struct {
 
 /* Everything is counted for committed instructions only, so for a program
  * that ends with an exit ecall
- *     cycles = retired + stalls + flushes + 4
+ *     cycles = retired + stalls + penalty x redirects + 4
  * (every cycle either retires an instruction, is lost to a stall or to a
  * flush, or is one of the 4 cycles it takes the first instruction to reach
- * WB). tests/run_tests.py checks it for every program. */
+ * WB), where the penalty is 2 cycles with a late redirect and 1 with a
+ * same-cycle one. tests/run_tests.py checks it for every program. */
 typedef struct {
     uint64_t stalls[NUM_STALL_KINDS]; /* cycles ID held an instruction */
-    uint64_t flushes;                 /* redirects (each costs 1 cycle) */
+    uint64_t redirects;               /* mispredicted branches and jumps */
     uint64_t squashed;                /* wrong-path instructions flushed */
     uint64_t branches, branch_mispredicts;
     uint64_t jumps, jump_mispredicts; /* jal + jalr */
-    uint64_t fwd_ex, fwd_mem;         /* operands taken from EX/MEM, MEM/WB */
+    uint64_t jal, jalr;
+    uint64_t fwd_ex, fwd_mem; /* operands taken from EX/MEM, MEM/WB */
 } PipelineStats;
 
 #define MAX_FU_SLOTS 64 /* > total latency of all units */
@@ -120,6 +122,7 @@ typedef struct Pipeline {
     bool redirect;         /* this cycle: flush IF/ID and fetch from ... */
     uint32_t redirect_pc;  /* ... here (set by EX or WB) */
     uint64_t redirect_seq; /* the branch/jump that redirected (0: WB) */
+    bool late_redirect;    /* a mispredict costs 2 cycles, not 1 */
 
     const HazardDetector* hazard;
     BranchPredictor* predictor;
@@ -148,8 +151,9 @@ typedef struct Pipeline {
 } Pipeline;
 
 typedef struct {
-    const char* hazard;    /* "naive" or "forwarding" */
+    const char* hazard;    /* "stall" or "forward" */
     const char* predictor; /* one of BRANCH_PREDICTOR_NAMES */
+    bool late_redirect;    /* see stage_if in pipeline_stages.c */
     FuncUnitConfig units[NUM_UNITS];
 } PipelineConfig;
 

@@ -4,11 +4,15 @@
 
 /*
  * Static predictors: a fixed rule, no tables, nothing learned.
- *   static-nt  always not taken: no predictor at all, and no branch target
- *              buffer, so fetch just continues at pc + 4 (jal included)
+ *   not-taken  always not taken (jal is still redirected in IF)
+ *   static-nt  always not taken, and no branch target buffer either, so
+ *              fetch just continues at pc + 4, jal included (lab sheets 2
+ *              and 3)
  *   static-t   always taken
  *   btfn       backward taken, forward not taken: loops branch backwards
- *              and usually repeat, if-statements branch forwards
+ *              and usually repeat, if-statements branch forwards. A branch
+ *              to itself (target == pc) counts as forward, as in lab
+ *              sheet 4.
  */
 
 static BranchPrediction predict_not_taken(BranchPredictor* bp, uint32_t pc,
@@ -26,7 +30,7 @@ static BranchPrediction predict_taken(BranchPredictor* bp, uint32_t pc,
 static BranchPrediction predict_btfn(BranchPredictor* bp, uint32_t pc,
                                      uint32_t target) {
     (void)bp;
-    return (BranchPrediction){target <= pc, 0};
+    return (BranchPrediction){target < pc, 0};
 }
 
 static void update_nothing(BranchPredictor* bp, uint32_t pc, uint32_t target,
@@ -46,6 +50,10 @@ static BranchPredictor* make_static(
     bp->update = update_nothing;
     bp->destroy = destroy_static;
     return bp;
+}
+
+BranchPredictor* bp_not_taken_create(void) {
+    return make_static("not-taken", predict_not_taken);
 }
 
 BranchPredictor* bp_static_not_taken_create(void) {

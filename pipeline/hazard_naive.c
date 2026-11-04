@@ -41,4 +41,4 @@ static ForwardSource naive_forward(const Pipeline* p, const PipeSlot* ex,
     return FWD_NONE; /* operands always come from the register file */
 }
 
-const HazardDetector hazard_naive = {"naive", naive_check, naive_forward};
+const HazardDetector hazard_naive = {"stall", naive_check, naive_forward};
