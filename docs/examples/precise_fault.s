@@ -3,7 +3,7 @@
 # pipeline. The final state must be exactly that of the single-cycle model:
 # the fsqrt completes (ft1 = 3.0), the instructions after the load never
 # do (t3 = 0), and pc points at the load.
-#   ./rvsim docs/examples/precise_fault.s --pipeline --hazard forwarding --bp 2bit --trace
+#   ./rvsim docs/examples/precise_fault.s --batch --trace
 #
 # @expect t0=9 t1=0x80000000 t2=0 t3=0
 # @expect-freg ft1=3.0

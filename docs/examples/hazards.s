@@ -1,6 +1,6 @@
 # Every kind of pipeline hazard in one program. Run it with
-#   ./rvsim docs/examples/hazards.s --pipeline --hazard forwarding --bp 2bit --trace
-# and compare with plain --pipeline (naive, no prediction).
+#   ./rvsim docs/examples/hazards.s --batch --trace
+# (forward, 2bit) and compare with --pipeline (stalling, no prediction).
 #
 # @expect t1=7 t2=14 t3=15 t4=0
 # @expect-freg ft0=14.0 ft1=15.0 ft2=0x3f6eeeef ft3=0x3feeeeef

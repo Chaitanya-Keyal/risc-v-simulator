@@ -263,7 +263,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     ap.add_argument("paths", nargs="*", help="test files or directories (default: all)")
     ap.add_argument("-k", dest="pattern", help="only tests whose path contains this")
-    ap.add_argument("--quick", action="store_true", help="3 configurations instead of 15")
+    ap.add_argument("--quick", action="store_true", help="3 configurations instead of all of them")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
     ap.add_argument("-v", "--verbose", action="store_true", help="list passing tests too")
     args = ap.parse_args()

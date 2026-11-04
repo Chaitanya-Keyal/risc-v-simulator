@@ -1,6 +1,6 @@
 # Hazards that only exist because functional units have different
 # latencies. Run it with:
-#   ./rvsim docs/examples/waw_structural.s --pipeline --hazard forwarding --bp 2bit --trace
+#   ./rvsim docs/examples/waw_structural.s --batch --trace
 #
 # @expect-freg ft2=14.0 ft3=1.0 ft4=40.0 ft5=16.0
 .text

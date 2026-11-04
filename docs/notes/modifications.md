@@ -23,7 +23,7 @@ expectations updated too.
 | Change | Where |
 |--------|-------|
 | add a pseudo-instruction | a `p_...` function and a row in `pseudos[]`, `assembler/asm_instr.c`. Its size may depend on the operand text, never on a value that can change between passes. |
-| make `li` one instruction for small values | `p_li()`, choosing the size from the syntax (a plain number) so both passes agree; addresses then differ from the handout's |
+| make `li` always two instructions again (the handout's 8 bytes) | `p_li()`: drop the `addi rd, x0, imm` branch for 12-bit constants (lab sheet 4's instruction counts then no longer match); the size only depends on values pass 1 has settled, so both passes agree |
 | add a directive | a `d_...` function and a row in `directives[]`, `assembler/assembler.c` |
 | make `.align n` mean 2^n | `d_align()` |
 | auto-align `.word` like RARS | `d_integer()`: call `align_to()` first |
@@ -42,7 +42,7 @@ expectations updated too.
 | fault on misaligned loads/stores | `exec_memory_access()` in `core/exec.c`: check `x->addr % mem_bytes` and return an error |
 | default memory size or cycle limit | `DEFAULT_MEM_SIZE`, `DEFAULT_MAX_CYCLES` in `main.c` |
 | make `--max-cycles` count clock cycles in the pipeline | `limit_reached()` and `run_batch()` in `ui/cli_display.c`: compare `cpu->cycle_count` in both models and leave `issue_limit` unset (a stop then depends on timing) |
-| another default model, hazard unit or predictor | `o->model` in `parse_args()` (`main.c`); `pipeline_default_config()` in `pipeline/pipeline_state.c` (now the lab sheet's naive / static-nt; a later sheet may want forwarding and its predictor) |
+| another default model, hazard unit, predictor or penalty | `o->model` in `parse_args()` (`main.c`); `pipeline_default_config()` in `pipeline/pipeline_state.c` (now lab sheet 4's pipeline / `forward` / `2bit` / `late_redirect = true`); what `--pipeline` and `--pipeline-forward` imply is the `lab_hazard` block at the end of `parse_args()` |
 | make `--pipeline` start the debugger instead of a batch run | the `--pipeline` branch of `parse_args()`: drop `o->batch = true` (the lab sheet's `--pipeline > pipe.txt` would then wait for input) |
 
 ## Pipeline
@@ -55,7 +55,7 @@ expectations updated too.
 | resolve branches in ID (1-cycle penalty) | call `resolve_control()` from `stage_id` after reading the operands; stall a branch in ID whose operands are not ready, forwarding into ID |
 | resolve branches in MEM (3-cycle penalty) | move `resolve_control()` into `stage_mem`, and also squash `cur.id_ex` on a redirect |
 | stop fetching after `ecall` | `stage_if`: set `fetch_blocked` after fetching a serializing instruction |
-| a 2-cycle flush (IF learns the target only at the end of the cycle) | `stage_if()`: on `p->redirect`, set `fetch_pc` and return without fetching; the lab sheet's figures then no longer match |
+| the 1-cycle redirect (IF fetches the target in the same cycle) as the default | `late_redirect = false` in `pipeline_default_config()`, or `--mispredict-penalty 1`; the late (2-cycle) redirect is the `late` case in `stage_if()` |
 | make `ecall` serialize (nothing younger starts until it commits) | `is_csr_slot()` in `hazard_common.c`: drop the `FMT_I_SYS` exclusion |
 | let a younger instruction issue while a CSR instruction is in flight | the serialization block of `hazard_check_common()` (only safe if it does not read what the CSR instruction writes) |
 | a bigger `--diagram` | `DIAGRAM_ROWS`, `DIAGRAM_CYCLES` in `pipeline/pipeline_state.h` |
@@ -76,11 +76,12 @@ expectations updated too.
 | Change | Where |
 |--------|-------|
 | add a predictor | a new `branch_predictor_*.c` with a constructor, a row in `predictors[]` in `branch_predictor.c`, the name in `BRANCH_PREDICTOR_NAMES`, the file in the Makefile |
-| change the table size / history length | `BP_INDEX_BITS` in `branch_predictor_interface.h` |
+| change the table size / history length | `BP_INDEX_BITS` in `branch_predictor_interface.h` (6: 64 entries, pc[7:2]) |
+| `btfn` with a branch to itself counted as backward | `predict_btfn()` in `branch_predictor_static.c`: `target <= pc` (lab sheet 4 says `<`) |
 | 2-bit counters start strongly not taken / weakly taken | the `= 1` initialisation in `bp_two_bit_create()` and `bp_gshare_create()` |
 | a 3-bit counter | copy `branch_predictor_2bit.c`, saturate at 7, predict taken from 4 |
 | return address stack for `ret` | `predict_next()` in `pipeline_stages.c`: push pc + 4 on calls, pop on `jalr x0, 0(ra)` |
-| per-branch statistics | count by pc in `count_commit()` (committed branches only; `s->mispredicted` says if it flushed), print in `pipeline_print_stats()` |
+| per-branch statistics | count by pc in `count_commit()` (committed branches only; `s->mispredicted` says if it redirected), print in `pipeline_print_stats()` |
 
 ## Output
 
@@ -88,5 +89,7 @@ expectations updated too.
 |--------|-------|
 | always print the FP registers | `run_batch()` in `ui/cli_display.c`: drop the `cpu->fp_used` test |
 | print statistics in the single-cycle model by default | `run_batch()`: the `opts->stats` test |
+| change the pipeline statistics block | `pipeline_print_stats()` in `pipeline/pipeline_state.c` (lab sheet 4's block, then lab sheet 3's `pipeline:` line; `tests/check_cli.py` parses both) |
+| change the `--trace` line | `pipeline_print_trace_line()` in `pipeline/pipeline_state.c` |
 | change the register dump layout | `print_registers()` (keep in mind graders may parse it) |
 | another debugger command | the `if` chain in `run_repl()` |

@@ -143,7 +143,7 @@ expression (`end - start`), and a register always ends one (`t0 -1`).
 | registers | `asm_parse_register` | by register class: `x5`/`t0`/`fp` for integer, `f5`/`ft5` for FP |
 | memory operands | `asm_parse_mem_operand` | `imm(reg)` or `(reg)`; a bad name where only a base register fits (`0(s12)`) is an error; anything else is a label or address form |
 | real instructions | `asm_instr.c`, `real_instruction` | a switch on the format, with the syntax variants (`jal label`, `jalr rs`, `lw rd, label`, `lw rd, address`, `fence pred, succ`, optional rounding mode) |
-| pseudo-instructions | `asm_instr.c`, `pseudos[]` | each expands to fixed real instructions through `emit_named`, the same ones RARS uses, except that `li` is always `lui` + `addi` |
+| pseudo-instructions | `asm_instr.c`, `pseudos[]` | each expands to fixed real instructions through `emit_named`, the same ones RARS uses: `li` is one `addi rd, x0, imm` for a 12-bit constant, else (or for a label) `lui` + `addi` |
 | directives | `assembler.c`, `directives[]` | data (`.word`, `.float`, `.asciz`, ..., with RARS's `value : count`), `.space`, `.align`, `.equ`/`.set`, `.end`, sections; `.eqv` is handled before the line is split (`d_eqv`) |
 | encoding | `asm_instr.c`, `encode` | the decoder in reverse, driven by the format and the entry's fields |
 
@@ -207,12 +207,12 @@ C leaves both undefined, so `exec_div` and `exec_rem` check them first.
 ## Demo
 
 ```bash
-make && make test                                         # handout samples, no warnings
-./rvsim tests/sample1_sum_loop.s --batch                  # same output as the handout
+make && make test                                         # every tests/*.s, no warnings
+./rvsim tests/sample1_sum_loop.s --batch --single-cycle   # same output as the handout
 ./rvsim tests/programs/calls/factorial.s --batch          # recursion with sp starting at 0
 ./rvsim tests/programs/errors/illegal_word.s --batch      # ILLEGAL_INSTRUCTION with the pc
 ./rvsim tests/programs/syscalls/print_formats.s --batch   # RARS syscalls
-./rvsim tests/programs/algorithms/strings.s --batch --trace | head   # disassembly
+./rvsim tests/programs/algorithms/strings.s --batch --single-cycle --trace | head   # disassembly
 ```
 
 Point at `core/isa_registry.h` (the struct) and one table in
@@ -235,9 +235,12 @@ Point at `core/isa_registry.h` (the struct) and one table in
   (`slot_writes`).
 * **What happens on `addi sp, sp, -16` at the start?** `sp` is 0, so it
   becomes `0xFFFFFFF0`, which is inside the stack segment.
-* **Why does `li` always take two instructions?** The handout's assembler
-  works that way, so code addresses stay the same as with the handout. It
-  also means pass 1 knows its size without knowing the value.
+* **Why is `li` sometimes one instruction and sometimes two?** RARS
+  assembles a constant that fits in 12 bits as one `addi rd, x0, imm`, and
+  lab sheet 4's instruction counts assume it (`t1_counted_loop.s` retires
+  37). A larger constant needs `lui` + `addi`, and so does a label, as in
+  the handout. The size only depends on values pass 1 has settled (a label
+  or a constant not known yet always takes two), so both passes agree.
 * **How does the assembler handle a forward reference?** Pass 1 uses 0 for
   the unknown label but still knows the instruction's size; pass 2 encodes
   with the real address. A constant defined later can even be used in an
@@ -245,8 +248,8 @@ Point at `core/isa_registry.h` (the struct) and one table in
   the values stop changing.
 * **Why may code start 2 bytes past a word boundary?** The handout places
   code right after the data, and runs it fine there (only an odd address
-  breaks `jalr`). Keeping that layout keeps every address in the output the
-  same as the handout's.
+  breaks `jalr`). Keeping that layout keeps the handout samples' addresses
+  the same as the handout's.
 * **Why are words assembled byte by byte?** Casting `uint8_t*` to
   `uint32_t*` would break C's alignment and aliasing rules, and the host
   might not be little-endian.

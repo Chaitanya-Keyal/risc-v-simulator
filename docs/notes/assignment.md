@@ -7,9 +7,11 @@ be tested once, at the end, on 5 hidden test programs. The labs cover the
 simulator basics, a pipeline, a hazard detection and forwarding unit, a branch
 predictor and an FP operations unit. There is no written specification beyond
 the handout code, its README and the codebase manual, so every gap is filled
-with an assumption below. The guiding rule: keep everything the handout
-defines exactly as it is (interface, output, assembler behaviour) and make the
-final architectural state correct under every model and option.
+with an assumption below. The guiding rule: follow the lab sheets where they
+are specific (they win over the handout where the two differ, as for the
+default model and `li`), keep everything else the handout defines as it is
+(interface, output format, assembler behaviour), and make the final
+architectural state correct under every model and option.
 
 ## What we know
 
@@ -52,6 +54,14 @@ final architectural state correct under every model and option.
   figures for both (sample1 forwarding: 68 cycles, 0 stalls, 13 + 11
   forwards) and one summary line in a fixed format. Its appendix says the
   course's test harness cross-checks programs against RARS.
+* Simulator lab sheet 4 adds branch prediction and moves the defaults: plain
+  `./rvsim prog.s --batch` is now the pipeline with forwarding and the 2-bit
+  predictor, `--single-cycle` the oracle, `--predictor
+  not-taken|btfn|1bit|2bit` and `--hazard stall|forward` select the units.
+  A mispredict found in EX costs 2 cycles, `jal` is free (pre-decoded in IF)
+  and `jalr` costs 2 cycles every time. It gives cycle and mispredict tables
+  for four programs (`t1`-`t4`) and requires the identity `cycles = retired
+  + 4 + 2 x redirects + stalls`.
 
 ## Assumptions
 
@@ -65,24 +75,26 @@ Each assumption, and why it was made.
    statistics, the `--diagram` chart, memory dumps) is printed only after the
    status line. *Why:* a grading script written for the handout's format
    keeps working.
-2. **The single-cycle model is kept, is the default, and is byte-identical
-   to the handout.** `./rvsim prog.s --batch` on the handout samples prints
-   exactly what the original simulator prints, cycle counts included.
-   `--pipeline` runs the pipeline, in batch mode. *Why:* lab sheet 2 uses
-   exactly these two commands (`--batch` as the reference, `--pipeline >
-   pipe.txt`), and the single-cycle model is the reference every other model
-   is checked against.
+2. **The default is lab sheet 4's pipeline; the single-cycle model is
+   kept as the oracle.** `./rvsim prog.s --batch` runs the pipeline with
+   hazard unit `forward` and predictor `2bit`; `--single-cycle` (or
+   `--model single`) runs the handout's model, in the handout's output
+   format. The register lines are the same in every model. *Why:* lab
+   sheet 4 uses exactly these commands (its stats block ends a plain
+   `--batch` run, `--batch --single-cycle` is its oracle), it is the latest
+   sheet, and a grading script that compares registers and output gets the
+   same answer either way.
 3. **`--pipeline` is lab sheet 2's pipeline (naive stalling, no
-   prediction) and `--pipeline-forward` lab sheet 3's (the same with
-   forwarding and load-use detection).** `--bp NAME` selects a predictor for
-   the next lab. *Why:* these are the sheets' commands, and their published
-   figures are reproduced exactly. Every configuration reaches the same final state
-   (checked by the test suite), so the choice only changes timing; when the
-   forwarding and predictor sheets give their own figures, the defaults
-   should follow them.
-4. **Cycle counts follow the lab sheet where it is specific, and are
-   design choices elsewhere.** The sheet fixes the basic pipeline's timing;
-   forwarding, prediction and the FP unit latencies are not fixed yet.
+   prediction, 1-cycle flushes) and `--pipeline-forward` lab sheet 3's
+   (the same with forwarding and load-use detection).** `--predictor NAME`
+   (also `--bp`) and `--hazard stall|forward` select the units, and given
+   alongside `--pipeline` they win over its defaults. *Why:* these are the
+   sheets' commands, and all three sheets' published figures are
+   reproduced exactly. Every configuration reaches the same final state
+   (checked by the test suite), so the choice only changes timing.
+4. **Cycle counts follow the lab sheets where they are specific, and are
+   design choices elsewhere.** The sheets fix the pipeline's timing,
+   forwarding and prediction; the FP unit latencies are not fixed yet.
    Registers, memory, status and output never depend on timing.
 5. **`--max-cycles N` bounds the number of instructions** (default
    1,000,000, as in the handout). In the single-cycle model one instruction
@@ -145,8 +157,12 @@ Each assumption, and why it was made.
     on a simulator built from the handout, so its meaning is kept. `.balign
     n` (n bytes) and `.p2align n` (2^n) are there for the unambiguous forms.
     `.word` and friends are not aligned automatically (RARS aligns them).
-16. **`li` is always `lui` + `addi` (8 bytes)**, as in the handout, so code
-    addresses match its layout. `la` is `auipc` + `addi`; `call` and `tail`
+16. **`li` with a constant that fits in 12 bits is one `addi`**, as in RARS;
+    anything else (and a label) is `lui` + `addi`. *Why:* lab sheet 4's
+    instruction counts need it (`t1_counted_loop.s` retires 37), and the
+    course cross-checks against RARS. The handout always used `lui` +
+    `addi`, so code after a small `li` sits 4 bytes earlier than the
+    handout would put it; register results are the same. `la` is `auipc` + `addi`; `call` and `tail`
     are a single `jal` (the whole memory is in range). Every other
     pseudo-instruction has RARS's size, including `lw rd, address` with a
     12-bit constant address (one instruction off `x0`).
@@ -203,14 +219,17 @@ Each assumption, and why it was made.
     second (the forwarding unit relies on it). The naive unit stalls while
     a producer is in EX, MEM or WB, the lab sheet's "3-latch" rule, so a
     back-to-back dependence costs 3 cycles there.
-29. **Branches and jumps resolve in EX, and a flush costs 1 cycle.** IF
-    fetches from the corrected address in the same cycle EX finds it, as
-    the lab sheet's IF does, so only the instruction in ID is lost. Without
-    a predictor (`static-nt`, the default) IF always fetches `pc + 4`, so
-    every taken branch and every jump flushes. With a predictor, branch and
-    `jal` targets come from the instruction bits at fetch (as if a branch
-    target buffer always hit); `jalr` targets come from a register, so they
-    are predicted as `pc + 4`.
+29. **Branches and jumps resolve in EX, and a redirect costs 2 cycles**
+    (lab sheet 4): the instructions in IF and ID are squashed and IF fetches
+    the right address in the next cycle. `--pipeline` and
+    `--pipeline-forward` keep lab sheets 2 and 3's 1-cycle flush (IF fetches
+    the right address in the same cycle), because their figures need it
+    (`sample1`: 108 = 53 + 40 + 11 + 4); `--mispredict-penalty 1|2` picks
+    either anywhere. Branch and `jal` targets come from the instruction
+    bits at fetch (as if a branch target buffer always hit), so `jal` is
+    free; `jalr` targets come from a register, so they are predicted as
+    `pc + 4`. `static-nt` stands for no prediction hardware at all: IF
+    always fetches `pc + 4`, so every taken branch and every jump redirects.
 30. **Functional units follow Hennessy & Patterson, Appendix C:** integer 1
     cycle; FP add/convert/compare 4 cycles, pipelined; multiply (integer, FP,
     fused) 7 cycles, pipelined; divide and square root (integer and FP) 25
@@ -224,11 +243,15 @@ Each assumption, and why it was made.
     holds everything younger back until it has committed (it may change
     `frm`). `ecall` and `ebreak` do not, as in the lab sheet; an instruction
     that reads `a0` or `fa0`, which an `ecall` may write, waits for it.
-33. **Statistics count committed instructions only.** Stalls, flushes,
+33. **Statistics count committed instructions only.** Stalls, redirects,
     branches, jumps and forwards are added when an instruction commits, so
     instructions fetched behind the exit `ecall` count nothing and `cycles
-    = retired + stalls + flushes + 4` holds exactly for every program that
-    ends normally, in every configuration.
+    = retired + stalls + flushes + 4` (flushes = the penalty x redirects)
+    holds exactly for every program that ends normally, in every
+    configuration. `forwards` counts forwarded operands (lab sheet 3's
+    `fwd_ex + fwd_mem`, whose tables it matches); lab sheet 4 prints a
+    smaller `forwards` figure for `t1` (12 against our 20) and does not
+    require it to match.
 34. **Faults are precise, for any latencies.** A fault becomes visible only
     when the faulting instruction reaches WB; younger instructions are
     discarded and older long-latency ones finish first. Wrong-path
@@ -240,10 +263,15 @@ Each assumption, and why it was made.
     so the state shown is the single-cycle model's at that point. `step`
     counts clock cycles in the pipeline and instructions in the single-cycle
     model.
-36. **Branch predictor tables have 1024 entries**, indexed by pc bits
-    [11:2]. 2-bit counters start weakly not taken; gshare keeps 10 bits of
-    global history, updated when a branch resolves.
-37. **Not modelled:** caches, virtual memory, traps and interrupts (a fault
+36. **Branch predictor tables have 64 entries**, indexed by pc bits [7:2],
+    with no tag, as in lab sheet 4. 1-bit entries start not taken and 2-bit
+    counters weakly not taken (the sheet's reference choice); `btfn`
+    predicts taken only for `target < pc`; gshare keeps 6 bits of global
+    history, updated when a branch resolves.
+37. **Lab sheet 4's programs `t2`-`t4` are reconstructions.** Only `t1` is
+    printed in the sheet; the other three were rebuilt from its description
+    and tables, and reproduce every figure in them (`tests/t*.s`).
+38. **Not modelled:** caches, virtual memory, traps and interrupts (a fault
     stops the machine), compressed and double-precision instructions, and
     self-modifying code (instructions already fetched are not fetched again
     after a store to them; `fence.i` is a no-op).
@@ -255,7 +283,7 @@ Each assumption, and why it was made.
 | Simulator basics | `core/`, `isa/rv32i_base.c`, `assembler/`, `ui/`, `main.c` | [01-simulator-basics.md](01-simulator-basics.md) |
 | Pipeline | `pipeline/pipeline_state.*`, `pipeline/pipeline_stages.c`, `pipeline/pipeline_diagram.c`, `machine.c` | [02-pipeline.md](02-pipeline.md), [labs.md](labs.md) |
 | Hazard detection and forwarding | `pipeline/hazard_interface.h`, `hazard_common.c`, `hazard_naive.c`, `hazard_forwarding.c` | [03-hazards-forwarding.md](03-hazards-forwarding.md) |
-| Branch predictor | `pipeline/branch_predictor_interface.h`, `branch_predictor*.c` | [04-branch-prediction.md](04-branch-prediction.md) |
+| Branch predictor | `pipeline/branch_predictor_interface.h`, `branch_predictor*.c` | [04-branch-prediction.md](04-branch-prediction.md), [labs.md](labs.md) |
 | FP operations unit | `isa/rv32f.c`, `isa/zicsr.c`, `core/csr.c`, `pipeline/functional_units.*` | [05-floating-point.md](05-floating-point.md) |
 | RV32M | `isa/rv32m.c` | [01-simulator-basics.md](01-simulator-basics.md) |
 | Tests | `tests/` | [testing.md](testing.md) |

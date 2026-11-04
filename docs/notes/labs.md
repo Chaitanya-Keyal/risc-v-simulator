@@ -5,8 +5,9 @@
 The course's labs build this simulator one piece at a time on the handout
 `riscv_sim_base`. Simulator lab sheet 2 (week 7) is the pipeline with
 stalling, lab sheet 3 (after the midsem) adds the hazard detection unit,
-forwarding and load-use detection. Both sheets' reference figures are
-reproduced exactly, in the summary line lab sheet 3 asks for:
+forwarding and load-use detection, and lab sheet 4 adds branch prediction.
+All three sheets' reference figures are reproduced exactly. Sheets 2 and 3
+in the summary line lab sheet 3 asks for:
 
 ```
 $ ./rvsim tests/sample1_sum_loop.s --pipeline
@@ -15,9 +16,22 @@ $ ./rvsim tests/sample1_sum_loop.s --pipeline-forward
 pipeline: mode=forward cycles=68 retired=53 stalls=0 flushes=11 CPI=1.283 fwd_ex=13 fwd_mem=11 load_use=0
 ```
 
-The later labs (a branch predictor, an FP unit) are already here as options:
-`--bp NAME` and RV32F with multi-cycle FP units. When their sheets arrive,
-the defaults may need to follow them the way they now follow sheets 2 and 3.
+and sheet 4 in its statistics block (plain `--batch` is now sheet 4's
+pipeline: forwarding and the 2-bit predictor):
+
+```
+$ ./rvsim tests/t1_counted_loop.s --batch
+...
+pipeline        = 5-stage, hazard unit 'forward', predictor '2bit'
+retired         = 37
+cycles          = 45        retired + 4 + 2 x redirects + stalls
+...
+mispredicts     = 2         ... of which the guess was wrong
+```
+
+The last lab (an FP unit) is already here too: RV32F with multi-cycle FP
+units. When its sheet arrives, the defaults may need to follow it the way
+they now follow sheets 2-4.
 
 ## Where the labs are
 
@@ -29,7 +43,7 @@ the defaults may need to follow them the way they now follow sheets 2 and 3.
 | Simulator lab sheet 1 | simulator basics (the handout) | 01-simulator-basics.md |
 | **Simulator lab sheet 2** (W7) | **a five-stage pipeline: naive stalling, branches resolved in EX** | `--pipeline`, 02-pipeline.md, this file |
 | **Simulator lab sheet 3** (post-midsem) | **data hazards: hazard detection unit, forwarding, load-use detection** | `--pipeline-forward`, 03-hazards-forwarding.md, this file |
-| next: branch prediction | a predictor | `--bp static-t, btfn, 1bit, 2bit, gshare`, 04-branch-prediction.md |
+| **Simulator lab sheet 4** | **branch prediction: not-taken, btfn, 1-bit, 2-bit** | `--predictor`, 04-branch-prediction.md, this file |
 | next: FP unit | floating point | RV32F and the FP units, 05-floating-point.md |
 
 The copy of sheet 2 we have mentions Tasks 4 (the hazard check), 5 (flushes)
@@ -54,7 +68,7 @@ with multi-cycle units), so the names differ; the ideas map one to one.
 | `rs1_val`, `rs2_val` | `x.src1`, `x.src2` (in `ExecCtx`, read in ID) |
 | `alu_result`, `store_val`, `wb_val` | `x.result` (the loaded value replaces it in MEM), `x.store_value` |
 | `fault` (`PF_ILLEGAL`, `PF_FETCH`, `PF_MEM`) and `fault_addr` | `PipeSlot.fault` (a `Fault`: status `ILLEGAL_INSTRUCTION` or `MEM_FAULT`, address, message), raised only in WB |
-| `cycles`, `retired`, `stalls`, `flushes` | `cpu->cycle_count`, `cpu->instret`, `stats.stalls[]` (by kind) and `stats.flushes` |
+| `cycles`, `retired`, `stalls`, `flushes` | `cpu->cycle_count`, `cpu->instret`, `stats.stalls[]` (by kind) and `stats.redirects` |
 | `pipeline_init()`, `pipeline_run_batch()` | `pipeline_create()`, `run_batch()` (`ui/cli_display.c`) |
 
 ### Task 1 - control signals
@@ -88,24 +102,26 @@ instruction as `PipeSlot.h`:
 * **Naive 3-latch stalling:** `hazard_naive.c`. ID waits while a producer is
   in EX, MEM or WB; IF is frozen meanwhile (the sheet's "IF was not frozen"
   bug cannot happen: `stage_if` sees IF/ID still occupied).
-* **Branches resolved in EX:** `resolve_control()`. With `--bp static-nt`
-  (the default) nothing is predicted, so every taken branch and every jump
-  flushes the instruction in ID, and IF fetches the target in that same
-  cycle: 1 cycle per flush.
+* **Branches resolved in EX:** `resolve_control()`. `--pipeline` uses the
+  `static-nt` predictor: nothing is predicted, so every taken branch and
+  every jump flushes the instruction in ID, and IF fetches the target in
+  that same cycle: 1 cycle per flush (`--mispredict-penalty 1`; sheet 4's
+  pipeline pays 2, see below).
 * **`ecall` at WB:** younger instructions keep moving behind it, as in the
   sheet (02-pipeline.md, "Serializing instructions").
 
 ### Task 6 - the command line
 
-`./rvsim prog.s --batch` is the single-cycle reference (byte-for-byte the
-handout's output), and `./rvsim prog.s --pipeline` runs the pipeline in batch
-mode, so the sheet's commands work as written.
+`./rvsim prog.s --pipeline` runs this sheet's pipeline in batch mode. The
+sheet's reference run is plain `--batch`, the single-cycle model at the
+time; since lab sheet 4 that is `--batch --single-cycle` (plain `--batch`
+now runs sheet 4's pipeline). The commands below use the new spelling.
 
 ## The sheet's verification, here
 
 ```bash
 # Step 1: the register files must match
-./rvsim tests/sample1_sum_loop.s --batch    > ref.txt
+./rvsim tests/sample1_sum_loop.s --batch --single-cycle > ref.txt
 ./rvsim tests/sample1_sum_loop.s --pipeline > pipe.txt
 diff <(grep '^x' ref.txt) <(grep '^x' pipe.txt) && echo MATCH
 
@@ -126,7 +142,7 @@ diff <(grep '^x' ref.txt) <(grep '^x' pipe.txt) && echo MATCH
 
 The first two rows are the sheet's table, exactly. `tests/check_cli.py`
 (in `make check`) runs these commands and requires these numbers;
-`tests/run_tests.py` does step 1 for every program under 14 pipeline
+`tests/run_tests.py` does step 1 for every program under 18 pipeline
 configurations, and checks the sheet's identity `cycles = retired + stalls +
 flushes + 4` for each of them.
 
@@ -146,17 +162,17 @@ every program (the words after the exit `ecall` are usually illegal).
 ### The appendix: single-cycle against pipelined
 
 ```bash
-./rvsim tests/sample1_sum_loop.s --batch --stats   # 53 instructions, 53 cycles, CPI 1.000
-./rvsim tests/sample1_sum_loop.s --pipeline        # 53 instructions, 108 cycles, CPI 2.038
-./rvsim tests/sample1_sum_loop.s --pipeline --hazard forwarding --bp 2bit   # 58 cycles, CPI 1.094
+./rvsim tests/sample1_sum_loop.s --batch --single-cycle --stats  # 53 instructions, 53 cycles, CPI 1.000
+./rvsim tests/sample1_sum_loop.s --pipeline   # 53 instructions, 108 cycles, CPI 2.038
+./rvsim tests/sample1_sum_loop.s --batch      # lab sheet 4's pipeline: 59 cycles, CPI 1.113
 ```
 
 In cycles the pipeline looks worse (108 against 53, 104% more), but its
 clock is about five times faster, since each cycle does one stage instead
 of a whole instruction. The sheet's appendix makes that comparison with a
 non-pipelined machine taking 5 cycles per instruction: 5 instructions take
-25 cycles there and 9 in an ideal pipeline (64% fewer). Forwarding and a
-predictor (the next labs) bring `sample1` down to 58 cycles, CPI 1.09.
+25 cycles there and 9 in an ideal pipeline (64% fewer). Forwarding and the
+2-bit predictor (the next labs) bring `sample1` down to 59 cycles, CPI 1.11.
 
 ## Simulator lab sheet 3, task by task
 
@@ -176,7 +192,7 @@ prints at the end.
 | Task 2, `forward_operands()`: EX/MEM wins over MEM/WB | `forwarding_forward()` in `hazard_forwarding.c`, applied by `forward()` in `stage_ex()` |
 | The four places that must use forwarded values: ALU operands, store data, branch comparison, `jalr` target | all four read `x.src1`/`x.src2` after `forward()` has replaced them, so none can be missed: the store value, the comparison and the `jalr` target are computed by the instruction's `compute` from the same operands |
 | Task 3, load-use: a load in ID/EX and a consumer in ID | `forwarding_check()`: a producer in EX/MEM (our `next.ex_mem`, the instruction finishing EX this cycle) that is a load gives `STALL_LOAD_USE` |
-| Task 4 counters `stalls`, `load_use_stalls`, `fwd_ex`, `fwd_mem`, `retired`, `flushes` | `stats.stalls[]` (by kind), `stats.fwd_ex`, `stats.fwd_mem`, `cpu->instret`, `stats.flushes`, counted when an instruction commits |
+| Task 4 counters `stalls`, `load_use_stalls`, `fwd_ex`, `fwd_mem`, `retired`, `flushes` | `stats.stalls[]` (by kind), `stats.fwd_ex`, `stats.fwd_mem`, `cpu->instret`, `stats.redirects` (flushes = redirects x the mispredict penalty), counted when an instruction commits |
 | `int forwarding;` and `--pipeline-forward` | `--pipeline-forward` selects the forwarding `HazardDetector` (`main.c`) |
 
 Distance 3 needs neither a stall nor a forwarding path with forwarding: WB
@@ -188,7 +204,7 @@ stall for it, because the 3-latch check includes MEM/WB.
 
 ```bash
 for f in tests/*.s; do
-  ./rvsim $f --batch            > ref.txt
+  ./rvsim $f --batch --single-cycle > ref.txt
   ./rvsim $f --pipeline         > stall.txt
   ./rvsim $f --pipeline-forward > fwd.txt
   diff <(grep '^x' ref.txt) <(grep '^x' stall.txt) &&
@@ -246,7 +262,145 @@ task 3 checkpoint (36 cycles), and 37 would break the identity (29 + 2 + 1 +
 what is matched. The sheet also mentions a twelve-program suite (H1-H12)
 handed out with it, which we do not have.
 
-## Differences from the sheet, and why
+## Simulator lab sheet 4, task by task
+
+Sheet 4 keeps the pipeline and the hazard unit and adds a direction
+predictor: `predict(pc, target)` in IF for every conditional branch,
+`update(pc, target, taken)` in EX. IF pre-decodes each fetched word, which
+stands for a branch target buffer that always hits, so a correctly
+predicted taken branch and every `jal` cost nothing. A wrong guess is found
+in EX and costs **2 cycles** (the instructions in IF and ID are squashed);
+`jalr` is never predicted (no return-address stack), so it costs 2 cycles
+every time.
+
+| Sheet | Here |
+|-------|------|
+| `branch_predictor.h`: `BPState` (64-entry table), `bp_index(pc)` = pc[7:2], `BranchPredictor {name, description, reset, predict, update}` | `branch_predictor_interface.h`: `BranchPredictor {name, predict, update, destroy, state, sequential}`; `BP_INDEX(pc)` = pc[7:2], `BP_ENTRIES` = 64. Each predictor owns its table (`state`), so two can coexist; `create` is the sheet's `reset` |
+| `branch_predictor.c`: the table of predictors, `bp_find()` | `branch_predictor.c`: `predictors[]`, `branch_predictor_create()` |
+| Task 1, `bp_static.c`: `not-taken`, `btfn` (`target < pc`) | `branch_predictor_static.c`: `not-taken`, `btfn`, plus `static-nt` (no BTB at all: sheets 2 and 3) and `static-t` |
+| Task 2, the 1-bit table, starting not taken | `branch_predictor_1bit.c` |
+| Task 3, 2-bit saturating counters, starting at 1 (weakly not taken) | `branch_predictor_2bit.c` (we keep the sheet's choice: see "starting value" below) |
+| `pipeline.c`: pre-decode in IF, the guess travels as `pred_next`, `update` and the flush in EX | `predict_next()` in `stage_if()` sets `PipeSlot.predicted_next`; `resolve_control()` in `stage_ex()` updates and redirects; the 2-cycle squash is in `stage_if()` (`late_redirect`) |
+| `--predictor not-taken\|btfn\|1bit\|2bit` (default `2bit`), `--hazard stall` | the same options (`main.c`); `forward` is the default hazard unit |
+| Task 4, the statistics block | `pipeline_print_stats()`: the sheet's block, with a `cycles` line added, then our details and sheet 3's summary line |
+
+`predict` cannot change anything: it gets the predictor but only reads its
+table, and only `update` (in EX, where `taken` is known) writes it. A branch
+squashed before EX never trains the table.
+
+### The sheet's verification, here
+
+```bash
+# Step 1: every predictor leaves the oracle's registers
+for f in tests/*.s; do
+  ./rvsim $f --batch --single-cycle > ref.txt
+  for p in not-taken btfn 1bit 2bit; do
+    ./rvsim $f --batch --predictor $p > got.txt
+    diff <(grep '^x' ref.txt) <(grep '^x' got.txt) >/dev/null || echo "$f $p MISMATCH"
+  done
+done
+# Step 2: the numbers
+./rvsim tests/t1_counted_loop.s --batch --predictor btfn | sed -n '/^pipeline /,$p'
+# the trace of section 4 (cycles 7-8: a mispredict; 11-13: a correct guess)
+./rvsim tests/t1_counted_loop.s --batch --trace --predictor 2bit
+```
+
+The sheet's `make test` is `make check` here (our `make test` is still the
+handout's smoke test). `tests/check_cli.py` requires every number below.
+
+`t1_counted_loop.s` is the sheet's program. The other three were not handed
+out with the sheet we have, so they are rebuilt from its description and
+tables (`t2`: an inner loop of 3 run 4 times; `t3`: a forward branch that
+alternates T N T N, with a `j` on the not-taken side; `t4`: a recursive sum
+and a small function, 18 returns). Every figure of the sheet's two tables
+comes out exactly:
+
+| Program | Instrs | Lab 2 | not-taken | btfn | 1bit | 2bit | single-cycle |
+|---|---|---|---|---|---|---|---|
+| `t1_counted_loop.s` | 37 | 59 | 59 | **43** | 45 | 45 | 37 |
+| `t2_nested_loops.s` | 52 | 78 | 78 | **66** | 76 | 70 | 52 |
+| `t3_alternating.s` | 50 | 84 | 76 | **64** | 74 | 74 | 50 |
+| `t4_calls.s` | 219 | 344 | 278 | 278 | 280 | 278 | 219 |
+| total cycles | 358 | 565 | 491 | **451** | 475 | 467 | 358 |
+| CPI | 1.000 | 1.578 | 1.372 | **1.260** | 1.327 | 1.305 | 1.000 |
+
+| Program | Branches | not-taken | btfn | 1bit | 2bit | jal | jalr |
+|---|---|---|---|---|---|---|---|
+| `t1_counted_loop.s` | 10 | 9 | **1** | 2 | 2 | 0 | 0 |
+| `t2_nested_loops.s` | 16 | 11 | **5** | 10 | 7 | 0 | 0 |
+| `t3_alternating.s` | 16 | 11 | **5** | 10 | 10 | 4 | 0 |
+| `t4_calls.s` | 20 | 2 | 2 | 3 | **2** | 33 | 18 |
+| total | 62 | 33 | **13** | 25 | 21 | 37 | 18 |
+| accuracy | | 46.8% | **79.0%** | 59.7% | 66.1% | | |
+
+"Lab 2" is `--batch --predictor static-nt`: the same forwarding pipeline
+with no prediction hardware, where every `jal` is also fixed in EX for 2
+cycles. Every run satisfies both of the sheet's identities:
+
+```
+cycles    = retired + 4 + 2 x redirects + stalls
+redirects = mispredicts + jalr        (static-nt: + jal)
+```
+
+### Where the cycles go (the report the sheet asks for)
+
+Control loses 2 x redirects cycles; 2 x jalr of it is out of any direction
+predictor's reach, and 2 x mispredicts is what a predictor can attack. The
+floor is one miss per branch outcome no history can foresee.
+
+| Program | Floor | not-taken | btfn | 1bit | 2bit |
+|---|---|---|---|---|---|
+| `t1` | 1 (the exit) | 9: guesses N, wrong on every taken | 1: at the floor | 2: one warm-up miss on the first iteration, then the exit | 2: the same warm-up miss, then the exit |
+| `t2` | 5 (4 inner exits, 1 outer exit) | 11: wrong on all 8 inner and 3 outer takens | 5: at the floor | 10: misses every exit and every re-entry of the inner loop (8), plus the outer loop's warm-up and exit | 7: hysteresis keeps re-entries right; 2 warm-up misses on top of the 5 exits |
+| `t3` | 1 + the alternating branch (4 if it is not learnt) | 11: the 4 alternating takens and 7 loop takens | 5: the 4 alternating takens (forward: guessed N) and the loop exit | 10: wrong on all 8 alternations, plus loop warm-up and exit | 10: the counter bounces between 1 and 2, so all 8 alternations miss, plus loop warm-up and exit |
+| `t4` | 2 (the two forward branches taken once) | 2: at the floor | 2: at the floor | 3: `pick`'s branch goes N T N, and one bit misses both changes | 2: the counter only reaches 1 again, so the second N is right |
+
+`t4` pays 36 of its 40 control cycles for its 18 returns, whatever the
+predictor: only a return-address stack would help. And `jal` is free: on
+`t4` that alone takes `not-taken` from 344 (Lab 2) to 278 cycles before any
+prediction (2 x 33 = 66).
+
+The three results the sheet asks about:
+* **`t4` drops from 344 to 278 with `not-taken`:** the IF pre-decode makes
+  the 33 `jal` free (66 cycles); the direction guess is the same as Lab 2's.
+* **`btfn` wins overall** on these short programs: each dynamic predictor
+  pays a warm-up miss per branch, and the programs are too short to earn it
+  back. "Dynamic" is not the same as "better".
+* **`2bit` beats `1bit` on `t2` (7 vs 10)** thanks to hysteresis on loop
+  re-entry, and **ties on `t3` (10 vs 10)**: neither can represent an
+  alternating pattern. That needs correlating history (other branches'
+  outcomes), which is what `--predictor gshare` adds (global history XOR pc).
+
+### Design decisions the sheet asks to defend
+
+* **The 2-bit counters start at 1 (weakly not taken)**, as in the sheet's
+  reference: a branch never seen is predicted not taken, which costs one
+  extra miss on the first execution of every loop, but never sends fetch
+  down a taken path on a guess. Starting at 2 would save `t1`'s warm-up miss
+  (1 instead of 2) but make every first-time forward branch (`t3`, `t4`)
+  miss instead. The 1-bit table starts at not taken for the same reason.
+* **Aliasing:** 64 entries indexed by pc[7:2] means branches 256 bytes apart
+  share an entry, with no tag, so one branch silently trains another.
+  None of the four programs is long enough to alias (`t4`, the largest,
+  spans 180 bytes), so this can only be reasoned about here.
+* **Saturate, don't wrap:** the counter stops at 0 and 3; a wrapping
+  counter would mispredict a perfectly regular loop every fourth iteration.
+* **Threshold = the high bit:** `>= 2` predicts taken, so the top bit is the
+  prediction and the bottom bit the confidence.
+
+### Sheet 4 against sheets 2 and 3
+
+Sheets 2 and 3 count 1 cycle per flush (their figures need it: `sample1`
+has 11 flushes and 108 = 53 + 40 + 11 + 4), while sheet 4 counts 2 per
+redirect and calls its "Lab 2" column the previous pipeline. Both are
+kept: `--pipeline` and `--pipeline-forward` redirect IF in the same cycle
+(`--mispredict-penalty 1`), and everything else (plain `--batch`, any
+`--predictor`) uses sheet 4's 2-cycle redirect. Sheet 4's `forwards` figure
+(12 on `t1`) counts something narrower than our forwarded operands (20 on
+`t1`, sheet 3's definition, which matched sheet 3's tables); the sheet does
+not require it to match.
+
+## Differences from the sheets, and why
 
 * **The final `pc`.** The sheet's IF uses `cpu->pc` as its fetch pc, so its
   pipeline ends with `pc` a few instructions ahead. Here `pc` is the next
@@ -256,7 +410,7 @@ handed out with it, which we do not have.
   `pipeline_state.h` and `pipeline.c`, and no changes outside `pipeline/`,
   `main.c` and the Makefile. This project is the finished simulator, so it extends `core/`,
   `isa/`, `assembler/` and `ui/` as well, while keeping the handout's
-  single-cycle output byte for byte.
+  output format (`--batch --single-cycle`).
 * **Wider instruction set.** The sheets need RV32I only; this pipeline runs
   RV32M, RV32F and the CSR instructions too, so its hazard unit also knows
   FP registers, multi-cycle units (structural and WAW hazards) and CSR

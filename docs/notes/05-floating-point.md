@@ -210,12 +210,14 @@ What this adds to the pipeline (details in 02-pipeline.md and
   older FP instruction to finish, so a flag read sees all of them, and a new
   rounding mode applies exactly from the next instruction on.
 
-From `docs/examples/waw_structural.s` (`--trace`):
+From `docs/examples/waw_structural.s` (`--batch --trace`; 0x10 is the first
+`fdiv.s`, 0x14 the `fadd.s`, 0x18 the second `fdiv.s`, 0x1c and 0x20 the
+`fmul.s`):
 
 ```
-[    12] IF 0020 fdiv.s   (stall)  ID 001c fadd.s   (stall: waw)  EX 0018 fdiv.s ...  units: fdiv.s
-[    34] IF 0024 fmul.s   (stall)  ID 0020 fdiv.s   (stall: structural)  EX 001c fadd.s ...  units: fdiv.s, fadd.s
-[    39] IF 0030 addi      ID 002c lui       EX 0028 fmul.s ...  units: fdiv.s, fmul.s, fmul.s
+[cycle 10] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB ----------   IF stall, ID stall: waw   units: fdiv.s
+[cycle 32] IF 0x0000001c | ID 0x00000018 | EX 0x00000014 | MEM ---------- | WB ----------   IF stall, ID stall: structural   units: fdiv.s, fadd.s
+[cycle 37] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM ---------- | WB 0x00000014   units: fdiv.s, fmul.s, fmul.s
 ```
 
 `--latency fpadd=2,mul=3,div=10` (1-32 each) changes the units; the test
@@ -225,11 +227,11 @@ suite also runs every program with `fpadd=1,mul=1,div=1` and
 ## Demo
 
 ```bash
-./rvsim tests/programs/fp/special_values.s --batch | sed -n '/fp registers/,$p'
-./rvsim tests/programs/fp/rounding_static.s --batch | tail -4
+./rvsim tests/programs/fp/special_values.s --batch --single-cycle | sed -n '/fp registers/,$p'
+./rvsim tests/programs/fp/rounding_static.s --batch --single-cycle | tail -4
 ./rvsim tests/programs/syscalls/print_float.s --batch | head -12   # RARS-style printing
-./rvsim docs/examples/waw_structural.s --pipeline --hazard forwarding --bp 2bit --diagram   # the FP units at work
-./rvsim tests/programs/hazards/long_latency.s --pipeline --hazard forwarding --latency div=5 | grep CPI
+./rvsim docs/examples/waw_structural.s --batch --diagram          # the FP units at work
+./rvsim tests/programs/hazards/long_latency.s --batch --latency div=5 | grep CPI   # 2.452, 7.143 with div 25
 ```
 
 ## Likely viva questions

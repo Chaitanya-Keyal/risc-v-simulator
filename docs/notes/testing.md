@@ -4,23 +4,23 @@
 
 Four layers. **147 hand-written programs** in `tests/programs/` each state
 their expected final state in comments; `run_tests.py` runs each one (plus the
-two handout samples and the five examples in `docs/examples/`) under 15
-configurations and requires every run to match the expectations *and* every
-other run. **`check_repl.py`** and **`check_cli.py`** cover what a batch run
+eight handout samples and lab sheet programs directly in `tests/` and the
+five examples in `docs/examples/`) under 19 configurations and requires every
+run to match the expectations *and* every other run. **`check_repl.py`** and **`check_cli.py`** cover what a batch run
 cannot: debugger breakpoints and command-line details. **`check_rars.py`** checks those
 expectations against RARS, an independent simulator, wherever RARS follows
 the RISC-V spec. **`fuzz.py`** generates random programs and compares RARS
-with all 13 model/predictor configurations. Since the pipeline must end in
+with the same 19 configurations. Since the pipeline must end in
 exactly the single-cycle model's state, any hazard, forwarding or prediction
 bug shows up as a difference.
 
 | Command | What | Time |
 |---------|------|------|
-| `make check` | all 156 programs (the handout samples and lab sheet programs in tests/, tests/programs, docs/examples) x 15 configurations, then `check_repl.py` and `check_cli.py` | about 3 s |
+| `make check` | all 160 programs (the handout samples and lab sheet programs in tests/, tests/programs, docs/examples) x 19 configurations, then `check_repl.py` and `check_cli.py`; lab sheet 4's `make test` | about 3 s |
 | `python3 tests/run_tests.py -k fp --quick -v` | a subset, 3 configurations | seconds |
 | `python3 tests/check_rars.py` | every `@rars yes` program against RARS | about 10 s |
 | `make fuzz` | 200 random programs against RARS and all configurations | about 2 min |
-| `make test` | the handout's smoke test: run the two samples | instant |
+| `make test` | the handout's smoke test: `--batch` on every `tests/*.s` | instant |
 
 ## Annotations
 
@@ -68,26 +68,29 @@ models.
 
 ## `run_tests.py`
 
-For each program, 15 runs:
+For each program, 19 runs:
 
 | Name | Options |
 |------|---------|
 | `single` | `--model single` |
-| `pipe/naive/<bp>`, `pipe/forwarding/<bp>` | both hazard units x `static-nt`, `static-t`, `btfn`, `1bit`, `2bit`, `gshare` |
-| `pipe/fast-units` | forwarding, `2bit`, `--latency fpadd=1,mul=1,div=1` |
-| `pipe/odd-units` | forwarding, `2bit`, `--latency fpadd=2,mul=3,div=5` |
+| `pipe/stall/<bp>`, `pipe/forward/<bp>` | both hazard units x `not-taken`, `btfn`, `1bit`, `2bit`, `static-nt`, `static-t`, `gshare` (2-cycle mispredicts) |
+| `pipe/fast-units` | `forward`, `2bit`, `--latency fpadd=1,mul=1,div=1` |
+| `pipe/odd-units` | `forward`, `2bit`, `--latency fpadd=2,mul=3,div=5` |
+| `pipe/stall/static-nt/1` | lab sheet 2's pipeline: `stall`, `static-nt`, `--mispredict-penalty 1` |
+| `pipe/forward/gshare/1` | `forward`, `gshare`, `--mispredict-penalty 1` |
 
 Each run is parsed from the batch output (`parse_output()`: program output,
-registers, FP registers, `fcsr`, `pc`, status and fault message, `instructions
-retired`, memory dumps) and then:
+registers, FP registers, `fcsr`, `pc`, status and fault message, `retired`,
+memory dumps) and then:
 
 1. checked against the annotations (`check_expectations()`);
 2. compared with the first run on everything in `RunResult.state()`. All
    integer and FP registers (except `@varies`), `fcsr`, `pc`, status, fault
    message, output, retired-instruction count and dumped memory must be
    identical. Cycle counts are not compared;
-3. for a pipeline run that ends normally, checked against the lab sheet's
-   identity `cycles = retired + stalls + flushes + 4`
+3. for a pipeline run that ends normally, checked against the lab sheets'
+   identity `cycles = retired + stalls + flushes + 4`, where `flushes` is
+   the cycles lost to redirects, 2 or 1 per redirect
    (`check_cycle_identity()`).
 
 The odd latencies matter: they change which instructions overlap, so a
@@ -102,7 +105,8 @@ a crash, a hang or a successful assembly fails it.
 
 ## `check_repl.py` and `check_cli.py`
 
-`check_repl.py` pipes debugger commands into every pipeline configuration:
+`check_repl.py` pipes debugger commands into each of the 18 pipeline
+configurations:
 breakpoints, then `run`, `regs`, `fregs`, `stats` and `mem` until the program
 ends, and requires the output of every command to equal the single-cycle
 model's (cycle counts aside). Its programs are the scenarios in `tests/repl/`
@@ -110,14 +114,19 @@ model's (cycle counts aside). Its programs are the scenarios in `tests/repl/`
 units, a loop hitting its breakpoint again and again, `step` before `run`) and
 a breakpoint at every instruction of several test programs.
 
-`check_cli.py` runs the lab sheets' commands: plain `--batch` must be the
-single-cycle model, `--pipeline` and `--pipeline-forward` must run to the end
-without input and match its register lines, and the summary line of
-`micro.s`, `sample1`, `sample2`, `sample4` and the ideal-pipeline example
-must be exactly the sheets' reference figures, in both modes. It also checks
-the single-cycle CPI (cycles / instructions, also after a fault), any number
-of `--dump-mem` ranges, and that an unknown `--hazard` or `--bp` name is a
-usage error.
+`check_cli.py` runs the lab sheets' commands (5 checks). Lab sheets 2 and 3:
+`--batch --single-cycle` is the reference, `--pipeline` and
+`--pipeline-forward` must run to the end without input and match its
+register lines, and the summary line of `micro.s`, `sample1`, `sample2`,
+`sample4` and the ideal-pipeline example must be exactly the sheets'
+reference figures, in both modes. Lab sheet 4 (`check_lab_sheet_4`): plain
+`--batch` must be the `forward`/`2bit` pipeline, and for `t1_counted_loop.s`
+.. `t4_calls.s` every one of `not-taken`, `btfn`, `1bit`, `2bit` must leave
+the oracle's registers and give the sheet's cycles, branches, mispredicts,
+`jal`, `jalr` and redirects (and `static-nt` lab sheet 2's column of
+cycles). It also checks the CPI in both models (cycles / instructions, also
+after a fault), any number of `--dump-mem` ranges, and that an unknown
+`--hazard` or `--predictor` name is a usage error.
 
 ```
 $ python3 tests/run_tests.py -k branches --quick -v
@@ -154,8 +163,7 @@ exactly. The generator writes:
 * an epilogue that reads `fcsr`, folds the buffer into a checksum register
   and exits.
 
-It runs RARS and all 13 configurations (single plus 2 hazard units x 6
-predictors), then compares:
+It runs RARS and all 19 of `run_tests.py`'s configurations, then compares:
 
 * RARS vs each configuration: integer registers except the layout-dependent
   ones (`ra`, `sp`, `gp`, `tp`, the buffer pointer), all FP registers, `fcsr`,
@@ -169,7 +177,7 @@ those limits and adds calls, the stack and misaligned accesses.
 
 ```
 $ python3 tests/fuzz.py --count 8 --seed 7
-fuzz: 8 programs x 13 configs vs RARS + single-cycle, seed 7 (indices 0-7): 0 failing, 4.0s
+fuzz: 8 programs x 19 configs vs RARS + single-cycle, seed 7 (indices 0-7): 0 failing, 1.6s
 ```
 
 | Option | Meaning |
@@ -177,7 +185,7 @@ fuzz: 8 programs x 13 configs vs RARS + single-cycle, seed 7 (indices 0-7): 0 fa
 | `--count N`, `--seed S`, `--start I` | which programs (default 50, random seed) |
 | `--emit` | print the program for `--seed`/`--start` and stop |
 | `--no-rars` | compare the configurations only, with the wider generator |
-| `--configs quick` | only `single`, forwarding/2bit and naive/static-nt |
+| `--configs quick` | `run_tests.py`'s quick three: `single`, `forward`/`2bit` and `stall`/`static-nt` with penalty 1 |
 | `--keep DIR` | where failing programs and diffs go (default `tests/fuzz_failures/`) |
 | `--strict` | count differences only in the OF/UF flags (known RARS quirks) as failures |
 
@@ -194,7 +202,7 @@ fuzz: 8 programs x 13 configs vs RARS + single-cycle, seed 7 (indices 0-7): 0 fa
 ## Likely viva questions
 
 * **How do you know the pipeline is correct?** It must reach the single-cycle
-  model's exact final state on every program, under 14 pipeline
+  model's exact final state on every program, under 18 pipeline
   configurations, including odd latencies, plus thousands of random
   programs. The single-cycle model is itself checked against RARS.
 * **Why compare against RARS at all?** Two simulators that share code could
@@ -206,7 +214,7 @@ fuzz: 8 programs x 13 configs vs RARS + single-cycle, seed 7 (indices 0-7): 0 fa
 * **What is `@varies` for?** `rdcycle` reads the cycle counter, which differs
   between models by design.
 * **How do you know the pipeline's counters are right?** They reproduce
-  the lab sheet's figures exactly, and every program under every pipeline
+  lab sheets 2-4's figures exactly, and every program under every pipeline
   configuration satisfies `cycles = retired + stalls + flushes + 4`, which
   breaks as soon as one counter is incremented in the wrong place.
 * **How do you test the debugger?** `check_repl.py` drives it like a user
