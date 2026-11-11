@@ -31,6 +31,7 @@ void fault_fetch(Fault* f, uint32_t pc);
 void fault_illegal(Fault* f, uint32_t raw, uint32_t pc);
 void fault_rounding_mode(Fault* f, uint32_t raw, uint32_t pc);
 void fault_memory(Fault* f, const char* mnemonic, uint32_t addr);
+void fault_csr(Fault* f, uint32_t csr, uint32_t raw, uint32_t pc);
 void fault_apply(CPUState* cpu, const Fault* f);
 
 /* Value of operand register `idx` in register file `cls`. */
@@ -53,8 +54,14 @@ ExecCtx exec_begin(const DecodedInstr* d, uint32_t pc, uint32_t rm);
 MemStatus exec_memory_access(Memory* mem, const InstructionHandler* h,
                              ExecCtx* x);
 
-/* Retires a compute-style instruction: writes rd, accrues FP flags and
- * counts it. */
+/* Runs a compute- or csr-style instruction's EX work on operands already
+ * in x: compute() and its FP flags (sticky, ORed into fcsr now, as lab
+ * sheet 5's EX stage does), or the CSR access. Returns false if a CSR
+ * access was illegal (fault filled in). */
+bool exec_execute(CPUState* cpu, const InstructionHandler* h,
+                  const DecodedInstr* d, ExecCtx* x, Fault* fault);
+
+/* Retires a compute- or csr-style instruction: writes rd and counts it. */
 void exec_commit(CPUState* cpu, const InstructionHandler* h,
                  const DecodedInstr* d, const ExecCtx* x);
 

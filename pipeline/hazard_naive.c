@@ -16,7 +16,7 @@
 static StallKind naive_check(const Pipeline* p, const PipeSlot* id) {
     StallKind common = hazard_check_common(p, id);
     if (common != STALL_NONE) return common;
-    if (!slot_ok(id) || !id->h->compute) return STALL_NONE;
+    if (!slot_ok(id) || isa_is_serializing(id->h)) return STALL_NONE;
 
     const InstructionHandler* h = id->h;
     const RegClass cls[3] = {h->rs1_class, h->rs2_class, h->rs3_class};

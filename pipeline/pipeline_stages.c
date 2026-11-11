@@ -69,6 +69,28 @@ static void count_commit(Pipeline* p, const PipeSlot* s) {
     p->stats.fwd_mem += s->fwd_mem;
 }
 
+/* fcsr changes in EX, in program order (flags accrue there, CSR
+ * instructions read and write it there). When an instruction faults, those
+ * younger than it that already ran EX must leave no trace: restoring the
+ * fcsr the oldest of them found undoes all of them, and keeps what every
+ * older instruction did. */
+static void rollback_fcsr(Pipeline* p, CPUState* cpu, uint64_t seq) {
+    const PipeSlot* oldest = NULL;
+    const PipeSlot* candidates[MAX_FU_SLOTS + 2];
+    int n = 0;
+    candidates[n++] = &p->cur.ex_mem;
+    if (p->draining) candidates[n++] = &p->halting;
+    for (int i = 0; i < p->nfu; i++) candidates[n++] = &p->fu[i];
+    for (int i = 0; i < n; i++) {
+        const PipeSlot* c = candidates[i];
+        if (c->valid && c->executed && c->seq > seq &&
+            (!oldest || c->seq < oldest->seq)) {
+            oldest = c;
+        }
+    }
+    if (oldest) cpu->fcsr = oldest->fcsr_before;
+}
+
 static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
     PipeSlot* s = &p->cur.mem_wb;
     set_view(p, ST_WB, s, NULL);
@@ -79,6 +101,7 @@ static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
          * known to be on the correct path. Everything younger is thrown
          * away; anything older still in a functional unit may finish. */
         if (!p->draining || s->seq < p->halting.seq) {
+            rollback_fcsr(p, cpu, s->seq);
             p->draining = true;
             p->halting = *s;
             squash_younger(p, s->seq);
@@ -90,12 +113,12 @@ static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
 
     count_commit(p, s);
     if (isa_is_serializing(s->h)) {
-        /* ecall / ebreak / CSR access: every older instruction has
-         * committed (see hazard_common.c), so the handler sees exactly the
-         * state the single-cycle model would show it. A younger one may be
-         * in flight behind an ecall, but none has read a0 or fa0, and none
-         * has touched memory (MEM runs after WB). No handler changes the
-         * next pc, so the redirect below never happens behind an ecall. */
+        /* ecall / ebreak: every older instruction has committed (see
+         * hazard_common.c), so the handler sees exactly the state the
+         * single-cycle model would show it. A younger one may be in flight
+         * behind it, but none has read a0 or fa0, and none has touched
+         * memory (MEM runs after WB). No handler changes the next pc, so the
+         * redirect below never happens behind an ecall. */
         cpu->pc = s->pc;
         exec_commit_serializing(cpu, mem, s->h, &s->d);
         if (cpu->status != CPU_RUNNING) return; /* exit, ebreak or fault */
@@ -180,17 +203,35 @@ static PipeSlot* redirecting_slot(Pipeline* p) {
     return NULL;
 }
 
-static void stage_ex(Pipeline* p) {
+/* Instructions older than `seq` that have not committed yet */
+static uint64_t older_in_flight(const Pipeline* p, uint64_t seq) {
+    uint64_t n = 0;
+    if (slot_ok(&p->next.mem_wb) && p->next.mem_wb.seq < seq) n++;
+    if (slot_ok(&p->next.ex_mem) && p->next.ex_mem.seq < seq) n++;
+    for (int i = 0; i < p->nfu; i++) {
+        if (slot_ok(&p->fu[i]) && p->fu[i].seq < seq) n++;
+    }
+    return n;
+}
+
+static void stage_ex(Pipeline* p, CPUState* cpu) {
     PipeSlot* s = &p->cur.id_ex;
     set_view(p, ST_EX, s, NULL);
     if (s->valid) {
         PipeSlot e = *s;
-        if (slot_ok(&e) && e.h->compute) {
+        if (slot_ok(&e) && !isa_is_serializing(e.h)) {
             e.x.src1 = forward(p, &e, e.h->rs1_class, e.d.rs1, e.x.src1);
             e.x.src2 = forward(p, &e, e.h->rs2_class, e.d.rs2, e.x.src2);
             e.x.src3 = forward(p, &e, e.h->rs3_class, e.d.rs3, e.x.src3);
-            e.h->compute(&e.x);
-            if (e.h->ctrl != CTRL_NONE) resolve_control(p, &e);
+            e.executed = true;
+            e.fcsr_before = cpu->fcsr;
+            /* instret, as a CSR read here sees it: everything older,
+             * committed or not (the single-cycle model's count) */
+            uint64_t committed = cpu->instret;
+            cpu->instret += older_in_flight(p, e.seq);
+            bool ok = exec_execute(cpu, e.h, &e.d, &e.x, &e.fault);
+            cpu->instret = committed;
+            if (ok && e.h->ctrl != CTRL_NONE) resolve_control(p, &e);
         }
         /* the result is known now, but released only after `latency`
          * cycles: that is what makes a functional unit multi-cycle */
@@ -254,13 +295,15 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
 
     PipeSlot out = *s;
     /* The dynamic rounding mode is read at issue: frm only changes in a
-     * CSR instruction, and nothing issues while one is in flight. */
+     * CSR instruction, which runs in EX, and an older one has always been
+     * through EX by now (EX runs before ID within a cycle). */
     if (slot_ok(&out) && out.h->has_rm &&
         !exec_rounding_mode(cpu, out.h, &out.d, &out.x.rm)) {
         fault_rounding_mode(&out.fault, out.raw, out.pc);
     }
-    out.latency =
-        slot_ok(&out) && out.h->compute ? p->units[out.h->unit].latency : 1;
+    out.latency = slot_ok(&out) && !isa_is_serializing(out.h)
+                      ? p->units[out.h->unit].latency
+                      : 1;
 
     StallKind why = p->hazard->check(p, &out);
     if (why != STALL_NONE) {
@@ -271,7 +314,7 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
         p->next.if_id = *s; /* stay in ID; IF stalls too */
         return;
     }
-    if (slot_ok(&out) && out.h->compute) {
+    if (slot_ok(&out) && !isa_is_serializing(out.h)) {
         exec_read_operands(cpu, out.h, &out.d, &out.x);
     }
     memcpy(out.stalls, p->pending_stalls, sizeof(out.stalls));
@@ -422,7 +465,7 @@ CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem) {
         return cpu->status;
     }
     stage_mem(p, mem);
-    stage_ex(p);
+    stage_ex(p, cpu);
     stage_id(p, cpu);
     stage_if(p, mem);
     record_views(p);

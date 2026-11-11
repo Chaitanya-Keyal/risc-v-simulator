@@ -36,14 +36,15 @@ CPUStatus execute_cycle(CPUState* cpu, Memory* mem) {
     cpu->next_pc = cpu->pc + 4;
 
     if (isa_is_serializing(h)) {
-        /* ecall, CSR accesses: the handler does all the work itself */
+        /* ecall, ebreak: the handler does all the work itself */
         exec_commit_serializing(cpu, mem, h, &instr);
     } else {
         /* 3. Execute, 4. memory access, 5. write back */
         ExecCtx x = exec_begin(&instr, cpu->pc, rm);
         exec_read_operands(cpu, h, &instr, &x);
-        h->compute(&x);
-        if (exec_memory_access(mem, h, &x) != MEM_OK) {
+        if (!exec_execute(cpu, h, &instr, &x, &fault)) {
+            fault_apply(cpu, &fault);
+        } else if (exec_memory_access(mem, h, &x) != MEM_OK) {
             fault_memory(&fault, h->mnemonic, x.addr);
             fault_apply(cpu, &fault);
         } else {

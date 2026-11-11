@@ -916,7 +916,7 @@ XREG = re.compile(r"x(\d+)\s*/\S+?\s*=0x([0-9a-f]{8})")
 FREG = re.compile(r"f(\d+)\s*/\S+?\s*=0x([0-9a-f]{8})")
 PC_LINE = re.compile(r"^pc = 0x([0-9a-f]{8})$", re.MULTILINE)
 STATUS_LINE = re.compile(r"^status = (\S+)\s+cycles = (\d+)", re.MULTILINE)
-FCSR_LINE = re.compile(r"fcsr = 0x([0-9a-f]{8})")
+FCSR_LINE = re.compile(r"fcsr = ?0x([0-9a-f]{8})")
 INSTRET_LINE = re.compile(r"^(?:instructions )?retired += (\d+)", re.M)
 
 

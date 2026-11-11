@@ -100,10 +100,17 @@ typedef struct {
 typedef void (*ComputeFn)(ExecCtx* x);
 
 /* "Do everything" behaviour with full access to the machine, as in the
- * original single-cycle design. Instructions that use it (ecall, CSR
- * accesses) are serializing: the pipeline runs them when they commit, with
- * every older instruction finished and no younger one started. */
+ * original single-cycle design. Instructions that use it (ecall, ebreak)
+ * are serializing: the pipeline runs them when they commit, with every
+ * older instruction finished. */
 typedef void (*ExecuteFn)(CPUState* cpu, Memory* mem, DecodedInstr* instr);
+
+/* Datapath behaviour that also reads and writes the CSRs (the Zicsr
+ * instructions). It runs where compute() runs -- EX in the pipeline, so in
+ * program order -- with its operands in x like compute() (forwarded in the
+ * pipeline), and leaves rd's value in x->result. Returns false, having
+ * changed nothing, if the access is illegal. */
+typedef bool (*CsrFn)(CPUState* cpu, const DecodedInstr* d, ExecCtx* x);
 
 typedef struct {
     const char* mnemonic;
@@ -111,8 +118,9 @@ typedef struct {
     int32_t funct3; /* ANY = don't care (always ANY when has_rm is set) */
     int32_t funct7; /* ANY = don't care */
     InstrFormat format;
-    ExecuteFn execute; /* set this OR compute */
+    ExecuteFn execute; /* set exactly one of execute, compute and csr */
     ComputeFn compute;
+    CsrFn csr;
 
     /* -- everything below is optional: zero means "the usual default" -- */
     bool match_rs2; /* the rs2 field is part of the opcode ... */

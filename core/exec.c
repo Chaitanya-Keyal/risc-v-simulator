@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "csr.h"
+
 /* ------------------------------------------------------------------ */
 /* Faults                                                             */
 /* ------------------------------------------------------------------ */
@@ -35,6 +37,14 @@ void fault_memory(Fault* f, const char* mnemonic, uint32_t addr) {
     f->addr = addr;
     snprintf(f->msg, sizeof(f->msg), "%s out of bounds at address 0x%08x",
              mnemonic, addr);
+}
+
+void fault_csr(Fault* f, uint32_t csr, uint32_t raw, uint32_t pc) {
+    f->status = CPU_ILLEGAL_INSTRUCTION;
+    f->addr = pc;
+    snprintf(f->msg, sizeof(f->msg),
+             "illegal access to csr 0x%03x in instruction 0x%08x at pc=0x%08x",
+             csr, raw, pc);
 }
 
 void fault_apply(CPUState* cpu, const Fault* f) {
@@ -118,6 +128,18 @@ MemStatus exec_memory_access(Memory* mem, const InstructionHandler* h,
     return MEM_OK;
 }
 
+bool exec_execute(CPUState* cpu, const InstructionHandler* h,
+                  const DecodedInstr* d, ExecCtx* x, Fault* fault) {
+    if (h->csr) {
+        if (h->csr(cpu, d, x)) return true;
+        fault_csr(fault, (uint32_t)d->imm & 0xFFF, d->raw, x->pc);
+        return false;
+    }
+    h->compute(x);
+    cpu->fcsr |= x->fflags & FFLAGS_MASK;
+    return true;
+}
+
 void exec_commit(CPUState* cpu, const InstructionHandler* h,
                  const DecodedInstr* d, const ExecCtx* x) {
     if (h->rd_class == REG_INT) {
@@ -125,8 +147,9 @@ void exec_commit(CPUState* cpu, const InstructionHandler* h,
     } else if (h->rd_class == REG_FP) {
         cpu_write_freg(cpu, (int)d->rd, x->result);
     }
-    cpu->fcsr |= x->fflags & FFLAGS_MASK;
-    if (isa_uses_fp(h)) cpu->fp_used = true;
+    if (isa_uses_fp(h) || (h->csr && csr_is_fp((uint32_t)d->imm & 0xFFF))) {
+        cpu->fp_used = true;
+    }
     cpu->instret++;
 }
 

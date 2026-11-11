@@ -57,6 +57,10 @@ typedef struct PipeSlot {
      * came from the EX/MEM and the MEM/WB latch. */
     uint32_t stalls[NUM_STALL_KINDS];
     bool mispredicted;
+    /* fcsr is read and written in EX (lab sheet 5); a fault in an older
+     * instruction restores what the oldest younger one found there */
+    bool executed;
+    uint32_t fcsr_before;
     uint32_t squashed;
     uint32_t fwd_ex, fwd_mem;
 } PipeSlot;

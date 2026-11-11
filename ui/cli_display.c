@@ -39,11 +39,10 @@ void print_fp_registers(const CPUState* cpu) {
         }
         printf("\n");
     }
+    /* lab sheet 5's line: "fcsr =0x00000001 (frm=0 flags: NX)" */
     uint32_t flags = cpu->fcsr & FFLAGS_MASK;
     uint32_t frm = (cpu->fcsr >> FRM_SHIFT) & FRM_MASK;
-    const char* frm_name = rounding_mode_name(frm);
-    printf("fcsr = 0x%08x   frm = %u (%s)   fflags = 0x%02x (", cpu->fcsr, frm,
-           frm_name ? frm_name : "invalid", flags);
+    printf("fcsr =0x%08x (frm=%u flags: ", cpu->fcsr, frm);
     static const char* flag_names[5] = {"NX", "UF", "OF", "DZ", "NV"};
     bool any = false;
     for (int bit = 4; bit >= 0; bit--) {

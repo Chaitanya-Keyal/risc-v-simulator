@@ -47,11 +47,6 @@ const HazardDetector* hazard_detector_find(const char* name) {
     return NULL;
 }
 
-/* A CSR instruction (serializing, but not ecall/ebreak) */
-static bool is_csr_slot(const PipeSlot* s) {
-    return slot_ok(s) && isa_is_serializing(s->h) && s->h->format != FMT_I_SYS;
-}
-
 static bool is_ecall_slot(const PipeSlot* s) {
     return slot_ok(s) && strcmp(s->h->mnemonic, "ecall") == 0;
 }
@@ -84,24 +79,19 @@ static bool ecall_pending(const Pipeline* p) {
 StallKind hazard_check_common(const Pipeline* p, const PipeSlot* id) {
     bool ok = slot_ok(id);
 
-    /* Serialization: ecall, ebreak and the CSR instructions read and write
-     * the architectural state directly when they commit (in WB). So one may
-     * start only when nothing older is still in a functional unit:
-     * everything older then commits before it. A CSR instruction also holds
-     * back everything younger until it has committed, since it may change
-     * frm, which a younger FP instruction reads at issue. ecall and ebreak
-     * do not: as in the lab sheet, younger instructions keep moving (see
-     * the ecall check at the end). */
-    if (is_csr_slot(&p->next.ex_mem) || is_csr_slot(&p->next.mem_wb)) {
-        return STALL_SERIALIZE;
-    }
+    /* Serialization: ecall and ebreak read and write the architectural
+     * state directly when they commit (in WB). So one may start only when
+     * nothing older is still in a functional unit: everything older then
+     * commits before it. Younger instructions keep moving behind it, as in
+     * the lab sheets (see the ecall check at the end). The CSR instructions
+     * need none of this: they run in EX, in program order (lab sheet 5). */
     if (ok && isa_is_serializing(id->h) && p->nfu > 0) return STALL_SERIALIZE;
 
     /* Structural: EX/MEM takes one instruction per cycle, so two
      * instructions may not finish EX in the same cycle; and an unpipelined
      * unit accepts nothing new until its current instruction is done. */
     uint64_t finish = p->cycle + id->latency;
-    FuncUnit unit = ok && id->h->compute ? id->h->unit : UNIT_INT;
+    FuncUnit unit = ok && !isa_is_serializing(id->h) ? id->h->unit : UNIT_INT;
     if (p->nfu >= MAX_FU_SLOTS - 1) return STALL_STRUCTURAL; /* all full */
     for (int i = 0; i < p->nfu; i++) {
         const PipeSlot* f = &p->fu[i];
@@ -113,7 +103,7 @@ StallKind hazard_check_common(const Pipeline* p, const PipeSlot* id) {
 
     /* WAW: a short instruction must not overtake a longer one that writes
      * the same register, or the older value would land last. */
-    if (ok && id->h->compute && id->h->rd_class != REG_NONE) {
+    if (ok && !isa_is_serializing(id->h) && id->h->rd_class != REG_NONE) {
         for (int i = 0; i < p->nfu; i++) {
             if (slot_writes(&p->fu[i], id->h->rd_class, id->d.rd) &&
                 p->fu[i].ex_done > finish) {

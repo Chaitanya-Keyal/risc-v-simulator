@@ -8,7 +8,8 @@ in batch mode under every execution model:
   * the single-cycle model (the reference),
   * the pipeline with each hazard unit (stall, forward) and each branch
     predictor (not-taken, btfn, 1bit, 2bit, static-nt, static-t, gshare),
-  * the pipeline with two unusual functional-unit latency settings, and
+  * the pipeline with multi-cycle functional units (Hennessy & Patterson's
+    latencies, and an unusual setting), and
     with lab sheets 2 and 3's 1-cycle mispredict penalty.
 
 Each run is checked against the expectations written in the program's
@@ -58,7 +59,8 @@ CONFIGS += [
     for bp in PREDICTORS
 ]
 CONFIGS += [
-    ("pipe/fast-units", [*FORWARD_2BIT, "--latency", "fpadd=1,mul=1,div=1"]),
+    # Hennessy & Patterson's multi-cycle units (lab sheet 5 uses 1 cycle each)
+    ("pipe/hp-units", [*FORWARD_2BIT, "--latency", "hp"]),
     ("pipe/odd-units", [*FORWARD_2BIT, "--latency", "fpadd=2,mul=3,div=5"]),
     # lab sheets 2 and 3: a redirect from EX costs 1 cycle, not 2
     ("pipe/stall/static-nt/1", [*STALL_STATIC_NT, "--mispredict-penalty", "1"]),
@@ -121,7 +123,7 @@ def parse_output(text: str) -> RunResult:
     if fp_block >= 0:
         for idx, value in re.findall(r"f(\d+)\s*/\S+\s*=0x([0-9a-f]{8})", tail[fp_block:]):
             res.fregs[int(idx)] = int(value, 16)
-        m = re.search(r"fcsr = 0x([0-9a-f]{8})", tail)
+        m = re.search(r"fcsr = ?0x([0-9a-f]{8})", tail)
         if m:
             res.fcsr = int(m.group(1), 16)
     m = re.search(r"pc = 0x([0-9a-f]{8})", tail)
