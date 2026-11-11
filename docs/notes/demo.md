@@ -5,7 +5,7 @@ Everything runs from the repository root on any Linux machine with `gcc` and
 
 ```bash
 make clean && make          # no warnings
-make check                  # 160/160 programs x 19 configurations, 14/14 debugger sessions, 5/5 CLI checks
+make check                  # all programs pass x 19 configurations, 14/14 debugger sessions, 5/5 CLI checks
 ```
 
 ## 1 - Simulator basics
@@ -76,12 +76,13 @@ single-cycle model has before `0x14` in the first loop iteration, because ID
 holds the instruction at a breakpoint until everything older has committed.
 
 ```bash
-./rvsim docs/examples/precise_fault.s --batch | grep -E 'ft1 =|status|->|pc ='
+./rvsim docs/examples/precise_fault.s --batch --latency hp | grep -E 'ft1 =|status|->|pc ='
 ./rvsim docs/examples/precise_fault.s --batch --single-cycle | grep -E 'ft1 =|status|->|pc ='
 ```
 
-A load faults while an older `fsqrt` is still in the divider: both models stop
-at `pc = 0x00000014` with `MEM_FAULT` and `ft1 = 3.0`, after 34 and 6 cycles.
+With Hennessy & Patterson's units (`--latency hp`), a load faults while an
+older `fsqrt` is still in the 25-cycle divider: both models stop at `pc =
+0x00000014` with `MEM_FAULT` and `ft1 = 3.0`, after 34 and 6 cycles.
 
 Open `pipeline_cycle()` in `pipeline/pipeline_stages.c` (the five stages in
 reverse order) and `PipeSlot` in `pipeline/pipeline_state.h`.
@@ -109,18 +110,21 @@ stall: raw`, the lab sheet's 3-latch rule) and the program takes 26 cycles;
 with forwarding only the load-use stall is left (15 cycles).
 
 ```bash
-./rvsim docs/examples/waw_structural.s --batch --trace | sed -n '11,12p;30,38p'
+./rvsim docs/examples/waw_structural.s --batch --latency hp --trace | sed -n '11,12p;30,38p'
 ```
 
-`stall: waw` (the `fadd` may not overtake the `fdiv` writing `ft2`), then
-`stall: structural` (the divider is not pipelined), then two `fmul`s in the
-multiplier at once (`units: fdiv.s, fmul.s, fmul.s`).
+Only with multi-cycle units (`--latency hp`; by default every unit takes 1
+cycle and this program runs without a stall): `stall: waw` (the `fadd` may
+not overtake the `fdiv` writing `ft2`), then `stall: structural` (the
+divider is not pipelined), then two `fmul`s in the multiplier at once
+(`units: fdiv.s, fmul.s, fmul.s`).
 
 ```bash
 for h in stall forward; do ./rvsim tests/programs/algorithms/matmul_int.s --batch --hazard $h | grep '^CPI'; done
 ```
 
-CPI 3.54 without forwarding, 1.44 with it (2bit, 2-cycle mispredicts).
+CPI 3.22 without forwarding, 1.11 with it (2bit, 2-cycle mispredicts;
+3.54 and 1.44 with `--latency hp`, where `mul` takes 7 cycles).
 
 Open `forwarding_forward()` and `forwarding_check()` in
 `pipeline/hazard_forwarding.c` (the textbook conditions), and
@@ -170,26 +174,55 @@ BTB, lab sheets 2 and 3) the 2150 `call`s redirect too (5376).
 Open `predict_next()` and `resolve_control()` in
 `pipeline/pipeline_stages.c` and `branch_predictor_gshare.c`.
 
-## 5 - FP operations unit
+## 5 - FP operations unit (simulator lab sheet 5)
+
+The sheet's own table first (its four programs, rebuilt from the sheet):
+
+```bash
+for f in tests/t1_fp_arith.s tests/t2_conversions.s tests/t3_special_values.s tests/t4_fp_program.s; do
+  echo "== $f"
+  ./rvsim $f --batch | grep -E '^status|^stalls |^forwards'          # forward unit
+  ./rvsim $f --batch --hazard stall | grep -E '^status|^stalls '      # interlock
+done
+./rvsim tests/t4_fp_program.s --batch | head -2     # prints 12000014141000
+```
+
+41/1/11 and 56/16, 113/0/47 and 167/54, 76/0/7 and 85/9, 159/14/61 and
+261/116: exactly the sheet's table. FP code is chains of dependent
+instructions, so forwarding saves more here (261 -> 159 on `t4`) than on any
+integer program. Then the details:
 
 ```bash
 ./rvsim tests/programs/fp/special_values.s --batch --single-cycle | sed -n '/fp registers/,$p'
 ./rvsim tests/programs/syscalls/print_float.s --batch | head -9
 ```
 
-FP registers with their bits and values, `fcsr` with the flags, and floats
-printed exactly as RARS prints them (`1.0E7`, `3.1415927`).
+FP registers with their bits and values, lab sheet 5's `fcsr` line
+(`fcsr =0x00000000 (frm=0 flags: none)`), and floats printed exactly as
+RARS prints them (`1.0E7`, `3.1415927`).
 
 ```bash
-./rvsim docs/examples/waw_structural.s --batch --diagram | sed -n '/pipeline diagram/,$p'
-./rvsim tests/programs/hazards/long_latency.s --batch | grep '^CPI'
-./rvsim tests/programs/hazards/long_latency.s --batch --latency div=5 | grep '^CPI'
+./rvsim tests/programs/fp/flags_accrual.s --batch | grep -E '^fcsr|^cycles|^stall kinds'
+./rvsim tests/programs/errors/fcsr_rollback.s --batch | grep -E '^status|^fcsr'
 ```
 
-The FP units in the chart (`EX` repeated 4, 7 or 25 times), and the effect of
-a faster divider on CPI (7.143, then 2.452).
+`fcsr` lives in EX: `fsflags`/`frflags` around FP operations cost no stall
+(33 cycles, `flags: DZ UF`; when CSR instructions were serializing this
+took 57 cycles with 24 `serialize` stalls). Then a load faults with an
+`fdiv.s` by zero behind it that already raised DZ in EX: the fault puts
+`fcsr` back, so it ends `flags: none`, as in the single-cycle model.
 
-Open `fp_arith()` and `round_ties_away()` in `isa/rv32f.c`, then
+```bash
+./rvsim docs/examples/waw_structural.s --batch --latency hp --diagram | sed -n '/pipeline diagram/,$p'
+for o in "" "--latency hp" "--latency hp --latency div=5"; do ./rvsim tests/programs/hazards/long_latency.s --batch $o | grep '^CPI'; done
+```
+
+The extension beyond the sheet: Hennessy & Patterson's FP units in the chart
+(`EX` repeated 4, 7 or 25 times), and CPI 1.095 with the sheet's 1-cycle
+units, 7.143 with H&P's, 2.452 with a 5-cycle divider.
+
+Open `fp_arith()` and `round_ties_away()` in `isa/rv32f.c`, `exec_execute()`
+in `core/exec.c` and `rollback_fcsr()` in `pipeline/pipeline_stages.c`, then
 `functional_units_default()` in `pipeline/functional_units.c`.
 
 ## If asked to change something live

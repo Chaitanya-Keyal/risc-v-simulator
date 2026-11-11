@@ -1,6 +1,9 @@
 # Every kind of pipeline hazard in one program. Run it with
 #   ./rvsim docs/examples/hazards.s --batch --trace
 # (forward, 2bit) and compare with --pipeline (stalling, no prediction).
+# By default every EX unit takes 1 cycle (lab sheet 5); add --latency hp
+# for Hennessy & Patterson's multi-cycle FP units, which the cycle counts
+# in the comments below assume.
 #
 # @expect t1=7 t2=14 t3=15 t4=0
 # @expect-freg ft0=14.0 ft1=15.0 ft2=0x3f6eeeef ft3=0x3feeeeef
@@ -18,9 +21,9 @@ main:
 loop:
     addi t4, t4, -1
     bnez t4, loop         # control hazard: mispredicted on entry and exit
-    fcvt.s.w ft0, t2      # fpadd unit, 4 cycles
+    fcvt.s.w ft0, t2      # fpadd unit (4 cycles with --latency hp)
     fcvt.s.w ft1, t3
-    fdiv.s ft2, ft0, ft1  # waits for both conversions; div unit, 25 cycles
-    fadd.s ft3, ft2, ft2  # RAW on a unit result: waits for the divide
+    fdiv.s ft2, ft0, ft1  # needs both conversions; div unit (25 with hp)
+    fadd.s ft3, ft2, ft2  # RAW on the divide: forwarded, or waits with hp
     li   a7, 10
-    ecall                 # waits until the older units are empty
+    ecall                 # waits until the older units are empty (hp)

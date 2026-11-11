@@ -14,13 +14,19 @@ producer has left WB (3 bubbles for a back-to-back dependence: lab sheet 2's
 "naive 3-latch stalling", what `--pipeline` runs);
 `forward` (`hazard_forwarding.c`, the default, and `--pipeline-forward`)
 forwards from EX/MEM and MEM/WB, so the only data stalls
-left are load-use (1 bubble) and results still inside a multi-cycle unit.
+left are load-use (1 bubble) and, with multi-cycle units (`--latency`),
+results still inside a unit.
 Both share the checks that do not depend on forwarding: structural hazards
 (one instruction may leave EX per cycle, the divider is not pipelined), WAW
 hazards (a fast instruction may not overtake a slow one writing the same
-register), serialization (CSR instructions; `ecall` only waits for older
-units), and an ordering rule
-that keeps memory faults precise when the integer unit is slow.
+register), serialization (`ecall` and `ebreak` wait for older units), and an
+ordering rule that keeps memory faults precise when the integer unit is
+slow. With the default units (1 cycle each, lab sheet 5) instructions finish
+EX in order, so structural, WAW and precise stalls never happen. Structural
+and WAW stalls appear with `--latency hp` (Hennessy & Patterson's 4/7/25
+cycles) or other unequal latencies, precise ones only with a slow integer
+unit (`--latency int=3` or more). `fcsr` needs no hazard logic at all: it is read and
+written in EX, in program order (05-floating-point.md).
 
 ## Distance: what a dependence costs
 
@@ -61,9 +67,9 @@ charts of `micro.s`).
 |--------|---------|----------------|
 | RAW (read after write) | `add t2, t0, t1` right after `addi t1, ...` | forwarding, else a stall |
 | load-use | `lw t3, 0(s0)` then `addi t4, t3, 1` | 1 stall even with forwarding: the value exists only after MEM |
-| RAW on a unit result | `fdiv.s ft2, ...` then `fadd.s ft3, ft2, ft2` | stall until the `fdiv` reaches EX/MEM |
-| structural | two instructions finishing EX in the same cycle; a second `fdiv` while the divider is busy | stall |
-| WAW (write after write) | `fdiv.s ft2, ...` then `fadd.s ft2, ...` | stall the `fadd` until it would finish after the `fdiv` |
+| RAW on a unit result (`--latency`) | `fdiv.s ft2, ...` then `fadd.s ft3, ft2, ft2` | stall until the `fdiv` reaches EX/MEM |
+| structural (`--latency`) | two instructions finishing EX in the same cycle; a second `fdiv` while the divider is busy | stall |
+| WAW (write after write, `--latency`) | `fdiv.s ft2, ...` then `fadd.s ft2, ...` | stall the `fadd` until it would finish after the `fdiv` |
 | WAR (write after read) | | cannot happen: operands are read at issue, in program order |
 | precise faults | with `--latency int=10`, `lw` from a bad address then `fadd.s` | stall the `fadd` until it would finish after the `lw`, which may still fault |
 | control | a mispredicted branch or `jalr` | squash in EX: IF and ID, 2 cycles (the default); only ID, 1 cycle, with `--pipeline`/`--pipeline-forward` (see 04-branch-prediction.md) |
@@ -116,10 +122,10 @@ that with the `ex_done` of the instructions already in units.
 
 In this order; the first that fires is the reason counted:
 
-1. **Serialization.** Stall if a CSR instruction is in EX/MEM or MEM/WB
-   (nothing younger may start before it commits, as it may change `frm`),
-   or if the instruction in ID is serializing (`ecall`, `ebreak`, CSR) and
-   any unit is still busy.
+1. **Serialization.** Stall if the instruction in ID is serializing
+   (`ecall`, `ebreak`) and any unit is still busy. CSR instructions are not
+   serializing: they run in EX like any other instruction, their `rs1` is
+   forwarded and their `rd` is forwarded to younger readers.
 2. **Structural.** Stall if some instruction in a unit has
    `ex_done == finish` (EX/MEM can take one instruction per cycle), or if the
    instruction needs an unpipelined unit (`div`) that holds another
@@ -224,8 +230,10 @@ Load-use in `pipeline_basics.s` (cycle 9, plain `--batch` or
 
 ## Structural and WAW hazards in action
 
-`docs/examples/waw_structural.s` (`0x10` is the first `fdiv`, then `0x14`
-`fadd`, `0x18` `fdiv`, `0x1c` and `0x20` the `fmul`s):
+These need units of different latencies, so they only show with
+`--latency`. `docs/examples/waw_structural.s` with `--latency hp` (`0x10`
+is the first `fdiv`, then `0x14` `fadd`, `0x18` `fdiv`, `0x1c` and `0x20`
+the `fmul`s):
 
 ```
 fdiv.s ft2, ft0, ft1      # div, 25 cycles, not pipelined
@@ -236,7 +244,7 @@ fmul.s ft5, ft1, ft1
 ```
 
 ```
-$ ./rvsim docs/examples/waw_structural.s --batch --trace
+$ ./rvsim docs/examples/waw_structural.s --batch --latency hp --trace
 [cycle 10] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB ----------   IF stall, ID stall: waw   units: fdiv.s
   ...
 [cycle 29] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM ---------- | WB ----------   IF stall, ID stall: waw   units: fdiv.s
@@ -261,6 +269,10 @@ $ ./rvsim docs/examples/waw_structural.s --batch --trace
 * The two `fmul`s issue on consecutive cycles: the multiplier is pipelined,
   so both are inside it at once (`units: fdiv.s, fmul.s, fmul.s`).
 
+With the default 1-cycle units the same program runs in 15 cycles (11
+instructions + 4) without a single stall: every instruction leaves EX the
+cycle after it entered, in program order, so nothing can overtake anything.
+
 ## Stall accounting
 
 Each cycle that ID holds an instruction adds 1 to one of the `stall kinds`
@@ -275,8 +287,8 @@ from EX/MEM or MEM/WB.
 
 ## Stall vs forward, measured
 
-The default pipeline (2-bit predictor, 2-cycle mispredict penalty, H&P
-latencies), only the hazard unit changed (`./rvsim prog --batch --hazard
+The default pipeline (2-bit predictor, 2-cycle mispredict penalty, 1-cycle
+units), only the hazard unit changed (`./rvsim prog --batch --hazard
 stall|forward`):
 
 | program | instructions | stall: cycles (CPI) | forward: cycles (CPI) | stall: RAW stalls | forward: RAW + load-use stalls |
@@ -284,23 +296,27 @@ stall|forward`):
 | `sample1_sum_loop.s` | 53 | 99 (1.87) | 59 (1.11) | 40 | 0 + 0 |
 | `raw_chain.s` | 34 | 113 (3.32) | 38 (1.12) | 75 | 0 + 0 |
 | `load_use.s` | 64 | 162 (2.53) | 86 (1.34) | 90 | 0 + 14 |
-| `fp_chain.s` | 25 | 153 (6.12) | 110 (4.40) | 92 | 47 + 2 |
-| `long_latency.s` | 42 | 338 (8.05) | 300 (7.14) | 130 | 89 + 0 |
-| `bubble_sort.s` | 526 | 1152 (2.19) | 712 (1.35) | 544 | 50 + 54 |
-| `matmul_int.s` | 1186 | 4201 (3.54) | 1706 (1.44) | 2895 | 320 + 80 |
-| `matmul_float.s` | 551 | 2149 (3.90) | 1018 (1.85) | 1153 | 3 + 36 |
-| `sieve.s` | 1045 | 2771 (2.65) | 1283 (1.23) | 1639 | 45 + 106 |
+| `fp_chain.s` | 25 | 75 (3.00) | 33 (1.32) | 44 | 0 + 2 |
+| `long_latency.s` | 42 | 97 (2.31) | 46 (1.10) | 51 | 0 + 0 |
+| `bubble_sort.s` | 526 | 1092 (2.08) | 652 (1.24) | 494 | 0 + 54 |
+| `matmul_int.s` | 1186 | 3817 (3.22) | 1322 (1.11) | 2575 | 0 + 80 |
+| `matmul_float.s` | 551 | 1751 (3.18) | 627 (1.14) | 1160 | 0 + 36 |
+| `sieve.s` | 1045 | 2717 (2.60) | 1229 (1.18) | 1594 | 0 + 106 |
 | `fibonacci.s` | 31172 | 81691 (2.62) | 41922 (1.34) | 44067 | 0 + 4298 |
 
 What it shows:
 
-* Forwarding removes almost all integer stalls. `raw_chain.s` goes from CPI
-  3.32 to 1.12, and the RAW stalls that remain come from the multiply unit
-  (`matmul_int.s`: `mul` takes 7 cycles) or FP units.
+* Forwarding removes every RAW stall, integer and FP alike: with 1-cycle
+  units every result is in EX/MEM the cycle after it is computed.
+  `raw_chain.s` goes from CPI 3.32 to 1.12, `fp_chain.s` from 3.00 to 1.32.
 * Load-use stalls remain, one per dependent load (`fibonacci.s` restores
-  `ra` and saved registers and uses them at once).
-* FP chains stay slow either way (`fp_chain.s`, `long_latency.s`): a 25-cycle
-  divide cannot be forwarded around, only waited for.
+  `ra` and saved registers and uses them at once; `flw` then an FP use is
+  the same thing).
+* With `--latency hp` the FP and M programs stay slow either way:
+  `fp_chain.s` 153 / 110 cycles, `long_latency.s` 338 / 300,
+  `matmul_int.s` 4201 / 1706 (`mul` takes 7 cycles). A 25-cycle divide
+  cannot be forwarded around, only waited for, and structural and WAW
+  stalls appear (`long_latency.s`: 122 structural, 43 WAW with forwarding).
 
 ## Demo
 
@@ -310,8 +326,9 @@ What it shows:
 ./rvsim tests/sample4_data_hazards.s --pipeline-forward | tail -1   # load_use=2
 ./rvsim docs/examples/pipeline_basics.s --pipeline --trace           # 3-cycle RAW stalls (lab sheet 2)
 ./rvsim docs/examples/pipeline_basics.s --batch --trace              # load-use, forwarding (the default)
-./rvsim docs/examples/hazards.s --batch --trace                      # all kinds in one
-./rvsim docs/examples/waw_structural.s --batch --trace               # WAW, structural
+./rvsim docs/examples/hazards.s --batch --trace                      # load-use, RAW, control
+./rvsim docs/examples/hazards.s --batch --latency hp --trace         # + RAW on a unit result
+./rvsim docs/examples/waw_structural.s --batch --latency hp --trace  # WAW, structural
 ./rvsim tests/programs/algorithms/matmul_int.s --batch --hazard stall | sed -n '/^pipeline /,$p'
 ./rvsim tests/programs/algorithms/matmul_int.s --batch | sed -n '/^pipeline /,$p'
 ```
@@ -342,11 +359,19 @@ What it shows:
   producer's WB: 2.
 * **What is a WAW hazard and why does it exist here but not in the integer
   pipeline?** Two writes to one register completing in the wrong order. With
-  one latency for everything, instructions finish in order. With a 25-cycle
-  divider and a 4-cycle adder, a later `fadd` would finish first.
+  one latency for everything (the default, lab sheet 5's 1-cycle units),
+  instructions finish in order and it cannot happen. With `--latency hp`, a
+  25-cycle divider and a 4-cycle adder, a later `fadd` would finish first.
 * **What is a structural hazard here?** Two instructions wanting the same
   hardware in the same cycle: the EX/MEM latch (one result per cycle) or the
-  unpipelined divider.
+  unpipelined divider. Again only with multi-cycle units (`--latency`).
+* **Why does `fcsr` need no forwarding or stall?** It is read and written in
+  EX, in program order, and no branch squashes an instruction that has
+  reached EX (branches resolve in EX), so each instruction sees exactly the
+  flags of the older ones. The f registers are written in WB, so they need
+  forwarding like the x registers. (A fault in an older instruction does
+  squash younger ones that ran EX; it restores `fcsr`, see
+  05-floating-point.md.)
 * **Why can a WAR hazard not happen?** Instructions read their operands in ID
   in program order, before any younger instruction can write.
 * **Where is a stall implemented?** `stage_id`: the instruction is copied

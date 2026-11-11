@@ -2,9 +2,9 @@
 
 ## In short
 
-Four layers. **147 hand-written programs** in `tests/programs/` each state
+Four layers. **149 hand-written programs** in `tests/programs/` each state
 their expected final state in comments; `run_tests.py` runs each one (plus the
-eight handout samples and lab sheet programs directly in `tests/` and the
+handout samples and lab sheet programs directly in `tests/` and the
 five examples in `docs/examples/`) under 19 configurations and requires every
 run to match the expectations *and* every other run. **`check_repl.py`** and **`check_cli.py`** cover what a batch run
 cannot: debugger breakpoints and command-line details. **`check_rars.py`** checks those
@@ -16,7 +16,7 @@ bug shows up as a difference.
 
 | Command | What | Time |
 |---------|------|------|
-| `make check` | all 160 programs (the handout samples and lab sheet programs in tests/, tests/programs, docs/examples) x 19 configurations, then `check_repl.py` and `check_cli.py`; lab sheet 4's `make test` | about 3 s |
+| `make check` | every program (the handout samples and lab sheet programs in tests/, tests/programs, docs/examples) x 19 configurations, then `check_repl.py` and `check_cli.py`; lab sheet 4's `make test` | about 3 s |
 | `python3 tests/run_tests.py -k fp --quick -v` | a subset, 3 configurations | seconds |
 | `python3 tests/check_rars.py` | every `@rars yes` program against RARS | about 10 s |
 | `make fuzz` | 200 random programs against RARS and all configurations | about 2 min |
@@ -63,7 +63,7 @@ models.
 | `data/` | data directives, `value : count`, `.eqv`, `.equ`/`.set` (forward references, label aliases), labels, expressions, `%hi`/`%lo` |
 | `pseudo/` | RARS and GNU pseudo-instructions, both `csrw` orders, operands without commas, absolute addresses, encodings and code sizes |
 | `prof_syntax/` | the handout's own style: `li reg, label`, `.align` in bytes, data first, code right after data, the samples |
-| `errors/` | illegal words, out-of-range loads/stores, bad rounding modes, `ebreak`, read-only CSRs, precise faults with a slow integer unit |
+| `errors/` | illegal words, out-of-range loads/stores, bad rounding modes, `ebreak`, read-only CSRs, precise faults with a slow integer unit, `fcsr` restored after a fault (`fcsr_rollback*.s`) |
 | `asm_errors/` | programs the assembler must reject cleanly, each with its message and line |
 
 ## `run_tests.py`
@@ -74,7 +74,7 @@ For each program, 19 runs:
 |------|---------|
 | `single` | `--model single` |
 | `pipe/stall/<bp>`, `pipe/forward/<bp>` | both hazard units x `not-taken`, `btfn`, `1bit`, `2bit`, `static-nt`, `static-t`, `gshare` (2-cycle mispredicts) |
-| `pipe/fast-units` | `forward`, `2bit`, `--latency fpadd=1,mul=1,div=1` |
+| `pipe/hp-units` | `forward`, `2bit`, `--latency hp` (Hennessy & Patterson: fpadd 4, mul 7, div 25) |
 | `pipe/odd-units` | `forward`, `2bit`, `--latency fpadd=2,mul=3,div=5` |
 | `pipe/stall/static-nt/1` | lab sheet 2's pipeline: `stall`, `static-nt`, `--mispredict-penalty 1` |
 | `pipe/forward/gshare/1` | `forward`, `gshare`, `--mispredict-penalty 1` |
@@ -93,11 +93,15 @@ memory dumps) and then:
    the cycles lost to redirects, 2 or 1 per redirect
    (`check_cycle_identity()`).
 
-The odd latencies matter: they change which instructions overlap, so a
-forwarding or WAW bug that the default latencies hide shows up there. A
-program's `@args` come after each configuration's own options, so `@args
---latency int=10` gives every pipeline run a slow integer unit on top of its
-other latencies.
+The two multi-cycle configurations matter: by default every unit takes 1
+cycle (lab sheet 5), so instructions finish in order and the structural,
+WAW and precise checks never fire. `hp-units` and `odd-units` change which
+instructions overlap, so a forwarding, WAW or `fcsr` bug that the default
+latencies hide shows up there. A program's `@args` come after each
+configuration's own options, so `@args --latency int=10` gives every
+pipeline run a slow integer unit on top of its other latencies, and `@args
+--latency hp` gives every pipeline run H&P's units (the two examples about
+multi-cycle units, `waw_structural.s` and `precise_fault.s`, do this).
 
 A program with `@expect-error` must be rejected by the assembler in every run,
 at once, with an `assembly error` containing the text (line number included);
@@ -203,7 +207,7 @@ fuzz: 8 programs x 19 configs vs RARS + single-cycle, seed 7 (indices 0-7): 0 fa
 
 * **How do you know the pipeline is correct?** It must reach the single-cycle
   model's exact final state on every program, under 18 pipeline
-  configurations, including odd latencies, plus thousands of random
+  configurations, including H&P's and odd latencies, plus thousands of random
   programs. The single-cycle model is itself checked against RARS.
 * **Why compare against RARS at all?** Two simulators that share code could
   share a bug. RARS is independent: the expectations were checked against

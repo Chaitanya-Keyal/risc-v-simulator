@@ -173,22 +173,22 @@ at resolve, not at fetch, so `update()` must train the same counter that
 ## Measured
 
 Accuracy (correct / conditional branches) and CPI, lab sheet 4's pipeline
-(forwarding, 2-cycle mispredicts, default latencies:
+(forwarding, 2-cycle mispredicts, the default 1-cycle EX units:
 `./rvsim prog.s --batch --predictor NAME`):
 
 | program | branches | not-taken | btfn | 1bit | 2bit | static-nt | static-t | gshare |
 |---|---|---|---|---|---|---|---|---|
 | `correlated.s` | 1200 | 41.8% / 1.54 | 58.2% / 1.39 | 16.6% / 1.77 | 24.8% / 1.69 | 41.8% / 1.54 | 58.2% / 1.39 | 90.2% / 1.09 |
-| `early_exit.s` | 60 | 50.0% / 3.08 | 81.7% / 2.92 | 70.0% / 2.98 | 73.3% / 2.96 | 50.0% / 3.12 | 50.0% / 3.08 | 55.0% / 3.06 |
+| `early_exit.s` | 60 | 50.0% / 1.35 | 81.7% / 1.19 | 70.0% / 1.25 | 73.3% / 1.23 | 50.0% / 1.39 | 50.0% / 1.35 | 55.0% / 1.33 |
 | `nested_loops.s` | 360 | 37.8% / 1.29 | 62.2% / 1.17 | 24.7% / 1.34 | 61.4% / 1.18 | 37.8% / 1.29 | 62.2% / 1.17 | 90.3% / 1.05 |
 | `patterns.s` | 500 | 28.6% / 1.50 | 48.2% / 1.36 | 43.2% / 1.39 | 60.4% / 1.28 | 28.6% / 1.56 | 71.4% / 1.20 | 75.6% / 1.17 |
-| `bubble_sort.s` | 128 | 39.1% / 1.52 | 71.9% / 1.36 | 64.8% / 1.40 | 73.4% / 1.35 | 39.1% / 1.52 | 60.9% / 1.41 | 69.5% / 1.37 |
-| `insertion_sort.s` | 57 | 64.9% / 1.36 | 84.2% / 1.29 | 70.2% / 1.34 | 80.7% / 1.30 | 64.9% / 1.46 | 35.1% / 1.47 | 61.4% / 1.38 |
+| `bubble_sort.s` | 128 | 39.1% / 1.41 | 71.9% / 1.25 | 64.8% / 1.28 | 73.4% / 1.24 | 39.1% / 1.41 | 60.9% / 1.30 | 69.5% / 1.26 |
+| `insertion_sort.s` | 57 | 64.9% / 1.21 | 84.2% / 1.14 | 70.2% / 1.19 | 80.7% / 1.15 | 64.9% / 1.30 | 35.1% / 1.32 | 61.4% / 1.22 |
 | `binary_search.s` | 78 | 78.2% / 1.25 | 78.2% / 1.25 | 79.5% / 1.24 | 83.3% / 1.22 | 78.2% / 1.43 | 21.8% / 1.53 | 82.1% / 1.23 |
-| `sieve.s` | 315 | 13.3% / 1.68 | 73.7% / 1.32 | 80.0% / 1.28 | 88.3% / 1.23 | 13.3% / 1.70 | 86.7% / 1.24 | 79.4% / 1.28 |
+| `sieve.s` | 315 | 13.3% / 1.63 | 73.7% / 1.26 | 80.0% / 1.23 | 88.3% / 1.18 | 13.3% / 1.64 | 86.7% / 1.19 | 79.4% / 1.23 |
 | `collatz.s` | 555 | 58.7% / 1.32 | 82.5% / 1.15 | 65.8% / 1.27 | 81.4% / 1.16 | 58.7% / 1.54 | 41.3% / 1.45 | 76.6% / 1.19 |
-| `gcd.s` | 43 | 60.5% / 2.44 | 60.5% / 2.44 | 74.4% / 2.34 | 76.7% / 2.33 | 60.5% / 2.85 | 39.5% / 2.57 | 58.1% / 2.45 |
-| `matmul_int.s` | 100 | 22.0% / 1.53 | 78.0% / 1.43 | 56.0% / 1.47 | 74.0% / 1.44 | 22.0% / 1.53 | 78.0% / 1.43 | 74.0% / 1.44 |
+| `gcd.s` | 43 | 60.5% / 1.37 | 60.5% / 1.37 | 74.4% / 1.27 | 76.7% / 1.26 | 60.5% / 1.78 | 39.5% / 1.50 | 58.1% / 1.38 |
+| `matmul_int.s` | 100 | 22.0% / 1.20 | 78.0% / 1.11 | 56.0% / 1.15 | 74.0% / 1.11 | 22.0% / 1.20 | 78.0% / 1.11 | 74.0% / 1.11 |
 | `fibonacci.s` | 2150 | 50.0% / 1.34 | 50.0% / 1.34 | 61.8% / 1.33 | 50.0% / 1.34 | 50.0% / 1.48 | 50.0% / 1.34 | 84.7% / 1.30 |
 | `sample1_sum_loop.s` | 11 | 90.9% / 1.11 | 90.9% / 1.11 | 90.9% / 1.11 | 90.9% / 1.11 | 90.9% / 1.49 | 9.1% / 1.45 | 90.9% / 1.11 |
 | `t1_counted_loop.s` | 10 | 10.0% / 1.59 | 90.0% / 1.16 | 80.0% / 1.22 | 80.0% / 1.22 | 10.0% / 1.59 | 90.0% / 1.16 | 20.0% / 1.54 |
@@ -216,7 +216,9 @@ What it shows:
   (`correlated.s`, `nested_loops.s`, `fibonacci.s`) it wins clearly. With
   only 64 entries, 6 bits of history is all it gets.
 * **Accuracy matters less than it looks for CPI** when branches are rare or
-  other stalls dominate (`gcd.s` is mostly `remu`, a 25-cycle divide).
+  other stalls dominate: with `--latency hp`, `gcd.s` is mostly `remu`, a
+  25-cycle divide, and its CPI only moves between 2.33 and 2.85 across
+  the predictors.
 * **A BTB matters as much as the direction.** `static-nt` and `not-taken`
   guess the same direction, but on `sample1_sum_loop.s` CPI is 1.49 against
   1.11: without a BTB every `j loop` costs 2 cycles.

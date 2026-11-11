@@ -10,7 +10,8 @@ expectations updated too.
 | Change | Where |
 |--------|-------|
 | add an instruction | a row in the table of the right `isa/*.c` file plus a `compute` function (pure: read `x->src1..3`, `x->imm`, `x->pc`; write `x->result`, or `addr`/`store_value`, or `taken`/`target`). The assembler, disassembler and both models pick it up. |
-| add an instruction that needs the whole machine | give the entry an `execute` function instead (`void f(CPUState*, Memory*, DecodedInstr*)`); it becomes serializing |
+| add an instruction that also reads or writes a CSR | give the entry a `csr` function (`CsrFn`: `bool f(CPUState*, const DecodedInstr*, ExecCtx*)`, as in `isa/zicsr.c`); it runs in EX like `compute`, its operand forwarded, rd's value in `x->result`; return false for an illegal access |
+| add an instruction that needs the whole machine | give the entry an `execute` function instead (`void f(CPUState*, Memory*, DecodedInstr*)`); it becomes serializing (runs at WB, like `ecall`) |
 | add an extension | a new `isa/rv32x.c` with `register_rv32x()`, a call in `main.c` next to `register_rv32f()`, the file in `SRCS` in the Makefile |
 | change which unit an instruction uses | `.unit = UNIT_...` in its table row |
 | add a syscall | a `case` in `syscall_ecall()`, `isa/syscalls.c` |
@@ -49,15 +50,17 @@ expectations updated too.
 
 | Change | Where |
 |--------|-------|
-| a different latency | `functional_units_default()` in `pipeline/functional_units.c`, or `--latency unit=N` (1-32) |
+| a different latency | `functional_units_default()` in `pipeline/functional_units.c` (1 each, lab sheet 5), `functional_units_hp()` (what `--latency hp` sets), or `--latency unit=N` (1-32) |
+| multi-cycle units by default | make `functional_units_default()` set H&P's 4/7/25 (lab sheet 5's 1-cycle figures then need `--latency fpadd=1,mul=1,div=1`) |
 | a pipelined divider | `pipelined = true` for `div` in `functional_units_default()` |
 | a new functional unit | `FuncUnit` in `core/isa_registry.h`, a row in `functional_units_default()`, `.unit` in the table rows |
 | resolve branches in ID (1-cycle penalty) | call `resolve_control()` from `stage_id` after reading the operands; stall a branch in ID whose operands are not ready, forwarding into ID |
 | resolve branches in MEM (3-cycle penalty) | move `resolve_control()` into `stage_mem`, and also squash `cur.id_ex` on a redirect |
 | stop fetching after `ecall` | `stage_if`: set `fetch_blocked` after fetching a serializing instruction |
 | the 1-cycle redirect (IF fetches the target in the same cycle) as the default | `late_redirect = false` in `pipeline_default_config()`, or `--mispredict-penalty 1`; the late (2-cycle) redirect is the `late` case in `stage_if()` |
-| make `ecall` serialize (nothing younger starts until it commits) | `is_csr_slot()` in `hazard_common.c`: drop the `FMT_I_SYS` exclusion |
-| let a younger instruction issue while a CSR instruction is in flight | the serialization block of `hazard_check_common()` (only safe if it does not read what the CSR instruction writes) |
+| make `ecall` serialize (nothing younger starts until it commits) | `hazard_check_common()`: return `STALL_SERIALIZE` while `ecall_pending()`, not only for readers of `a0`/`fa0` |
+| make CSR instructions serializing again (run at commit) | give the `zicsr.c` entries `execute` functions instead of `csr`; then `fcsr` must also be written at commit (flags ORed in `exec_commit()`, not `exec_execute()`) and nothing younger may issue while one is in flight, since `frm` is read in ID |
+| accrue FP flags at commit (WB) instead of EX | move the `cpu->fcsr \|= x->fflags` line from `exec_execute()` to `exec_commit()`; a CSR read in EX then needs a stall until older FP instructions have committed, and `rollback_fcsr()` becomes unnecessary |
 | a bigger `--diagram` | `DIAGRAM_ROWS`, `DIAGRAM_CYCLES` in `pipeline/pipeline_state.h` |
 | change the watchdog | `WATCHDOG_CYCLES` in `pipeline/pipeline_stages.c` |
 

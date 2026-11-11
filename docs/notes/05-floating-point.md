@@ -9,12 +9,18 @@ instructions (plus two old aliases). Arithmetic runs on the host FPU, which is
 already IEEE compliant: set the host rounding mode, do the operation in
 `float`, read the host's exception flags back, replace any NaN result with the
 canonical NaN `0x7fc00000`. The one rounding mode C cannot select (round to
-nearest, ties to max magnitude) is derived by detecting exact ties. In the
-pipeline, FP instructions run in three extra functional units after
-Hennessy & Patterson: an FP adder (4 cycles, pipelined), a multiplier shared
-with integer multiply (7, pipelined) and a divider/square-root unit shared with
-integer divide (25, not pipelined). Different latencies bring out-of-order
-completion, so the hazard unit also handles structural and WAW hazards.
+nearest, ties to max magnitude) is derived by detecting exact ties. The
+pipeline needs nothing new for FP (lab sheet 5): the registry says which
+operands are f registers, so the hazard unit and forwarding treat them like
+x registers, and every EX unit, FP and M included, takes 1 cycle. `fcsr` is
+read and written in EX, in program order (FP flags are ORed in there, the
+CSR instructions run there), so it needs no forwarding and no stall; a
+fault restores it. `--latency hp`, an extension beyond the sheet, gives
+Hennessy & Patterson's multi-cycle units: an FP adder (4 cycles,
+pipelined), a multiplier shared with integer multiply (7, pipelined) and a
+divider/square-root unit shared with integer divide (25, not pipelined).
+Different latencies bring out-of-order completion, so the hazard unit also
+handles structural and WAW hazards.
 
 ## IEEE 754 single precision
 
@@ -47,7 +53,7 @@ completion, so the hazard unit also handles structural and WAW hazards.
 | classify | `fclass.s` | int |
 | convert | `fcvt.w.s`, `fcvt.wu.s` (float to int), `fcvt.s.w`, `fcvt.s.wu` (int to float) | fpadd |
 | move bits | `fmv.x.w`, `fmv.w.x` (old names `fmv.x.s`, `fmv.s.x`) | int |
-| CSR | `frcsr`, `fscsr`, `frrm`, `fsrm`, `frflags`, `fsflags` (+ immediate forms), all `csrr*` on `fflags`/`frm`/`fcsr` | serializing |
+| CSR | `frcsr`, `fscsr`, `frrm`, `fsrm`, `frflags`, `fsflags` (+ immediate forms), all `csrr*` on `fflags`/`frm`/`fcsr` | int (runs in EX) |
 
 The registry table in `rv32f.c` gives each entry its operand register files
 (for example `XF_` = integer rd, FP rs1 for `fcvt.w.s`), so the decoder,
@@ -71,9 +77,63 @@ number refers to.
 | UF underflow | a tiny and inexact result (tininess detected after rounding) |
 | NX inexact | the result had to be rounded |
 
-Flags are sticky: each instruction ORs its `fflags` into `fcsr` when it
-commits (`exec_commit`), and only a CSR write clears them. Squashed
-instructions never commit, so they never set a flag.
+Flags are sticky: each instruction ORs its `fflags` into `fcsr` in EX
+(`exec_execute()` in `core/exec.c`), and only a CSR write clears them. The
+batch dump decodes the register as lab sheet 5 does, flags in the order NV
+DZ OF UF NX, `none` when clear:
+
+```
+fcsr =0x00000001 (frm=0 flags: NX)
+fcsr =0x0000000a (frm=0 flags: DZ UF)      (tests/programs/fp/flags_accrual.s)
+```
+
+### fcsr in the pipeline: EX, in program order
+
+`fcsr` is written by almost every FP instruction and read by `frflags`,
+`frcsr` and every FP instruction with the `dyn` rounding mode, yet it is
+not among the registers the hazard unit compares. It needs no hazard logic
+for one structural reason (lab sheet 5): it is read and written only in EX,
+and instructions go through EX one at a time, in program order. Branches
+resolve in EX too, so no misprediction squashes an instruction that has
+reached EX. Each instruction sees the flags of every older one and none of
+a younger one: nothing to forward, nothing to stall for.
+
+| State | Written in | Read in | So |
+|-------|------------|---------|----|
+| f registers | WB | ID, or forwarded into EX | forwarding and the load-use stall, exactly as for x registers |
+| `fflags` | EX (flags of `compute`, CSR writes) | EX (CSR reads) | nothing |
+| `frm` | EX (`fsrm`, `csrw frm`) | ID (`dyn` instructions resolve their mode) | nothing: EX runs before ID within a cycle, so an older `fsrm` has always written `frm` first |
+
+So the CSR instructions are ordinary instructions: their registry entry has
+a `csr` function (`CsrFn`, `isa/zicsr.c`) that runs in EX with the
+forwarded `rs1`, and the old value goes to `rd` in WB, forwarded like any
+result. Nothing waits for them to commit; only `ecall`/`ebreak` still
+serialize. Even with `--latency hp` an `frflags` right behind a 25-cycle
+`fdiv.s` does not wait: the divide's result and flags are computed when it
+enters the divider (the result is only held back), so its flags are in
+`fcsr` from then on. `instret` read in EX adds the older instructions still
+in flight, so it is the single-cycle value.
+
+One addition to the sheet here: faults. "Never squashed after EX" holds for
+branches, not for an older instruction that faults later (a load finds its
+bad address in MEM, by which time the instruction behind it has run EX).
+When a fault reaches WB, `rollback_fcsr()` (`pipeline/pipeline_stages.c`)
+restores the `fcsr` that the oldest younger instruction found in EX
+(`PipeSlot.fcsr_before`): that undoes every younger change and keeps every
+older one. Then the younger ones are squashed, so the fault stays precise.
+`tests/programs/errors/fcsr_rollback.s` faults a load with an `fdiv.s` by
+zero and a `csrwi frm, 3` behind it, and `fcsr` must end as in the
+single-cycle model, all zero (`fcsr_rollback_slow_int.s`: the same with a
+4-cycle integer unit).
+
+If `fcsr` were written in WB instead (this simulator's design before lab
+sheet 5: flags ORed at commit, CSR instructions serializing), an `frflags`
+in EX could miss the flags of the two older instructions in MEM and WB. It
+would have to stall until they had written back, or their flags would have
+to be forwarded (ORed in from EX/MEM and MEM/WB) like a register value; and
+an `fsrm` would have to hold back every younger FP instruction until it
+committed, since they read `frm` in ID. In return, a squashed or faulting
+instruction could never have touched `fcsr`, so no rollback.
 
 ## Rounding modes
 
@@ -89,8 +149,9 @@ instructions never commit, so they never set a flag.
 5 and 6 are reserved: an instruction with such a mode, or with `dyn` while
 `frm` holds 5-7, is an illegal instruction. `exec_rounding_mode()`
 (`core/exec.c`) resolves the mode; the single-cycle model does it at decode,
-the pipeline in ID (as `frm` only changes in a serializing CSR instruction,
-the value read in ID is the right one).
+the pipeline in ID. `frm` only changes in a CSR instruction, which runs in
+EX, and an older one has always been through EX by then (EX runs before ID
+within a cycle), so the value read in ID is the right one.
 
 ## How arithmetic is computed
 
@@ -188,15 +249,23 @@ reads as NaN there; here registers start at +0.0.
 
 ## The FP unit in the pipeline
 
-| Unit | FP instructions | Integer instructions | Latency | Pipelined |
-|------|-----------------|----------------------|---------|-----------|
-| `fpadd` | add, sub, min, max, compares, conversions | - | 4 | yes |
-| `mul` | `fmul`, fused multiply-add | `mul*` | 7 | yes |
-| `div` | `fdiv`, `fsqrt` | `div*`, `rem*` | 25 | no |
-| `int` | `flw`/`fsw` (address), moves, sign injection, `fclass` | everything else | 1 | yes |
+Lab sheet 5 adds nothing to the pipeline. The operand classes in the
+registry entry (`FFF`, `XF_`, ...) tell ID which file to read, the hazard
+unit and forwarding which register file a number belongs to (`slot_writes`
+compares both), and WB which file to write. With the default 1-cycle units
+FP code runs exactly like integer code: a dependent FP instruction takes its
+operand from EX/MEM or MEM/WB, and with forwarding the only stall left is
+load-use (`flw` then a use of the loaded register: 1 stall, then MEM/WB).
 
-What this adds to the pipeline (details in 02-pipeline.md and
-03-hazards-forwarding.md):
+| Unit | FP instructions | Integer instructions | Latency (default / `--latency hp`) | Pipelined |
+|------|-----------------|----------------------|---------|-----------|
+| `fpadd` | add, sub, min, max, compares, conversions | - | 1 / 4 | yes |
+| `mul` | `fmul`, fused multiply-add | `mul*` | 1 / 7 | yes |
+| `div` | `fdiv`, `fsqrt` | `div*`, `rem*` | 1 / 25 | no |
+| `int` | `flw`/`fsw` (address), moves, sign injection, `fclass` | everything else, CSR instructions | 1 / 1 | yes |
+
+`--latency hp` (Hennessy & Patterson, beyond the sheet) adds, through the
+same hazard unit (details in 02-pipeline.md and 03-hazards-forwarding.md):
 
 * **RAW on a unit result:** a consumer waits in ID until the producer
   reaches EX/MEM, then gets the value by forwarding.
@@ -204,15 +273,12 @@ What this adds to the pipeline (details in 02-pipeline.md and
   takes one instruction at a time.
 * **WAW:** `fdiv.s f1` then `fadd.s f1`: the `fadd` waits so it finishes after
   the `fdiv`, and the final `f1` is the `fadd`'s value.
-* **Precise flags:** `fflags` is ORed in at commit, so the order instructions
-  finish in does not matter, and squashed instructions add nothing.
-* **CSR access serializes:** `fsrm`, `fsflags` and friends wait for every
-  older FP instruction to finish, so a flag read sees all of them, and a new
-  rounding mode applies exactly from the next instruction on.
+* **Still nothing for `fcsr`:** it changes in EX, which instructions enter in
+  program order, so the order they finish in does not matter.
 
-From `docs/examples/waw_structural.s` (`--batch --trace`; 0x10 is the first
-`fdiv.s`, 0x14 the `fadd.s`, 0x18 the second `fdiv.s`, 0x1c and 0x20 the
-`fmul.s`):
+From `docs/examples/waw_structural.s` (`--batch --latency hp --trace`; 0x10
+is the first `fdiv.s`, 0x14 the `fadd.s`, 0x18 the second `fdiv.s`, 0x1c and
+0x20 the `fmul.s`):
 
 ```
 [cycle 10] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB ----------   IF stall, ID stall: waw   units: fdiv.s
@@ -220,8 +286,9 @@ From `docs/examples/waw_structural.s` (`--batch --trace`; 0x10 is the first
 [cycle 37] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM ---------- | WB 0x00000014   units: fdiv.s, fmul.s, fmul.s
 ```
 
-`--latency fpadd=2,mul=3,div=10` (1-32 each) changes the units; the test
-suite also runs every program with `fpadd=1,mul=1,div=1` and
+It takes 62 cycles that way, 15 without `--latency hp` (no stall at all).
+`--latency fpadd=2,mul=3,div=10` (1-32 each) sets single units; the test
+suite also runs every program with `--latency hp` and with
 `fpadd=2,mul=3,div=5` to make sure the results never depend on timing.
 
 ## Demo
@@ -230,8 +297,9 @@ suite also runs every program with `fpadd=1,mul=1,div=1` and
 ./rvsim tests/programs/fp/special_values.s --batch --single-cycle | sed -n '/fp registers/,$p'
 ./rvsim tests/programs/fp/rounding_static.s --batch --single-cycle | tail -4
 ./rvsim tests/programs/syscalls/print_float.s --batch | head -12   # RARS-style printing
-./rvsim docs/examples/waw_structural.s --batch --diagram          # the FP units at work
-./rvsim tests/programs/hazards/long_latency.s --batch --latency div=5 | grep CPI   # 2.452, 7.143 with div 25
+./rvsim tests/programs/errors/fcsr_rollback.s --batch | grep -E 'status|fcsr'   # DZ undone by the fault
+./rvsim docs/examples/waw_structural.s --batch --latency hp --diagram   # the H&P FP units at work
+./rvsim tests/programs/hazards/long_latency.s --batch --latency hp | grep CPI   # 7.143; 1.095 by default
 ```
 
 ## Likely viva questions
@@ -253,9 +321,51 @@ suite also runs every program with `fpadd=1,mul=1,div=1` and
   was inexact, recompute in double, and if the exact value is exactly the
   midpoint between RNE's answer and its neighbour, take the neighbour
   further from zero.
-* **Why do FP instructions need WAW checks but integer ones do not?** All
-  integer ALU instructions take 1 cycle and finish in order. FP latencies
-  differ, so a later instruction can finish first.
+* **When are WAW checks needed?** Only with multi-cycle units
+  (`--latency`). By default (lab sheet 5) every unit takes 1 cycle, so
+  instructions finish EX in order and the check never fires. With
+  `--latency hp` FP latencies differ, so a later instruction can finish
+  first.
+* **Why does `fcsr` need no forwarding and no stall, when the f registers
+  do?** `fcsr` is read and written in EX, in program order, and branches
+  resolve in EX, so whatever reaches EX is on the right path: each
+  instruction sees exactly the flags of the older ones. The f registers are
+  written in WB, three stages after a value is computed, so a younger reader
+  needs forwarding (or a stall). Same machine, two pieces of state; the
+  difference is only which stage writes. Written in WB, `fcsr` would need
+  `frflags` to stall (or flags forwarded from EX/MEM and MEM/WB) and `fsrm`
+  to hold back younger FP instructions.
+* **What if an older instruction faults after a younger one changed
+  `fcsr`?** `rollback_fcsr()` restores the `fcsr` the oldest younger
+  instruction found in EX before the younger ones are squashed, so the fault
+  is precise (`tests/programs/errors/fcsr_rollback*.s`). That is an
+  addition to the sheet, whose argument only covers branches.
+* **FP added a second register file, a third source and a status register.
+  Why did the pipeline not need changing?** (1) Operand metadata lives in
+  the registry entry (`rd_class` ... `rs3_class`, `has_rm`, `match_rs2`),
+  not in pipeline code, so an entry like `fadd.s`'s `FFF` is all it takes.
+  (2) Registers carry their file: the hazard unit and forwarding compare
+  (`RegClass`, number) pairs (`slot_writes`), the counterpart of the sheet's
+  unified numbers 0-63, so `t0` and `ft0` never match and FP dependences
+  are seen like integer ones. (3) `flw`/`fsw` are ordinary loads and stores
+  (`.mem = MEM_LOAD`/`MEM_STORE`) through MEM; only the register file
+  differs. The thing added in advance: the third source, `rs3`/`src3`,
+  read in ID and forwarded in EX, for the fused multiply-adds.
+* **What does `fcvt.w.s` give for 2.5, -2.5 and 3.5?** rne / rtz / rdn / rup
+  / rmm: 2.5 gives 2, 2, 2, 3, 3; -2.5 gives -2, -2, -3, -2, -3; 3.5 gives
+  4, 3, 3, 4, 4 (all with NX). 2.5 and 3.5 are both ties, and rne picks the
+  even neighbour: 2 for 2.5, 4 for 3.5. Rounding half away from zero would
+  give 3 and 4, and only 2.5 would show the bug.
+* **Why does min_subnormal * 1.0 raise nothing, but FLT_MIN * FLT_MIN UF and
+  NX?** UF means tiny *and* inexact. 1.4E-45 * 1.0 is subnormal but exact,
+  so no flag. FLT_MIN squared (2^-252) is far below the smallest subnormal,
+  rounds to +0, and is inexact: UF and NX. Hence OF and UF always come with
+  NX.
+* **Why does `fneg.s` of a signalling NaN keep it and raise nothing, while
+  `fadd.s` gives `0x7fc00000` and NV?** `fneg.s` is `fsgnjn.s fd, fs, fs`, a
+  bit operation on the sign: `0x7fa00000` becomes `0xffa00000`, payload and
+  all, no flag. `fadd.s` is arithmetic: a signalling NaN operand is invalid
+  (NV), and every NaN arithmetic produces is the canonical NaN.
 * **What does `-frounding-math` do?** It tells GCC that the rounding mode
   can change at run time, so it must not evaluate FP expressions at compile
   time or assume round-to-nearest.
@@ -265,9 +375,11 @@ suite also runs every program with `fpadd=1,mul=1,div=1` and
 | Change | Where |
 |--------|-------|
 | a new FP instruction | a row in `rv32f[]` in `isa/rv32f.c` with a compute function, operand classes (`FFF`, `XF_`, ...), `has_rm` and `unit` |
-| a separate FP multiplier (not shared with `mul`) | a new `FuncUnit` in `core/isa_registry.h`, a row in `functional_units_default()`, `.unit` in the `fmul`/`fmadd` rows |
+| a separate FP multiplier (not shared with `mul`) | a new `FuncUnit` in `core/isa_registry.h`, a row in `functional_units_default()` (and `functional_units_hp()`), `.unit` in the `fmul`/`fmadd` rows |
 | pipelined divider | `pipelined = true` for `div` in `functional_units_default()` |
-| different latencies | `functional_units_default()`, or `--latency` |
+| different latencies | `functional_units_default()` (1 each, the sheet's), `functional_units_hp()` (`--latency hp`), or `--latency U=N` |
+| `fcsr` written in WB instead of EX | OR the flags in `exec_commit()` instead of `exec_execute()`; give the CSR instructions an `execute` function (serializing) again, or stall a CSR access while an older FP instruction is in flight; `rollback_fcsr()` is then unnecessary |
+| the `fcsr` line in the dump | `print_fp_registers()` in `ui/cli_display.c` |
 | default rounding mode when the operand is omitted | `fields()` in `assembler/asm_instr.c` (`RM_DYN`) |
 | print FP registers as floats only | `print_fp_registers()` in `ui/cli_display.c` |
 | D extension | 64-bit FP registers, NaN-boxing for single values, a new `isa/rv32d.c` |

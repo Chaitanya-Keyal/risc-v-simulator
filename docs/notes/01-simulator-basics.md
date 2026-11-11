@@ -11,8 +11,8 @@ split across five stages. Now the function only computes (`compute`, pure:
 operands in, results out), and the entry also says which register file each
 operand lives in, whether it is a load or store, whether it is a branch, and
 which functional unit runs it. `core/exec.c` holds the datapath steps (read
-operands, memory access, commit) that both the single-cycle model and the
-pipeline call, so both always produce the same state.
+operands, execute, memory access, commit) that both the single-cycle model
+and the pipeline call, so both always produce the same state.
 
 ## The handout's design
 
@@ -38,7 +38,8 @@ Status codes replace exceptions everywhere: `CPU_ILLEGAL_INSTRUCTION`,
 | only integer registers | `RegClass` per operand (`rd_class`, `rs1_class`, ...): `REG_INT` or `REG_FP`. `fregs[32]` and `fcsr` were added to `CPUState`. |
 | matching on opcode/funct3/funct7 only: `fcvt.w.s` and `fcvt.wu.s`, or `ecall` and `ebreak`, differ only in the rs2 field; FMA keeps a register (rs3) where funct7 would be | each entry gets a `(mask, match)` pair, built by `register_instruction()`; `match_rs2` adds the rs2 field, `FMT_R4` matches only bits 26:25 |
 | the pipeline needs to know what an instruction does without running it | metadata: `mem` + `mem_bytes` + `mem_signed`, `ctrl` (branch/jal/jalr), `unit` (functional unit), `has_rm` |
-| `ecall` and CSR instructions need the whole machine | they keep the old `ExecuteFn` signature as `execute`; such instructions are *serializing* and run when they commit (see 02-pipeline.md) |
+| CSR instructions read and write a CSR as well as registers | a third kind of behaviour, `csr` (a `CsrFn`: `bool f(CPUState*, const DecodedInstr*, ExecCtx*)`): like `compute` it takes its operand in `x.src1` (or the 5-bit immediate) and leaves rd's value in `x.result`, but it may also read and write the CSRs; it returns false (changing nothing) for an illegal access. It runs where `compute` runs (EX in the pipeline, lab sheet 5) |
+| `ecall` and `ebreak` need the whole machine | they keep the old `ExecuteFn` signature as `execute`; such instructions are *serializing* and run when they commit (see 02-pipeline.md) |
 
 The handout README's way of adding an instruction still works: a positional
 entry `{"mul", 0x33, 0x0, 0x01, FMT_R, exec_mul}` fills `execute`, so it
@@ -97,19 +98,22 @@ multi-byte values are assembled byte by byte, little-endian.
    mode.
 3. **Read operands:** `exec_begin` + `exec_read_operands` put
    `regs[sp]` into `x.src1`, using each operand's register class.
-4. **Execute:** `h->compute(&x)` sets `x.addr = src1 + 8`.
+4. **Execute:** `exec_execute` calls `h->compute(&x)`, which sets
+   `x.addr = src1 + 8`, and ORs `x.fflags` (the FP exception flags, none
+   here) into `fcsr`. For a CSR instruction it calls `h->csr` instead.
 5. **Memory:** `exec_memory_access` sees `MEM_LOAD`, 4 bytes, and puts the
    word in `x.result`. Out of range gives `fault_memory("lw", addr)`.
-6. **Write back:** `exec_commit` writes `x.result` to `a0`, ORs `x.fflags`
-   into `fcsr`, counts the instruction.
+6. **Write back:** `exec_commit` writes `x.result` to `a0` and counts the
+   instruction.
 7. **Next pc:** `pc = x.taken ? x.target : pc + 4`.
 
 The pipeline calls the same functions: step 3 in ID, 4 in EX, 5 in MEM, 6 in
 WB. The fault messages come from the same `fault_*` functions, so both
 models even fail with the same text.
 
-Serializing instructions skip steps 3-6: `exec_commit_serializing` calls
-`h->execute(cpu, mem, instr)`, as the handout did for everything.
+Serializing instructions (`ecall`, `ebreak`) skip steps 3-6:
+`exec_commit_serializing` calls `h->execute(cpu, mem, instr)`, as the
+handout did for everything.
 
 ## The assembler
 

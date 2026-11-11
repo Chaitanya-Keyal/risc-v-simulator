@@ -62,6 +62,13 @@ architectural state correct under every model and option.
   and `jalr` costs 2 cycles every time. It gives cycle and mispredict tables
   for four programs (`t1`-`t4`) and requires the identity `cycles = retired
   + 4 + 2 x redirects + stalls`.
+* Simulator lab sheet 5 adds RV32F through the ISA registry, with no
+  change to the pipeline: every instruction (FP included) spends one cycle
+  in EX, `fcsr` is read and written in EX in program order (so it needs no
+  forwarding and no stall), and the batch dump ends with `fcsr
+  =0x00000001 (frm=0 flags: NX)`. It gives figures for four FP programs
+  under both hazard units, lists the IEEE special cases, and names four
+  places where RARS 1.6 deviates from the spec (the spec wins).
 
 ## Assumptions
 
@@ -94,8 +101,8 @@ Each assumption, and why it was made.
    (checked by the test suite), so the choice only changes timing.
 4. **Cycle counts follow the lab sheets where they are specific, and are
    design choices elsewhere.** The sheets fix the pipeline's timing,
-   forwarding and prediction; the FP unit latencies are not fixed yet.
-   Registers, memory, status and output never depend on timing.
+   forwarding, prediction and (sheet 5) single-cycle FP units. Registers,
+   memory, status and output never depend on timing.
 5. **`--max-cycles N` bounds the number of instructions** (default
    1,000,000, as in the handout). In the single-cycle model one instruction
    is one cycle, exactly the handout's loop. The pipeline issues at most N
@@ -198,7 +205,9 @@ Each assumption, and why it was made.
     RARS 1.6 differs.** RARS rounds `fcvt` ties away from zero, compares
     infinities wrongly in `flt`/`fle`, misses the invalid flag for
     `inf * 0 + qNaN` and detects tininess before rounding.
-    `tests/programs/README.md` lists each case.
+    `tests/programs/README.md` lists each case. Lab sheet 5 lists four of
+    them (sNaN arithmetic, `fmadd.s(inf, 0, qNaN)`, `fcvt.w.s` ties,
+    `fcvt.wu.s` of a negative) and says the same: trust the spec.
 23. **FP instructions default to the dynamic rounding mode (`dyn`)**, like
     RARS and GNU, so `frm` decides.
 24. **`ebreak` stops the machine with status `HALTED`.** There is no
@@ -230,19 +239,31 @@ Each assumption, and why it was made.
     free; `jalr` targets come from a register, so they are predicted as
     `pc + 4`. `static-nt` stands for no prediction hardware at all: IF
     always fetches `pc + 4`, so every taken branch and every jump redirects.
-30. **Functional units follow Hennessy & Patterson, Appendix C:** integer 1
-    cycle; FP add/convert/compare 4 cycles, pipelined; multiply (integer, FP,
-    fused) 7 cycles, pipelined; divide and square root (integer and FP) 25
-    cycles, not pipelined. `--latency` changes them (1 to 32 cycles).
-31. **One instruction per cycle can leave EX.** Two instructions that would
-    finish in the same cycle cause a structural stall; WAW hazards stall so
-    a fast instruction never overtakes a slow one that writes the same
-    register.
-32. **`ecall`, `ebreak` and CSR instructions run at WB** and start only when
-    nothing older is still in a functional unit. A CSR instruction also
-    holds everything younger back until it has committed (it may change
-    `frm`). `ecall` and `ebreak` do not, as in the lab sheet; an instruction
-    that reads `a0` or `fa0`, which an `ecall` may write, waits for it.
+30. **Every EX unit takes 1 cycle by default, FP and M included**, as in lab
+    sheet 5's pipeline (its `t1_fp_arith.s` takes 36 + 4 + 1 cycles).
+    Multi-cycle units are kept as an option: `--latency hp` is Hennessy &
+    Patterson's Appendix C (FP add/convert/compare 4 cycles, pipelined;
+    multiply, integer, FP and fused, 7, pipelined; divide and square root
+    25, not pipelined), and `--latency U=N,...` sets single units (1 to
+    32 cycles). The test suite runs every program with `hp` and with an
+    unusual setting too.
+31. **One instruction per cycle can leave EX.** With multi-cycle units, two
+    instructions that would finish in the same cycle cause a structural
+    stall, and WAW hazards stall so a fast instruction never overtakes a
+    slow one that writes the same register. With the default 1-cycle units
+    neither can happen.
+32. **`fcsr` lives in EX; `ecall` and `ebreak` run at WB.** The CSR
+    instructions run in EX in program order, like any other instruction
+    (operands forwarded, rd written in WB), and FP flags are ORed into
+    `fcsr` in EX, as lab sheet 5 specifies: nothing waits for a CSR
+    instruction. Our one addition: when an older instruction faults after a
+    younger one has changed `fcsr`, the fault restores the `fcsr` the
+    oldest younger instruction found, so faults stay precise. `instret`
+    read in EX counts older instructions still in flight, so it equals the
+    single-cycle value. `ecall` and `ebreak` start only when nothing older
+    is still in a functional unit, and younger instructions keep moving
+    behind them, as in the lab sheets; an instruction that reads `a0` or
+    `fa0`, which an `ecall` may write, waits for it.
 33. **Statistics count committed instructions only.** Stalls, redirects,
     branches, jumps and forwards are added when an instruction commits, so
     instructions fetched behind the exit `ecall` count nothing and `cycles

@@ -5,9 +5,10 @@
 The course's labs build this simulator one piece at a time on the handout
 `riscv_sim_base`. Simulator lab sheet 2 (week 7) is the pipeline with
 stalling, lab sheet 3 (after the midsem) adds the hazard detection unit,
-forwarding and load-use detection, and lab sheet 4 adds branch prediction.
-All three sheets' reference figures are reproduced exactly. Sheets 2 and 3
-in the summary line lab sheet 3 asks for:
+forwarding and load-use detection, lab sheet 4 adds branch prediction and
+lab sheet 5 floating point (RV32F). All four sheets' reference figures are
+reproduced exactly. Sheets 2 and 3 in the summary line lab sheet 3 asks
+for:
 
 ```
 $ ./rvsim tests/sample1_sum_loop.s --pipeline
@@ -29,9 +30,20 @@ cycles          = 45        retired + 4 + 2 x redirects + stalls
 mispredicts     = 2         ... of which the guess was wrong
 ```
 
-The last lab (an FP unit) is already here too: RV32F with multi-cycle FP
-units. When its sheet arrives, the defaults may need to follow it the way
-they now follow sheets 2-4.
+and sheet 5 in the same block plus its `fcsr` line:
+
+```
+$ ./rvsim tests/t1_fp_arith.s --batch
+...
+fcsr =0x00000001 (frm=0 flags: NX)
+...
+cycles          = 41        retired + 4 + 2 x redirects + stalls
+stalls          = 1
+forwards        = 11
+```
+
+How to run all of it for a demo or an evaluation: `RUNNING.md` at the top
+of the repository.
 
 ## Where the labs are
 
@@ -44,7 +56,7 @@ they now follow sheets 2-4.
 | **Simulator lab sheet 2** (W7) | **a five-stage pipeline: naive stalling, branches resolved in EX** | `--pipeline`, 02-pipeline.md, this file |
 | **Simulator lab sheet 3** (post-midsem) | **data hazards: hazard detection unit, forwarding, load-use detection** | `--pipeline-forward`, 03-hazards-forwarding.md, this file |
 | **Simulator lab sheet 4** | **branch prediction: not-taken, btfn, 1-bit, 2-bit** | `--predictor`, 04-branch-prediction.md, this file |
-| next: FP unit | floating point | RV32F and the FP units, 05-floating-point.md |
+| **Simulator lab sheet 5** | **floating point: RV32F through the registry, fcsr** | `isa/rv32f.c`, `isa/zicsr.c`, 05-floating-point.md, this file |
 
 The copy of sheet 2 we have mentions Tasks 4 (the hazard check), 5 (flushes)
 and 6 (the `main.c`/Makefile edits) and an Appendix A with
@@ -399,6 +411,106 @@ kept: `--pipeline` and `--pipeline-forward` redirect IF in the same cycle
 (12 on `t1`) counts something narrower than our forwarded operands (20 on
 `t1`, sheet 3's definition, which matched sheet 3's tables); the sheet does
 not require it to match.
+
+## Simulator lab sheet 5, task by task
+
+Sheet 5 adds RV32F without touching the pipeline: handlers registered with
+their encodings and operand metadata, and the decoder, assembler, hazard
+unit and forwarding pick them up. Two things it fixes for the pipeline:
+**every instruction spends one cycle in EX** (FP included), and **`fcsr` is
+read and written in EX**, in program order, so it needs no forwarding and no
+stall. Both are now the defaults here (the multi-cycle units are kept as
+`--latency hp`).
+
+| Sheet | Here |
+|-------|------|
+| `core/cpu_state.*`: `fregs[32]`, `fcsr`, `cpu_read_freg`/`cpu_write_freg`, `cpu_raise_fflags`, `cpu_frm` | `core/cpu_state.*`: `fregs`, `fcsr`, `cpu_read_freg`/`cpu_write_freg`; flags are ORed into `fcsr` by `exec_execute()` (`core/exec.c`) |
+| `register_instruction_ex(handler, flags, rs2_sel)`: `IF_RD_FP`, `IF_RS1_FP`, `IF_RS2_FP`, `IF_RS3_FP`, `IF_HAS_RM`, `IF_RS2_FIXED` | `InstructionHandler` fields `rd_class`/`rs1_class`/`rs2_class`/`rs3_class = REG_FP`, `has_rm`, `match_rs2`/`rs2` (`core/isa_registry.h`) |
+| unified register numbers (x1-x31 = 1-31, f0-f31 = 32-63) for the hazard unit | a register class next to each number: `slot_writes(slot, cls, reg)` and `hazard_find_producer()` compare (class, number), so an f register never matches an x register and f0 is ordinary |
+| the third source `src3` and its forwarding select `fwd3` | `x.src3`, forwarded by `forward()` in `stage_ex()` like `src1`/`src2` |
+| `isa/fp_helpers.c`: `f_of`/`bits_of`, `resolve_rm`, `host_mode`, `fflags_of`, `d2f`, `fp_arith` | `isa/rv32f.c` and `core/exec.c`: `exec_rounding_mode()` (= `resolve_rm`), host rounding through `<fenv.h>`, flags from `fetestexcept`, the RMM tie fix-up, canonical NaN |
+| `isa/zicsr.c`, the six CSR instructions (given) | `isa/zicsr.c`, now `CsrFn` handlers that run in EX |
+| Task 1: `flw`, `fsw`, sign injection, `fmv.x.w`/`fmv.w.x`, `fclass.s` | `isa/rv32f.c` |
+| Task 2: `fadd.s` ... `fsqrt.s`, the four fused multiply-adds, five rounding modes | `isa/rv32f.c` |
+| Task 3: `feq`/`flt`/`fle`, `fmin`/`fmax`, the four conversions | `isa/rv32f.c` |
+| Task 4: the five sticky flags, `frflags`/`fsflags`/`frrm`/`fsrm` | flags accrue in EX; the pseudo-instructions are in the assembler |
+| `--batch` decodes fcsr: `fcsr =0x00000001 (frm=0 flags: NX)` | `print_fp_registers()` in `ui/cli_display.c` |
+
+### The sheet's verification, here
+
+```bash
+# Step 1: x registers, f registers and fcsr must match the oracle
+for f in tests/*.s; do
+  ./rvsim $f --batch --single-cycle > ref.txt
+  ./rvsim $f --batch               > got.txt
+  diff <(grep -E '^(x|f)' ref.txt) <(grep -E '^(x|f)' got.txt) >/dev/null \
+     && echo "$f MATCH" || echo "$f MISMATCH"
+done
+# Step 2: the numbers, under both hazard units
+./rvsim tests/t4_fp_program.s --batch                  # 159 cycles, prints 12000014141000
+./rvsim tests/t4_fp_program.s --batch --hazard stall   # 261 cycles
+```
+
+(With the pipeline, `grep '^f'` also catches the statistics lines
+`forwards` and `flushes`, which differ by design; `tests/check_cli.py`
+compares only the register and `fcsr` lines.)
+
+The four programs were not handed out with the sheet, so they are rebuilt
+from its description: `t1_fp_arith.s` (the arithmetic, with the sheet's
+`flw` -> `fmul.s` load-use pair), `t2_conversions.s` (every rounding mode,
+statically and through `frm`, the 1 + 2^-24 tie, saturation),
+`t3_special_values.s` (the appendix's 19 cases, each flag isolated with
+`frflags`/`fsflags`) and `t4_fp_program.s` (a dot product, Newton's method
+for sqrt(2) and a Horner evaluation; prints `12000014141000`). Every figure
+of the sheet's table comes out exactly, forwards included, and
+`tests/check_cli.py` requires them:
+
+| Program | Instrs | forward: cycles / stalls / forwards / CPI | stall: cycles / stalls / CPI |
+|---|---|---|---|
+| `t1_fp_arith.s` | 36 | 41 / 1 / 11 / 1.139 | 56 / 16 / 1.556 |
+| `t2_conversions.s` | 109 | 113 / 0 / 47 / 1.037 | 167 / 54 / 1.532 |
+| `t3_special_values.s` | 72 | 76 / 0 / 7 / 1.056 | 85 / 9 / 1.181 |
+| `t4_fp_program.s` | 133 | 159 / 14 / 61 / 1.195 | 261 / 116 / 1.962 |
+| total | 350 | 389 / 15 / 126 / 1.111 | 569 / 195 / 1.626 |
+
+`t4` also has 4 redirects (its two loops each miss on the first trip and the
+exit under `2bit`): 133 + 4 + 2 x 4 + 14 = 159. The 15 stalls with
+forwarding are all `flw` -> FP use (1 in `t1`, 14 in `t4`'s dot-product
+loop).
+
+### The report questions, briefly
+
+1. **The table:** matched exactly (above).
+2. **Why the pipeline needed no change:** operand metadata lives in the
+   registry entry (which file each operand is in), so the hazard unit and
+   forwarding compare (file, number) pairs without knowing what a float is;
+   `flw`/`fsw` are ordinary loads and stores to the MEM stage; and the
+   pipeline was already generic over the registry. The one thing added in
+   advance for FP: the third source operand (`rs3`, forwarded like the other
+   two) for the fused multiply-adds.
+3. **Why `fcsr` needs no forwarding or stall:** it is read and written in
+   EX, in program order, and anything in EX is certain to retire (branches
+   resolve in EX). The f registers are written in WB, so a consumer in EX
+   needs forwarding. If `fcsr` were written in WB, `frflags` in EX would
+   miss the flags of the two instructions ahead of it: it would need
+   forwarding from EX/MEM and MEM/WB, or a stall. (Our one addition: a fault
+   in an older instruction restores `fcsr`, so faults stay precise.)
+4. **`fcvt.w.s`:** 2.5 -> 2, 2, 2, 3, 3 (rne, rtz, rdn, rup, rmm); -2.5 -> -2,
+   -2, -3, -2, -3; 3.5 -> 4, 3, 3, 4, 4. Under rne a tie goes to the even
+   neighbour: 2 for 2.5, 4 for 3.5. `t2_conversions.s` checks all of them.
+5. **UF:** it needs a result that is tiny *and* inexact. `min_subnormal *
+   1.0` is exactly representable, so nothing is raised; `FLT_MIN * FLT_MIN`
+   (2^-252) rounds to +0, so UF and NX.
+6. **`fneg.s` vs `fadd.s` of an sNaN:** `fneg.s` is `fsgnjn.s`, a sign-bit
+   operation that never looks at the value: 0xffa00000, no flag. `fadd.s` is
+   arithmetic: an sNaN operand is invalid (NV) and the result is the
+   canonical NaN 0x7fc00000.
+7. **RARS deviations:** the four the sheet lists are in
+   `tests/programs/README.md` too; the spec wins (assignment.md,
+   assumption 22).
+8. **Why forwarding matters more for FP:** Newton's and Horner's steps each
+   consume the previous step's result immediately, so without forwarding
+   almost every instruction waits 3 cycles: 261 cycles against 159.
 
 ## Differences from the sheets, and why
 

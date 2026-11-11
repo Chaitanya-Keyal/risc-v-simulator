@@ -9,16 +9,19 @@ with an IF/ID, ID/EX, EX/MEM and MEM/WB latch between them. Each latch is a
 EX, ID, IF); each reads the latch in front of it as it was at the start of
 the cycle (`cur`) and writes the latch behind it (`next`), and at the end
 `cur = next`, like hardware registers loading on one clock edge. EX holds
-functional units with different latencies (int 1, FP add 4, multiply 7,
-divide 25 cycles), so an instruction can sit in EX for several cycles while
+four functional units (int, FP add, multiply, divide). By default each takes
+1 cycle, as in lab sheet 5's pipeline; `--latency hp` gives Hennessy &
+Patterson's multi-cycle units (FP add 4, multiply 7, divide 25 cycles, not
+pipelined), and then an instruction can sit in EX for several cycles while
 younger ones pass it. Faults are raised only in WB, so wrong-path
 instructions never fault and the final state always equals the single-cycle
 model's.
 
 The pipeline is the default model: `./rvsim prog.s --batch` runs lab sheet
 4's configuration (hazard unit `forward`, predictor `2bit`, a mispredict
-costs 2 cycles); `--single-cycle` is the reference. `./rvsim prog.s
---pipeline` runs the pipeline of simulator lab sheet 2 (hazard unit `stall`,
+costs 2 cycles) with lab sheet 5's 1-cycle units; `--single-cycle` is the
+reference. `./rvsim prog.s --pipeline` runs the pipeline of simulator lab
+sheet 2 (hazard unit `stall`,
 no prediction, branches and jumps resolved in EX with a 1-cycle flush);
 `--pipeline-forward` adds lab sheet 3's forwarding unit and load-use
 detection; both reproduce their sheet's reference figures exactly.
@@ -32,9 +35,9 @@ the sheets' tasks to this code.
 |-------|---------------------------------|------|
 | IF | `stage_if` | reads the word at `fetch_pc`, decodes it, asks the predictor (`predict_next`), sets `fetch_pc` to the guess |
 | ID | `stage_id` | resolves the rounding mode, asks the hazard unit (`p->hazard->check`); if clear, reads the operands (`exec_read_operands`) into ID/EX; if not, holds the instruction (IF stalls too) |
-| EX | `stage_ex` | applies forwarding (`forward`), runs `compute`, resolves branches (`resolve_control`), then holds the instruction for its unit's latency |
+| EX | `stage_ex` | applies forwarding (`forward`), runs `compute` and ORs its FP flags into `fcsr`, or does a CSR access (`exec_execute`), resolves branches (`resolve_control`), then holds the instruction for its unit's latency |
 | MEM | `stage_mem` | does the load/store (`exec_memory_access`); a bad address becomes a fault in the slot |
-| WB | `stage_wb` | commits: writes the register (`exec_commit`), runs a serializing instruction, or raises the slot's fault |
+| WB | `stage_wb` | commits: writes the register (`exec_commit`), runs `ecall`/`ebreak`, or raises the slot's fault |
 
 ## The latch: `PipeSlot`
 
@@ -47,9 +50,10 @@ Defined in `pipeline_state.h`:
 | `pc`, `raw`, `d`, `h` | the instruction, its decoded fields and its registry entry (`h` is NULL if fetch or decode failed) |
 | `predicted_next` | where IF went after it; EX compares this with the real next pc |
 | `prediction` | what the branch predictor returned, handed back on update |
-| `fault` | a pending fault (fetch, illegal, bad rounding mode, memory), raised in WB |
+| `fault` | a pending fault (fetch, illegal, bad rounding mode, illegal CSR access, memory), raised in WB |
 | `x` | the `ExecCtx`: operand values from ID, results from EX and MEM |
 | `latency`, `ex_done` | how many cycles it needs in EX, and the cycle in which it finishes |
+| `executed`, `fcsr_before` | it has run its EX work, and the `fcsr` it found there (for a fault in an older instruction to restore) |
 
 `Pipeline` (same file) holds `cur` and `next` (the four latches),
 `fu[]` (instructions still inside a functional unit), `fetch_pc`, the hazard
@@ -60,7 +64,7 @@ unit, the predictor, the unit latencies and the statistics.
 ```c
 stage_wb(p, cpu, mem);   /* may end the program */
 stage_mem(p, mem);
-stage_ex(p);
+stage_ex(p, cpu);        /* reads and writes fcsr */
 stage_id(p, cpu);
 stage_if(p, mem);
 p->cur = p->next;        /* the clock edge */
@@ -148,8 +152,8 @@ room again; the trace shows IF waiting on it in cycle 9. Without forwarding
 03-hazards-forwarding.md).
 
 A longer chart with a branch loop, squashed wrong-path fetches and the FP
-units comes from `./rvsim docs/examples/hazards.s --batch --diagram`. Two
-slices of it, cycles 8-21 and 17-36:
+units comes from `./rvsim docs/examples/hazards.s --batch --latency hp
+--diagram`. Two slices of it, cycles 8-21 and 17-36:
 
 ```
                                 8   9   10  11  12  13  14  15  16  17  18  19  20  21
@@ -184,18 +188,27 @@ The last `bne` falls through but was predicted taken, so the `addi` and
 `bne` fetched behind it are squashed. Each `fcvt.s.w` spends 4 cycles in the
 FP adder (`EX EX EX EX`); the `fdiv.s` waits in ID for both, then occupies
 the divider for 25 cycles while the `fadd.s` waits in ID for its result.
+Without `--latency hp` the first slice is the same, but every FP
+instruction has one `EX`, each gets its operands forwarded like an `add`,
+and the program ends in cycle 27 instead of 56.
 
 ## Multi-cycle EX: functional units
 
 Every instruction goes through one of four units (`unit` in its registry
 entry, latencies in `functional_units.c`):
 
-| Unit | Instructions | Latency | Pipelined |
+| Unit | Instructions | Latency (default / `--latency hp`) | Pipelined |
 |------|--------------|---------|-----------|
-| `int` | integer ALU, loads/stores (address), branches, FP moves, sign injection, `fclass` | 1 | yes |
-| `fpadd` | `fadd`, `fsub`, `fmin`, `fmax`, `feq`/`flt`/`fle`, all `fcvt` | 4 | yes |
-| `mul` | `mul*`, `fmul`, the four fused multiply-adds | 7 | yes |
-| `div` | `div*`, `rem*`, `fdiv`, `fsqrt` | 25 | no |
+| `int` | integer ALU, loads/stores (address), branches, CSR instructions, FP moves, sign injection, `fclass` | 1 / 1 | yes |
+| `fpadd` | `fadd`, `fsub`, `fmin`, `fmax`, `feq`/`flt`/`fle`, all `fcvt` | 1 / 4 | yes |
+| `mul` | `mul*`, `fmul`, the four fused multiply-adds | 1 / 7 | yes |
+| `div` | `div*`, `rem*`, `fdiv`, `fsqrt` | 1 / 25 | no |
+
+The default is lab sheet 5's pipeline, where every instruction, FP and M
+included, spends one cycle in EX. `--latency hp` is Hennessy & Patterson's
+(Appendix C) units, an extension beyond the sheet; `--latency U=N,...`
+(1-32) sets single units, and a second `--latency` changes only the units
+it names (`--latency hp --latency div=5`).
 
 In `stage_ex`, the instruction coming out of ID/EX computes its result at
 once, gets `ex_done = cycle + latency - 1` and is added to `fu[]`. Every cycle
@@ -205,20 +218,24 @@ makes the unit take `latency` cycles. ID guarantees that at most one
 instruction finishes per cycle and that an unpipelined unit is never given a
 second instruction (structural hazards, 03-hazards-forwarding.md).
 
-Instructions can therefore finish out of program order: an `addi` issued
+With all latencies 1 (the default) instructions leave EX in program order
+and the structural, WAW and precise checks below never fire. With
+`--latency`, instructions can finish out of program order: an `addi` issued
 after an `fdiv` reaches WB long before it. That is safe because:
 
 * RAW hazards make any reader wait for its producer;
 * WAW hazards stop a fast instruction from overtaking a slow one that writes
   the same register;
-* only loads and stores can still fault once they are in EX (an illegal or
-  unfetchable word and an invalid rounding mode are caught before EX), and
-  ID never lets an instruction finish EX before an older load or store that
-  is still in a unit (`precise` stall, in `hazard_check_common()`). With
-  the default latencies that cannot happen anyway, as loads and stores take
-  the 1-cycle integer unit; it matters with `--latency int=3` or more,
-  where a 1-cycle `fadd` could otherwise commit before an older faulting
-  `lw` reached WB.
+* an illegal or unfetchable word and an invalid rounding mode are caught
+  before EX, and ID never lets an instruction finish EX before an older
+  load or store that is still in a unit (`precise` stall, in
+  `hazard_check_common()`), as a load or store only finds a bad address in
+  MEM. With the default latencies, and with `hp`, that cannot happen
+  anyway, as loads and stores take the 1-cycle integer unit; it matters
+  with `--latency int=3` or more, where a 1-cycle `fadd` could otherwise
+  commit before an older faulting `lw` reached WB;
+* `fcsr` is changed in EX, which instructions enter in program order, so the
+  flags never depend on the order instructions finish in.
 
 ## Fetch and branch prediction
 
@@ -266,29 +283,39 @@ redirect. What it costs depends on when IF hears about it:
 `stage_if()` does both (`p->late_redirect` picks). A redirect from WB (after a
 serializing instruction; no handler causes one now) is always taken at once.
 
-## Serializing instructions
+## Serializing instructions: `ecall` and `ebreak`
 
-`ecall`, `ebreak` and the CSR instructions do their work with the old
-"whole machine" function at commit (WB), reading and writing registers,
-`fcsr` and memory directly, as the lab sheet's WB calls the registry's
-handler for `ecall`. Rules in `hazard_check_common()` make that safe:
+`ecall` and `ebreak` do their work with the old "whole machine" function at
+commit (WB), reading and writing registers and memory directly, as the lab
+sheet's WB calls the registry's handler for `ecall`. Rules in
+`hazard_check_common()` make that safe:
 
 1. Such an instruction leaves ID only when no older instruction is still in
    a functional unit. Older ones in EX/MEM or MEM/WB commit before it
    reaches WB, so the handler sees exactly the state the single-cycle model
-   would.
-2. Nothing younger leaves ID while a CSR instruction is in EX/MEM or MEM/WB:
-   `fsrm` changes how later FP instructions round, and they read `frm` at
-   issue.
-3. `ecall` and `ebreak` do not hold younger instructions back (the lab
-   sheet's `ecall` does not either). Only one that reads `a0` or `fa0`, which
-   an `ecall` may write (read int, sbrk, read float, ...), waits until the
-   `ecall` has committed. Memory needs no care: WB runs before MEM within a
-   cycle, so a younger load or store sees what the handler did.
+   would. (With 1-cycle units nothing is ever still in a unit, so this only
+   costs cycles with `--latency`.)
+2. They do not hold younger instructions back (the lab sheet's `ecall` does
+   not either). Only one that reads `a0` or `fa0`, which an `ecall` may
+   write (read int, sbrk, read float, ...), waits until the `ecall` has
+   committed. Memory needs no care: WB runs before MEM within a cycle, so a
+   younger load or store sees what the handler did.
 
 The waiting shows up as `serialize` (or `raw`) stall cycles. When the exit
 `ecall` commits, `pipeline_cycle()` stops right after WB; the instructions
 behind it never commit, and what they cost is not counted.
+
+The CSR instructions (`csrrw` ... `csrrci`, so `fsflags`, `frflags`, `fsrm`,
+`frcsr`, `csrr`, ...) are not serializing any more (lab sheet 5). Their
+registry entry has a `csr` function (`CsrFn`) instead of `compute`: it runs
+in EX, in program order, with the forwarded `rs1`, reads and writes the CSR
+there and leaves the old value in `x.result`, which is written to `rd` in WB
+and forwarded like any result. Nothing waits for them to commit. That works
+because `fcsr` is only ever read and written in EX: FP flags are ORed in
+there too, and the dynamic rounding mode, read in ID, is read after any
+older `fsrm` has run EX (EX runs before ID within a cycle). A CSR read of
+`instret` in EX adds the older instructions still in flight, so it gives the
+single-cycle value.
 
 ## Counting cycles: stalls and flushes
 
@@ -312,7 +339,7 @@ redirects       = 2         mispredicts + jalr
 squashed        = 4         instructions thrown away (2 per redirect)
 stall kinds     = raw 0, load-use 0, waw 0, structural 0, serialize 0, precise 0
 forwarded from  = EX/MEM 11, MEM/WB 9
-EX units        = int 1, fpadd 4, mul 7, div 25 (not pipelined)
+EX units        = int 1, fpadd 1, mul 1, div 1 (not pipelined)
 pipeline: mode=forward cycles=45 retired=37 stalls=0 flushes=4 CPI=1.216 fwd_ex=11 fwd_mem=9 load_use=0
 ```
 
@@ -347,17 +374,24 @@ checks the identity for every program in every pipeline configuration.
 A slot that faulted (fetch out of range, unknown word, bad rounding mode, bad
 data address) carries the fault down to WB. In `stage_wb`:
 
-1. Every younger instruction (`seq` greater) still in a latch or unit is
+1. Younger instructions that already ran EX may have changed `fcsr` there
+   (flags, a CSR write). `rollback_fcsr()` puts back the `fcsr` the oldest
+   of them found (`fcsr_before`), which undoes all of them and keeps
+   everything older did (`tests/programs/errors/fcsr_rollback*.s`).
+2. Every younger instruction (`seq` greater) still in a latch or unit is
    squashed (`squash_younger`) and fetching stops.
-2. Older instructions still in a long-latency unit finish and commit
+3. Older instructions still in a long-latency unit finish and commit
    normally ("draining").
-3. When the pipeline is empty, the fault is applied: status, message, and
+4. When the pipeline is empty, the fault is applied: status, message, and
    `pc` = the faulting instruction.
 
 `docs/examples/precise_fault.s` faults on a load while an older `fsqrt` is in
-the divider. With the default pipeline, the fault reaches WB in cycle 13, the `fsqrt` commits in cycle
-34, then the machine stops with `MEM_FAULT` at `pc = 0x14`, `ft1 = 3.0` and
-the next `addi` not executed. That is the single-cycle model's final state.
+the divider, so it needs `--latency hp`. Then the fault reaches WB in cycle
+13, the `fsqrt` commits in cycle 34, and the machine stops with `MEM_FAULT`
+at `pc = 0x14`, `ft1 = 3.0` and the next `addi` not executed. That is the
+single-cycle model's final state. (With the default 1-cycle units the
+`fsqrt` has committed before the load reaches WB, and the run stops in
+cycle 10 in the same state.)
 
 A fault on the wrong path is squashed with everything else, so it never
 happens. This matters constantly: after the final `ecall`, IF keeps fetching
@@ -375,9 +409,10 @@ ever triggered it.
 
 ## Stopping at an instruction: the limit and breakpoints
 
-Out-of-order completion means that at an arbitrary clock edge the state is
-not one the single-cycle model is ever in: a younger `addi` may have
-committed while an older `div` is still in its unit. Two features need such
+At an arbitrary clock edge the state is not one the single-cycle model is
+ever in: some instructions are half done, and with multi-cycle units
+(`--latency`) a younger `addi` may have committed while an older `div` is
+still in its unit. Two features need such
 a state anyway, and get it the same way: ID holds the next instruction
 instead of issuing it (`hold_reason()` in `pipeline_stages.c`), the
 instructions already issued finish, and when nothing is in flight
@@ -407,8 +442,8 @@ before it has committed, nothing from it on has started.
 * **Breakpoints** (`break`, then `run` in the debugger):
   `pipeline_set_breakpoints()` installs them for the run, and an instruction
   whose pc is one of them is held in ID. `tests/repl/divide_overtaken.s`
-  with `break 0x14`: the `addi`s at 0x0c and 0x10 finished long before the
-  `div` at 0x08, but the stop waits for the `div`:
+  with `--latency hp` and `break 0x14`: the `addi`s at 0x0c and 0x10
+  finished long before the `div` at 0x08, but the stop waits for the `div`:
 
   ```
   hit breakpoint at 0x00000014
@@ -443,9 +478,10 @@ before it has committed, nothing from it on has started.
 ./rvsim tests/t1_counted_loop.s --batch                       # lab sheet 4's block: 45 cycles
 ./rvsim docs/examples/pipeline_basics.s --batch --diagram     # the chart above
 ./rvsim docs/examples/pipeline_basics.s --batch --trace       # the same, cycle by cycle
-./rvsim docs/examples/hazards.s --batch --diagram             # loop, squashes, FP units
+./rvsim docs/examples/hazards.s --batch --diagram             # loop, squashes, 1-cycle FP units
+./rvsim docs/examples/hazards.s --batch --latency hp --diagram   # the H&P FP units
 ./rvsim docs/examples/hazards.s --batch --mispredict-penalty 1 --trace   # 1-cycle redirects
-./rvsim docs/examples/precise_fault.s --batch --trace | tail -30
+./rvsim docs/examples/precise_fault.s --batch --latency hp --trace | tail -30
 ./rvsim docs/examples/precise_fault.s --batch --single-cycle  # same state, 6 cycles
 ./rvsim tests/sample1_sum_loop.s            # then: step, step, step, pipe, run, stats
 ```
@@ -463,9 +499,10 @@ before it has committed, nothing from it on has started.
 * **How long does the pipeline take to fill, and what is the best CPI?** 4
   cycles before the first commit; then 1 instruction per cycle, CPI 1.
 * **Why can instructions finish out of order, and why is it still
-  correct?** Units have different latencies. RAW and WAW checks in ID
-  preserve the data flow, and nothing may finish before an older load or
-  store that can still fault.
+  correct?** Only with `--latency`: the units then have different
+  latencies (by default all take 1 cycle and finish in order). RAW and WAW
+  checks in ID preserve the data flow, and nothing may finish before an
+  older load or store that can still fault.
 * **How does the debugger stop at a breakpoint if instructions finish out
   of order?** The instruction at the breakpoint is not issued until
   everything older has committed, the way a serializing instruction waits.
@@ -477,6 +514,12 @@ before it has committed, nothing from it on has started.
   directly and may write `a0`. Without serializing, an older instruction
   might not have written `a0` yet, or a younger one might already have read
   the old value.
+* **Why are CSR instructions not serializing, then?** They only touch the
+  register file through `rs1` and `rd`, like an `add`, so forwarding
+  handles those. The CSR itself (`fcsr`) is read and written only in EX,
+  in program order, so each one sees exactly what every older instruction
+  did to it. A fault in an older instruction restores `fcsr`
+  (`rollback_fcsr()`).
 * **What does a misprediction cost?** By default 2 cycles: the branch
   resolves in EX, IF only learns the target at the clock edge, so the
   instructions in ID and IF are both wrong and squashed, and the target is
