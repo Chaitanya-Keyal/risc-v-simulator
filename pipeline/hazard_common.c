@@ -113,12 +113,14 @@ StallKind hazard_check_common(const Pipeline* p, const PipeSlot* id) {
     }
 
     /* Precise faults: a load or store finds out in MEM that its address is
-     * bad, and then nothing younger may have committed. So nothing may
-     * finish EX before an older load/store that is still in a unit (an
+     * bad, and a CSR instruction in EX that its access is illegal; then
+     * nothing younger may have committed. So nothing may finish EX before
+     * an older load, store or CSR instruction that is still in a unit (an
      * fpadd, mul or div faster than a --latency int=N unit would). */
     for (int i = 0; i < p->nfu; i++) {
         const PipeSlot* f = &p->fu[i];
-        if (slot_ok(f) && f->h->mem != MEM_NONE && f->ex_done > finish) {
+        if (f->valid && f->h && (f->h->mem != MEM_NONE || f->h->csr) &&
+            f->ex_done > finish) {
             return STALL_PRECISE;
         }
     }
