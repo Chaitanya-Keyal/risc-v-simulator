@@ -6,7 +6,8 @@
     without waiting for input, the register lines match, and the summary line
     gives the sheets' reference figures; plain --batch is lab sheet 4's
     pipeline (forward, 2bit), and every --predictor gives the sheet's cycles,
-    branches, mispredicts, jal, jalr and redirects;
+    branches, mispredicts, jal, jalr and redirects; lab sheet 5's FP programs
+    give its cycles, stalls and forwards under both hazard units;
   * the statistics' CPI is cycles / instructions retired in both models, also
     after a fault (a faulting instruction uses a cycle but does not retire),
     and 0 before anything has retired;
@@ -95,6 +96,16 @@ LAB4_FIGURES = {
     "tests/t3_alternating.s": (50, 84, ((76, 11), (64, 5), (74, 10), (74, 10)), 16, 4, 0),
     "tests/t4_calls.s": (219, 344, ((278, 2), (278, 2), (280, 3), (278, 2)), 20, 33, 18),
 }
+# Lab sheet 5, section 9: instructions retired, then (cycles, stalls,
+# forwards) with --hazard forward, then (cycles, stalls) with --hazard stall,
+# then the fcsr line where the sheet gives it.
+LAB5_FIGURES = {
+    "tests/t1_fp_arith.s": (36, (41, 1, 11), (56, 16), "fcsr =0x00000001 (frm=0 flags: NX)"),
+    "tests/t2_conversions.s": (109, (113, 0, 47), (167, 54), None),
+    "tests/t3_special_values.s": (72, (76, 0, 7), (85, 9), None),
+    "tests/t4_fp_program.s": (133, (159, 14, 61), (261, 116), None),
+}
+STATE_LINE = re.compile(r"^(?:[xf]\d.*|fcsr =.*)$", re.M)  # registers and fcsr
 BLOCK_VALUE = re.compile(r"^([a-z]+(?: [a-z]+)?) += (\S+)", re.M)
 
 CPI_PROGRAMS = [
@@ -189,6 +200,33 @@ def check_lab_sheet_4() -> list[str]:
     return problems
 
 
+def check_lab_sheet_5() -> list[str]:
+    """Lab sheet 5's table: each FP program under both hazard units gives the
+    sheet's cycles, stalls and forwards, and the oracle's registers and fcsr."""
+    problems = []
+    for program, (retired, fwd, stall, fcsr) in LAB5_FIGURES.items():
+        path = str(ROOT / program)
+        ref = rvsim(path, "--batch", "--single-cycle").stdout
+        m = STATUS_LINE.search(ref)
+        if not m or int(m.group(1)) != retired:
+            problems.append(f"{program} --single-cycle: not {retired} cycles")
+        state = STATE_LINE.findall(ref)
+        if fcsr and fcsr not in ref.splitlines():
+            problems.append(f"{program} --single-cycle: no line {fcsr!r}")
+        for hazard, want in (("forward", fwd), ("stall", stall)):
+            out = rvsim(path, "--batch", "--hazard", hazard).stdout
+            if STATE_LINE.findall(out) != state:
+                problems.append(f"{program} {hazard}: registers or fcsr differ from the oracle")
+            v = block_values(out)
+            m = STATUS_LINE.search(out)
+            got = (int(m.group(1)) if m else None, int(v.get("stalls", -1)))
+            if hazard == "forward":
+                got += (int(v.get("forwards", -1)),)
+            if got != want:
+                problems.append(f"{program} --hazard {hazard}: got {got}, want {want}")
+    return problems
+
+
 def check_cpi() -> list[str]:
     """CPI = cycles / instructions retired, in both models."""
     problems = []
@@ -243,7 +281,14 @@ def check_bad_names() -> list[str]:
     return problems
 
 
-CHECKS = [check_lab_sheet, check_lab_sheet_4, check_cpi, check_dump_mem, check_bad_names]
+CHECKS = [
+    check_lab_sheet,
+    check_lab_sheet_4,
+    check_lab_sheet_5,
+    check_cpi,
+    check_dump_mem,
+    check_bad_names,
+]
 
 
 def main() -> int:
