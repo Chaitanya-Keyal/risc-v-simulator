@@ -6,6 +6,7 @@
 # points at the load. (With the default 1-cycle units the fsqrt is done
 # first anyway, so the tests run it with --latency hp.)
 #   ./rvsim docs/examples/precise_fault.s --batch --latency hp --trace
+# (it uses FP, so --batch runs lab 5's pipeline: forward, 2bit)
 #
 # @expect t0=9 t1=0x80000000 t2=0 t3=0
 # @expect-freg ft1=3.0

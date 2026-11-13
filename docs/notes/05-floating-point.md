@@ -79,12 +79,13 @@ number refers to.
 
 Flags are sticky: each instruction ORs its `fflags` into `fcsr` in EX
 (`exec_execute()` in `core/exec.c`), and only a CSR write clears them. The
-batch dump decodes the register as lab sheet 5 does, flags in the order NV
-DZ OF UF NX, `none` when clear:
+batch dump decodes the register as the reference implementation does (lab
+sheet 5's line, with two spaces before `(` and before `flags`), flags in
+the order NV DZ OF UF NX, `none` when clear:
 
 ```
-fcsr =0x00000001 (frm=0 flags: NX)
-fcsr =0x0000000a (frm=0 flags: DZ UF)      (tests/programs/fp/flags_accrual.s)
+fcsr =0x00000001  (frm=0  flags: NX)       (tests/t1_fp_arith.s)
+fcsr =0x0000000a  (frm=0  flags: DZ UF)    (tests/programs/fp/flags_accrual.s)
 ```
 
 ### fcsr in the pipeline: EX, in program order
@@ -249,13 +250,31 @@ reads as NaN there; here registers start at +0.0.
 
 ## The FP unit in the pipeline
 
-Lab sheet 5 adds nothing to the pipeline. The operand classes in the
+Lab sheet 5 adds nothing to the pipeline. A program that uses FP always
+runs lab 5's pipeline (`forward`, `2bit`), since no other lab can run it:
+plain `--batch` picks it, and `--hazard stall` or `--hazard forward` only
+change the hazard unit (still `2bit`). The operand classes in the
 registry entry (`FFF`, `XF_`, ...) tell ID which file to read, the hazard
 unit and forwarding which register file a number belongs to (`slot_writes`
 compares both), and WB which file to write. With the default 1-cycle units
 FP code runs exactly like integer code: a dependent FP instruction takes its
 operand from EX/MEM or MEM/WB, and with forwarding the only stall left is
 load-use (`flw` then a use of the loaded register: 1 stall, then MEM/WB).
+
+Lab sheet 5's four programs (`tests/t1_fp_arith.s` ... `t4_fp_program.s`,
+rebuilt from the sheet) give its instruction counts and final state, but
+not all of its timing table, since the timing now follows the reference
+implementation's sample tests (`tests/reference/lab5_fp/`, which match
+exactly): `ecall` reads `a7` and `a0` through the hazard unit (so they
+are forwarded to it, or it stalls for them), and the `stall` unit waits for a producer in EX or MEM
+only, not WB (2 stall cycles back to back, not the sheet's 3):
+
+| Program | retired | `forward`: cycles, stalls, forwards | `stall`: cycles, stalls | sheet: forward / stall |
+|---------|---------|------------------|---------------|-----------|
+| t1_fp_arith | 36 | 41, 1, 12 | 52, 12 | 41, 1, 11 / 56, 16 |
+| t2_conversions | 109 | 113, 0, 48 | 144, 31 | 113, 0, 47 / 167, 54 |
+| t3_special_values | 72 | 76, 0, 8 | 83, 7 | 76, 0, 7 / 85, 9 |
+| t4_fp_program | 133 | 159, 14, 65 | 228, 83 | 159, 14, 61 / 261, 116 |
 
 | Unit | FP instructions | Integer instructions | Latency (default / `--latency hp`) | Pipelined |
 |------|-----------------|----------------------|---------|-----------|
@@ -379,7 +398,7 @@ suite also runs every program with `--latency hp` and with
 | pipelined divider | `pipelined = true` for `div` in `functional_units_default()` |
 | different latencies | `functional_units_default()` (1 each, the sheet's), `functional_units_hp()` (`--latency hp`), or `--latency U=N` |
 | `fcsr` written in WB instead of EX | OR the flags in `exec_commit()` instead of `exec_execute()`; give the CSR instructions an `execute` function (serializing) again, or stall a CSR access while an older FP instruction is in flight; `rollback_fcsr()` is then unnecessary |
-| the `fcsr` line in the dump | `print_fp_registers()` in `ui/cli_display.c` |
+| the `fcsr` line in the dump | `print_f_registers()` in `ui/cli_display.c` (the batch dump and the debugger's `fregs`) |
 | default rounding mode when the operand is omitted | `fields()` in `assembler/asm_instr.c` (`RM_DYN`) |
-| print FP registers as floats only | `print_fp_registers()` in `ui/cli_display.c` |
+| print FP registers as floats only | `print_f_registers()` in `ui/cli_display.c` (the decoded values are printed only for `fregs`, its `values` argument) |
 | D extension | 64-bit FP registers, NaN-boxing for single values, a new `isa/rv32d.c` |

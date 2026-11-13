@@ -14,11 +14,14 @@ free. `jalr` (including `ret`) is never predicted: it costs 2 cycles every
 time.
 
 Lab sheet 4's four predictors are `not-taken`, `btfn` (backward taken,
-forward not taken), `1bit` and `2bit` (the default). Three more are kept for
-comparison: `static-nt` (no prediction hardware at all: no BTB, so `jal` is
-also fixed in EX, the pipeline of lab sheets 2 and 3), `static-t` and
-`gshare` (global history, the "next predictor up" of the sheet's last
-section). `./rvsim prog.s --batch --predictor NAME`.
+forward not taken), `1bit` and `2bit` (the default of labs 4 and 5). Three
+more are kept for comparison: `static-nt` (no prediction hardware at all: no
+BTB, so `jal` is also fixed in EX, the pipeline of labs 2 and 3), `static-t`
+and `gshare` (global history, the "next predictor up" of the sheet's last
+section). `./rvsim prog.s --batch --predictor NAME` (any `--predictor` runs
+lab 5's pipeline: `forward` and that predictor); `--lab 4` is lab sheet 4's
+`forward`/`2bit` pipeline. Plain `--batch` (lab 2) and `--hazard X` alone
+(lab 3) run `static-nt`.
 
 ## When the pipeline predicts and when it learns
 
@@ -59,16 +62,29 @@ figures still hold; everything else uses the 2-cycle redirect.
 ### The statistics and the two identities
 
 ```
-$ ./rvsim tests/t4_calls.s --batch
+$ ./rvsim tests/t4_calls.s --batch --lab 4
 ...
-branches        = 20        conditional branches executed
-mispredicts     = 2         ... of which the guess was wrong
+status = ECALL_EXIT   cycles = 278
+pipeline        = 5-stage, hazard unit 'forward', predictor '2bit'
+retired         = 219
+CPI             = 1.269
+stalls          = 15
+forwards        = 53
+branches        = 20
+mispredicts     = 2
 accuracy        = 90.0%
-jal             = 33        redirected in IF: free
-jalr            = 18        never predicted: 2 cycles each
-redirects       = 20        mispredicts + jalr
-squashed        = 40        instructions thrown away (2 per redirect)
+jal             = 33
+jalr            = 18
+redirects       = 20
+squashed        = 40
 ```
+
+`branches` are the conditional branches executed, `mispredicts` those whose
+guess was wrong, `jal` are redirected in IF (free), every `jalr` costs 2
+cycles, and `squashed` counts the instructions redirects threw away (2 per
+redirect). The block is the reference implementation's, line for line, so
+the cycles are only on the status line; `--stats` adds the first identity
+(`cycles          = 278 = retired + 4 + 2 x redirects + stalls`):
 
 ```
 cycles    = retired + 4 + 2 x redirects + stalls
@@ -122,8 +138,8 @@ pc bits [7:2] (bits 1:0 are always 0), as in the sheet.
 | `not-taken` | `branch_predictor_static.c` | never taken (`jal` still free) | no |
 | `btfn` | `branch_predictor_static.c` | taken if the target is backwards (`target < pc`): loops go back, ifs go forward | no |
 | `1bit` | `branch_predictor_1bit.c` | repeat the branch's last outcome (one bit per entry, starts not taken) | yes |
-| `2bit` | `branch_predictor_2bit.c` | 2-bit saturating counter per entry, taken if 2 or 3 (starts at 1); **the default** | yes |
-| `static-nt` | `branch_predictor_static.c` | never taken, and no BTB: `jal` is fixed in EX too (sheets 2 and 3) | no |
+| `2bit` | `branch_predictor_2bit.c` | 2-bit saturating counter per entry, taken if 2 or 3 (starts at 1); **the default** (labs 4 and 5) | yes |
+| `static-nt` | `branch_predictor_static.c` | never taken, and no BTB: `jal` is fixed in EX too (labs 2 and 3) | no |
 | `static-t` | `branch_predictor_static.c` | always taken | no |
 | `gshare` | `branch_predictor_gshare.c` | 2-bit counters indexed by pc XOR the last 6 outcomes | yes |
 
@@ -174,7 +190,7 @@ at resolve, not at fetch, so `update()` must train the same counter that
 
 Accuracy (correct / conditional branches) and CPI, lab sheet 4's pipeline
 (forwarding, 2-cycle mispredicts, the default 1-cycle EX units:
-`./rvsim prog.s --batch --predictor NAME`):
+`./rvsim prog.s --batch --predictor NAME`, lab 5's command line):
 
 | program | branches | not-taken | btfn | 1bit | 2bit | static-nt | static-t | gshare |
 |---|---|---|---|---|---|---|---|---|
@@ -225,6 +241,14 @@ What it shows:
 * `2bit` is the textbook baseline: close to the best on loops, and never far
   behind on anything.
 
+The course's sample tests run the same four predictors
+(`tests/reference/lab4_branch/`), and every figure in the reference
+implementation's goldens comes out exactly here: `b2_adversarial.s` with
+`2bit` is 4985 cycles, 4185 forwards, 121 mispredicts (66.8%). Lab sheet
+4's own figures all match too, except the `forwards = 12` it shows for
+`t1_counted_loop.s` (23 here); since every `forwards` in the goldens
+matches, the goldens decide.
+
 ## Why `jalr` always mispredicts here
 
 A `jalr` target comes from a register that is read in ID and possibly
@@ -242,10 +266,10 @@ stack for this; see the changes below.
 ```bash
 ./rvsim tests/t1_counted_loop.s --batch --predictor not-taken | grep -E '^status|^mispred'  # 59 cycles, 9
 ./rvsim tests/t1_counted_loop.s --batch --predictor btfn | grep -E '^status|^mispred'       # 43 cycles, 1
-./rvsim tests/t1_counted_loop.s --batch --trace | grep -E '^.cycle [78].'  # a mispredict: 2 bubbles
+./rvsim tests/t1_counted_loop.s --batch --lab 4 --trace | grep -E '^.cycle [78].'  # a mispredict: 2 bubbles
 ./rvsim tests/t2_nested_loops.s --batch --predictor 1bit | grep -E '^status|^mispred'      # 76, 10
 ./rvsim tests/t2_nested_loops.s --batch --predictor 2bit | grep -E '^status|^mispred'      # 70, 7
-./rvsim tests/t4_calls.s --batch | grep -E '^jal|^redirects'        # 33 jal free, 18 jalr cost 36 cycles
+./rvsim tests/t4_calls.s --batch --lab 4 | grep -E '^jal|^redirects'  # 33 jal free, 18 jalr cost 36 cycles
 ./rvsim tests/t4_calls.s --batch --predictor static-nt | grep status  # 344: every jal costs 2 too
 ./rvsim tests/programs/branches/correlated.s --batch --predictor gshare | grep accuracy  # 90.2%
 ./rvsim docs/examples/hazards.s --batch --diagram   # squashed rows after the loop branch
@@ -308,5 +332,5 @@ stack for this; see the changes below.
 | start 2-bit counters at weakly taken | the `= 1` initialisation in `bp_two_bit_create()` / `bp_gshare_create()` |
 | predict `ret` with a return address stack | in `predict_next()`: push pc + 4 on `jal`/`jalr` with `rd = ra`, pop on `jalr x0, 0(ra)`; check it in `resolve_control()` as now |
 | resolve branches in ID (1-cycle penalty) | call `resolve_control()` from `stage_id` after reading operands, and make the hazard check stall a branch whose operands are still being computed |
-| default predictor or hazard unit | `cfg->predictor`, `cfg->hazard` in `pipeline_default_config()` (`pipeline/pipeline_state.c`) |
+| default predictor or hazard unit | `cfg->predictor`, `cfg->hazard` in `pipeline_default_config()` (`pipeline/pipeline_state.c`); what each lab's command line picks is `pick_lab()` / `apply_lab()` in `main.c` |
 | report per-branch accuracy | count hits and misses per pc in `resolve_control()` and print them in `pipeline_print_stats()` |

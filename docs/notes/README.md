@@ -20,8 +20,8 @@ the demo and viva. Read them in this order:
   instructions in EX, precise faults, `--trace` and `--diagram`
 - [03-hazards-forwarding.md](03-hazards-forwarding.md): RAW, load-use,
   structural and WAW (multi-cycle units only) and control hazards; the
-  `stall` and `forward` units with the textbook conditions; measured CPI
-  with and without forwarding
+  `none` (lab 2), `stall` and `forward` units with the textbook conditions;
+  measured CPI with and without forwarding
 - [04-branch-prediction.md](04-branch-prediction.md): lab sheet 4's four
   predictors and three more, the 2-cycle misprediction penalty, gshare,
   measured accuracy, why `jalr` always misses
@@ -29,8 +29,9 @@ the demo and viva. Read them in this order:
   instructions, rounding modes (and how RMM is done), NaNs, flags, lab sheet
   5's pipeline (`fcsr` in EX, why it needs no hazard logic, the rollback on
   a fault), where RARS differs from the spec, the FP units in the pipeline
-- [testing.md](testing.md): the annotated test programs, the 19-configuration
-  runner, the RARS checker and the fuzzer
+- [testing.md](testing.md): the annotated test programs, the 22-configuration
+  runner, the course's sample tests against the reference implementation's
+  outputs, the RARS checker and the fuzzer
 - [demo.md](demo.md): a step-by-step demo covering every lab topic
 - [modifications.md](modifications.md): where to make the changes most likely
   to be asked for
@@ -38,6 +39,12 @@ the demo and viva. Read them in this order:
 Each topic file opens with an "In short", then follows the same order: the
 idea, the code (files and functions), real output, the demo, likely viva
 questions with answers, and likely code changes with where to make them.
+
+Which lab a command runs (plain `--batch` is lab 2, `--hazard` lab 3,
+`--predictor` or an FP program lab 5, `--lab N` says it) is explained in
+[../../README.md](../../README.md#which-lab-a-command-runs); the notes give
+`--lab 4` or `--lab 5` where they mean the forwarding pipeline with a
+predictor on an integer program.
 
 The example programs used in the notes are in `docs/examples/`; they carry
 `@expect` annotations, so `make check` runs them too. Every output quoted was

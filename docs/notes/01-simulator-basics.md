@@ -12,7 +12,9 @@ operands in, results out), and the entry also says which register file each
 operand lives in, whether it is a load or store, whether it is a branch, and
 which functional unit runs it. `core/exec.c` holds the datapath steps (read
 operands, execute, memory access, commit) that both the single-cycle model
-and the pipeline call, so both always produce the same state.
+and the pipeline call, so both always produce the same state (except lab
+2's pipeline with no hazard handling, which reads stale registers on
+purpose, as the course's reference implementation does).
 
 ## The handout's design
 
@@ -113,7 +115,10 @@ models even fail with the same text.
 
 Serializing instructions (`ecall`, `ebreak`) skip steps 3-6:
 `exec_commit_serializing` calls `h->execute(cpu, mem, instr)`, as the
-handout did for everything.
+handout did for everything. In the pipeline `ecall` still reads `a7` and
+`a0` in ID like source operands (forwarded in EX), and
+`exec_commit_ecall()` runs the handler with the values read, as the
+reference implementation does.
 
 ## The assembler
 
@@ -147,7 +152,7 @@ expression (`end - start`), and a register always ends one (`t0 -1`).
 | registers | `asm_parse_register` | by register class: `x5`/`t0`/`fp` for integer, `f5`/`ft5` for FP |
 | memory operands | `asm_parse_mem_operand` | `imm(reg)` or `(reg)`; a bad name where only a base register fits (`0(s12)`) is an error; anything else is a label or address form |
 | real instructions | `asm_instr.c`, `real_instruction` | a switch on the format, with the syntax variants (`jal label`, `jalr rs`, `lw rd, label`, `lw rd, address`, `fence pred, succ`, optional rounding mode) |
-| pseudo-instructions | `asm_instr.c`, `pseudos[]` | each expands to fixed real instructions through `emit_named`, the same ones RARS uses: `li` is one `addi rd, x0, imm` for a 12-bit constant, else (or for a label) `lui` + `addi` |
+| pseudo-instructions | `asm_instr.c`, `pseudos[]` | each expands to fixed real instructions through `emit_named`, the same ones RARS uses: `li` is one `addi rd, x0, imm` for a 12-bit constant, else (or for a label) `lui` + `addi`; except `la`, which is `lui` + `addi` with the absolute address as in the course's reference implementation (RARS uses `auipc`) |
 | directives | `assembler.c`, `directives[]` | data (`.word`, `.float`, `.asciz`, ..., with RARS's `value : count`), `.space`, `.align`, `.equ`/`.set`, `.end`, sections; `.eqv` is handled before the line is split (`d_eqv`) |
 | encoding | `asm_instr.c`, `encode` | the decoder in reverse, driven by the format and the entry's fields |
 
@@ -180,6 +185,8 @@ around instead of overflowing (C leaves signed overflow undefined).
 
 `ecall` is a serializing instruction whose `execute` is `syscall_ecall()` in
 `isa/syscalls.c`. It reads `a7` and does the service (table in the README).
+In the pipeline `a7` and `a0` are the values `ecall` read as source operands
+(see above), so they go through the hazard unit like any other register.
 The numbers follow RARS. Print float (`a7 = 2`) uses `float_to_text()`
 (`core/float_text.c`), which prints like Java's `Float.toString`, as RARS
 does: the shortest digits that read back as the same float (`3.1415927`),
@@ -213,8 +220,9 @@ C leaves both undefined, so `exec_div` and `exec_rem` check them first.
 ```bash
 make && make test                                         # every tests/*.s, no warnings
 ./rvsim tests/sample1_sum_loop.s --batch --single-cycle   # same output as the handout
+./rvsim tests/sample1_sum_loop.s --batch                  # the same: it has hazards, so plain --batch shows the single-cycle run (lab 1)
 ./rvsim tests/programs/calls/factorial.s --batch          # recursion with sp starting at 0
-./rvsim tests/programs/errors/illegal_word.s --batch      # ILLEGAL_INSTRUCTION with the pc
+./rvsim tests/programs/errors/illegal_word.s --batch      # ILLEGAL_INSTRUCTION with the pc (lab 2's pipeline)
 ./rvsim tests/programs/syscalls/print_formats.s --batch   # RARS syscalls
 ./rvsim tests/programs/algorithms/strings.s --batch --single-cycle --trace | head   # disassembly
 ```

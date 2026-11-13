@@ -2,6 +2,7 @@
 # latencies, so they need Hennessy & Patterson's multi-cycle units (with
 # the default 1-cycle units of lab sheet 5 nothing stalls). Run it with:
 #   ./rvsim docs/examples/waw_structural.s --batch --latency hp --trace
+# (it uses FP, so --batch runs lab 5's pipeline: forward, 2bit)
 #
 # @expect-freg ft2=14.0 ft3=1.0 ft4=40.0 ft5=16.0
 # @args --latency hp

@@ -3,43 +3,38 @@
 ## In short
 
 The course's labs build this simulator one piece at a time on the handout
-`riscv_sim_base`. Simulator lab sheet 2 (week 7) is the pipeline with
-stalling, lab sheet 3 (after the midsem) adds the hazard detection unit,
-forwarding and load-use detection, lab sheet 4 adds branch prediction and
-lab sheet 5 floating point (RV32F). All four sheets' reference figures are
-reproduced exactly. Sheets 2 and 3 in the summary line lab sheet 3 asks
-for:
+`riscv_sim_base`. Simulator lab sheet 2 (week 7) is the pipeline, lab sheet
+3 (after the midsem) adds the hazard detection unit and forwarding, lab
+sheet 4 branch prediction and lab sheet 5 floating point (RV32F).
+
+Two kinds of reference exist, and they do not agree everywhere:
+
+* **The course's sample tests** (`tests/reference/`): three programs per
+  lab with the reference simulator's complete output for every run. They
+  are what the hidden tests will look like, so they are the authority, and
+  every one of their 41 runs is reproduced byte for byte (`make check`,
+  `tests/check_reference.py`). How they differ from the sheets is in "The
+  reference implementation's tests" below.
+* **The lab sheets' tables.** Sheets 2 and 3's figures need a slightly
+  different pipeline (stalls that also wait for WB, 1-cycle flushes);
+  `--pipeline` and `--pipeline-forward` keep it, so those figures are
+  reproduced too. Sheet 4's figures all hold in the reference's pipeline.
+  Sheet 5's programs were not handed out; see its section.
 
 ```
+$ ./rvsim tests/reference/lab3_hazards/h3_kernel.s --batch --hazard forward
+1939
+...
+pipeline        = 5-stage, hazard unit 'forward'
+retired         = 321
+CPI             = 1.436
+stalls          = 36
+forwards        = 191
+redirects       = 50
+squashed        = 100
 $ ./rvsim tests/sample1_sum_loop.s --pipeline
+...
 pipeline: mode=stall cycles=108 retired=53 stalls=40 flushes=11 CPI=2.038 fwd_ex=0 fwd_mem=0 load_use=0
-$ ./rvsim tests/sample1_sum_loop.s --pipeline-forward
-pipeline: mode=forward cycles=68 retired=53 stalls=0 flushes=11 CPI=1.283 fwd_ex=13 fwd_mem=11 load_use=0
-```
-
-and sheet 4 in its statistics block (plain `--batch` is now sheet 4's
-pipeline: forwarding and the 2-bit predictor):
-
-```
-$ ./rvsim tests/t1_counted_loop.s --batch
-...
-pipeline        = 5-stage, hazard unit 'forward', predictor '2bit'
-retired         = 37
-cycles          = 45        retired + 4 + 2 x redirects + stalls
-...
-mispredicts     = 2         ... of which the guess was wrong
-```
-
-and sheet 5 in the same block plus its `fcsr` line:
-
-```
-$ ./rvsim tests/t1_fp_arith.s --batch
-...
-fcsr =0x00000001 (frm=0 flags: NX)
-...
-cycles          = 41        retired + 4 + 2 x redirects + stalls
-stalls          = 1
-forwards        = 11
 ```
 
 How to run all of it for a demo or an evaluation: `RUNNING.md` at the top
@@ -126,8 +121,9 @@ instruction as `PipeSlot.h`:
 
 `./rvsim prog.s --pipeline` runs this sheet's pipeline in batch mode. The
 sheet's reference run is plain `--batch`, the single-cycle model at the
-time; since lab sheet 4 that is `--batch --single-cycle` (plain `--batch`
-now runs sheet 4's pipeline). The commands below use the new spelling.
+time. Plain `--batch` is now lab 2's pipeline with no hazard handling (see
+"The reference implementation's tests"), so the commands below spell the
+reference `--batch --single-cycle`.
 
 ## The sheet's verification, here
 
@@ -176,7 +172,7 @@ every program (the words after the exit `ecall` are usually illegal).
 ```bash
 ./rvsim tests/sample1_sum_loop.s --batch --single-cycle --stats  # 53 instructions, 53 cycles, CPI 1.000
 ./rvsim tests/sample1_sum_loop.s --pipeline   # 53 instructions, 108 cycles, CPI 2.038
-./rvsim tests/sample1_sum_loop.s --batch      # lab sheet 4's pipeline: 59 cycles, CPI 1.113
+./rvsim tests/sample1_sum_loop.s --batch --lab 5   # forwarding, 2bit: 59 cycles, CPI 1.113
 ```
 
 In cycles the pipeline looks worse (108 against 53, 104% more), but its
@@ -406,11 +402,12 @@ Sheets 2 and 3 count 1 cycle per flush (their figures need it: `sample1`
 has 11 flushes and 108 = 53 + 40 + 11 + 4), while sheet 4 counts 2 per
 redirect and calls its "Lab 2" column the previous pipeline. Both are
 kept: `--pipeline` and `--pipeline-forward` redirect IF in the same cycle
-(`--mispredict-penalty 1`), and everything else (plain `--batch`, any
-`--predictor`) uses sheet 4's 2-cycle redirect. Sheet 4's `forwards` figure
-(12 on `t1`) counts something narrower than our forwarded operands (20 on
-`t1`, sheet 3's definition, which matched sheet 3's tables); the sheet does
-not require it to match.
+(`--mispredict-penalty 1`), and everything else uses sheet 4's 2-cycle
+redirect, which is also the reference implementation's. Sheet 4's
+`forwards` figure (12 on `t1`) does not match ours (23: forwarded operands,
+`ecall`'s `a7` and `a0` included, as the reference counts them; every
+`forwards` figure in the reference's goldens matches); the sheet does not
+require it to match.
 
 ## Simulator lab sheet 5, task by task
 
@@ -434,7 +431,7 @@ stall. Both are now the defaults here (the multi-cycle units are kept as
 | Task 2: `fadd.s` ... `fsqrt.s`, the four fused multiply-adds, five rounding modes | `isa/rv32f.c` |
 | Task 3: `feq`/`flt`/`fle`, `fmin`/`fmax`, the four conversions | `isa/rv32f.c` |
 | Task 4: the five sticky flags, `frflags`/`fsflags`/`frrm`/`fsrm` | flags accrue in EX; the pseudo-instructions are in the assembler |
-| `--batch` decodes fcsr: `fcsr =0x00000001 (frm=0 flags: NX)` | `print_fp_registers()` in `ui/cli_display.c` |
+| `--batch` decodes fcsr: `fcsr =0x00000001  (frm=0  flags: NX)` (the goldens' spacing) | `print_f_registers()` in `ui/cli_display.c` |
 
 ### The sheet's verification, here
 
@@ -448,7 +445,7 @@ for f in tests/*.s; do
 done
 # Step 2: the numbers, under both hazard units
 ./rvsim tests/t4_fp_program.s --batch                  # 159 cycles, prints 12000014141000
-./rvsim tests/t4_fp_program.s --batch --hazard stall   # 261 cycles
+./rvsim tests/t4_fp_program.s --batch --hazard stall   # 228 cycles (the sheet's program: 261)
 ```
 
 (With the pipeline, `grep '^f'` also catches the statistics lines
@@ -461,26 +458,38 @@ from its description: `t1_fp_arith.s` (the arithmetic, with the sheet's
 statically and through `frm`, the 1 + 2^-24 tie, saturation),
 `t3_special_values.s` (the appendix's 19 cases, each flag isolated with
 `frflags`/`fsflags`) and `t4_fp_program.s` (a dot product, Newton's method
-for sqrt(2) and a Horner evaluation; prints `12000014141000`). Every figure
-of the sheet's table comes out exactly, forwards included, and
-`tests/check_cli.py` requires them:
+for sqrt(2) and a Horner evaluation; prints `12000014141000`). They were
+first tuned to reproduce the sheet's table under this simulator's earlier
+rules (stalls waiting for WB, `ecall` reading its registers at WB). The
+reference implementation's sample tests then showed its real rules, which
+this simulator now follows (exactly, on all 41 golden runs), and under them
+the rebuilt programs give different stall and forward counts: they are not
+the sheet's programs, only programs with the same instruction mix. The
+sheet's own programs would give the sheet's figures. With forwarding the
+cycles still match; with stalling they do not:
 
-| Program | Instrs | forward: cycles / stalls / forwards / CPI | stall: cycles / stalls / CPI |
-|---|---|---|---|
-| `t1_fp_arith.s` | 36 | 41 / 1 / 11 / 1.139 | 56 / 16 / 1.556 |
-| `t2_conversions.s` | 109 | 113 / 0 / 47 / 1.037 | 167 / 54 / 1.532 |
-| `t3_special_values.s` | 72 | 76 / 0 / 7 / 1.056 | 85 / 9 / 1.181 |
-| `t4_fp_program.s` | 133 | 159 / 14 / 61 / 1.195 | 261 / 116 / 1.962 |
-| total | 350 | 389 / 15 / 126 / 1.111 | 569 / 195 / 1.626 |
+| Program | Instrs | sheet, forward: cycles / stalls / forwards | here | sheet, stall: cycles / stalls | here |
+|---|---|---|---|---|---|
+| `t1_fp_arith.s` | 36 | 41 / 1 / 11 | 41 / 1 / 12 | 56 / 16 | 52 / 12 |
+| `t2_conversions.s` | 109 | 113 / 0 / 47 | 113 / 0 / 48 | 167 / 54 | 144 / 31 |
+| `t3_special_values.s` | 72 | 76 / 0 / 7 | 76 / 0 / 8 | 85 / 9 | 83 / 7 |
+| `t4_fp_program.s` | 133 | 159 / 14 / 61 | 159 / 14 / 65 | 261 / 116 | 228 / 83 |
+
+`tests/check_cli.py` checks that they run lab 5's pipeline under both
+hazard units and match the oracle, register for register and in `fcsr`; the
+timing that is checked exactly is the reference's, in `tests/reference/`.
 
 `t4` also has 4 redirects (its two loops each miss on the first trip and the
 exit under `2bit`): 133 + 4 + 2 x 4 + 14 = 159. The 15 stalls with
 forwarding are all `flw` -> FP use (1 in `t1`, 14 in `t4`'s dot-product
-loop).
+loop). The sample tests' lab 5 programs (`tests/reference/lab5_fp/`) are
+matched exactly, cycles, stalls, forwards and dump.
 
 ### The report questions, briefly
 
-1. **The table:** matched exactly (above).
+1. **The table:** the sample tests' lab 5 runs are matched exactly; the
+   rebuilt sheet programs match with forwarding and differ with stalling
+   (above), because they are not the sheet's programs.
 2. **Why the pipeline needed no change:** operand metadata lives in the
    registry entry (which file each operand is in), so the hazard unit and
    forwarding compare (file, number) pairs without knowing what a float is;
@@ -511,6 +520,51 @@ loop).
 8. **Why forwarding matters more for FP:** Newton's and Horner's steps each
    consume the previous step's result immediately, so without forwarding
    almost every instruction waits 3 cycles: 261 cycles against 159.
+
+## The reference implementation's tests
+
+`tests/reference/` is the course's sample suite: `lab1_skeleton` to
+`lab5_fp`, three programs each, with `# RUN:` lines (the options of each
+run) and `expected/` holding the reference simulator's full output for
+each run. All 41 runs come out byte for byte, and the lab 1 programs give
+the published oracle cycle counts. What they showed that the sheets did
+not say:
+
+| The reference does | The sheets said or implied | Here |
+|---|---|---|
+| lab 2's pipeline has **no hazard handling** at all, and its programs keep producers three instructions from consumers | sheet 2: stall on every hazard ("3-latch") | `--hazard none` (`pipeline/hazard_none.c`); plain `--batch` is lab 2 |
+| the stall unit waits while a producer is in EX or MEM, **not WB** (the register file is written in the first half of the cycle) | sheet 3: also WB (one more stall each) | `hazard_naive.c`; `--pipeline` keeps the sheets' rule |
+| a redirect costs **2 cycles** in every lab | sheets 2 and 3: 1 | default; `--pipeline` keeps 1 |
+| `ecall` **reads `a7` and `a0`** as source operands: they go through the hazard unit and forwarding (and count as forwards), and the handler uses the values read; with no hazard unit they can be stale | (not said) | `slot_sources()`, `exec_commit_ecall()` |
+| lab 3 has **no predictor** (and no BTB: `jal` costs 2 too) | sheet 4's "Lab 2" column | `--hazard X` alone picks lab 3 (`static-nt`) |
+| one **statistics block per lab**: lab 2 `5-stage, no hazard handling` (retired, CPI, redirects, squashed); lab 3 adds the hazard unit, stalls, forwards; labs 4/5 add the predictor, branches, mispredicts, accuracy (`100.0%` with no branches), jal, jalr | sheet 4's block with comments | `pipeline_print_stats()`; `--stats` adds our details |
+| the dump puts the f registers **before** `pc`/`status`, header `------------------------- fp registers ----------------------------`, and `fcsr =0x00000001  (frm=0  flags: NX)` with two spaces | sheet 5's PDF showed single spaces | `run_batch()`, `print_f_registers()` |
+| `la` is `lui` + `addi` (absolute) | (RARS: `auipc`) | visible only to a program that reads its own code, as `--hazard none` runs do |
+| `squashed` counts only what redirects throw away | (not said) | a fault's drain is not counted |
+| a misaligned pc after a wild `jalr` is fetched, not faulted | (not said) | already so |
+
+**One simulator, five labs.** The same command means different things in
+different labs (plain `--batch` is single-cycle in lab 1 but lab 2's
+pipeline; `--hazard forward` has no predictor in lab 3 but the 2-bit one in
+lab 5), so the options pick the lab (`pick_lab()` in `main.c`):
+
+| Options | Lab | Pipeline |
+|---|---|---|
+| `--predictor X`, or a program with FP instructions | 5 (4) | `forward` unless `--hazard`, `2bit` unless `--predictor`; full block |
+| `--hazard X` alone | 3 | that unit, `static-nt`; lab 3's block |
+| neither | 2 | `none`, `static-nt`; lab 2's block, but see below |
+| `--single-cycle` | 1 | the single-cycle model |
+| `--lab N` | N | lab N, whatever the program |
+
+Lab 1 runs its programs with plain `--batch` too, on the single-cycle
+handout, and they are not written for a pipeline without hazard handling.
+So plain `--batch` first runs the lab 2 pipeline with its output held back
+and the input it reads recorded (nothing is read ahead, so it never waits
+for input the program does not ask for): if an instruction that commits
+ever computed with a stale operand (one a forwarding unit would have
+changed), the program needs hazard handling, and the single-cycle run is
+shown instead. Lab 2's programs are hazard-free by the course's own rule,
+so they get lab 2's output; anything else gets correct registers.
 
 ## Differences from the sheets, and why
 

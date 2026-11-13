@@ -31,6 +31,7 @@ expectations updated too.
 | another entry symbol | the entry-point block at the end of `assemble_file()` |
 | align instructions to 4 bytes instead of 2 | `asm_align_code()` and `code_label()` in `assembler.c` (`% 2` becomes `% 4`); code after data of size 2 mod 4 then moves away from the handout's addresses |
 | require commas between operands again | remove the `split_spaces()` call in `asm_instruction()` |
+| make `la` pc-relative again (`auipc` + `addi`, as RARS) | `p_la()` in `asm_instr.c`: emit `auipc` with the distance from the location counter instead of `lui` with the absolute address (the instruction words then differ from the reference's) |
 | make `.eqv` a numeric symbol like `.equ` | in `assemble_line()` (`assembler.c`) drop the `expand_eqvs()` step and the early `d_eqv()` call, and add `{".eqv", d_equ}` to `directives[]` |
 | reject out-of-range immediates instead of warning | `check_immediate()` in `asm_instr.c`: make it return an `int` status (`asm_error(...)` instead of `asm_warn(...)`) and `TRY()` it in `emit()` |
 
@@ -43,7 +44,8 @@ expectations updated too.
 | fault on misaligned loads/stores | `exec_memory_access()` in `core/exec.c`: check `x->addr % mem_bytes` and return an error |
 | default memory size or cycle limit | `DEFAULT_MEM_SIZE`, `DEFAULT_MAX_CYCLES` in `main.c` |
 | make `--max-cycles` count clock cycles in the pipeline | `limit_reached()` and `run_batch()` in `ui/cli_display.c`: compare `cpu->cycle_count` in both models and leave `issue_limit` unset (a stop then depends on timing) |
-| another default model, hazard unit, predictor or penalty | `o->model` in `parse_args()` (`main.c`); `pipeline_default_config()` in `pipeline/pipeline_state.c` (now lab sheet 4's pipeline / `forward` / `2bit` / `late_redirect = true`); what `--pipeline` and `--pipeline-forward` imply is the `lab_hazard` block at the end of `parse_args()` |
+| another default model, hazard unit, predictor or penalty | which lab the options pick is `pick_lab()` in `main.c`, what each lab sets is `apply_lab()` (model, hazard unit, `static-nt` for labs 2 and 3, the statistics block); the base is `pipeline_default_config()` in `pipeline/pipeline_state.c` (`forward` / `2bit` / `late_redirect = true`); what `--pipeline` and `--pipeline-forward` imply is the `lab_hazard` block at the end of `parse_args()` |
+| make plain `--batch` always show lab 2's pipeline (no single-cycle fallback for programs with hazards) | `main()`: drop the `if (lab == 2 && !o.lab && o.batch)` block that calls `hazard_free_without_hazard_unit()` (or run with `--lab 2`) |
 | make `--pipeline` start the debugger instead of a batch run | the `--pipeline` branch of `parse_args()`: drop `o->batch = true` (the lab sheet's `--pipeline > pipe.txt` would then wait for input) |
 
 ## Pipeline
@@ -59,6 +61,8 @@ expectations updated too.
 | stop fetching after `ecall` | `stage_if`: set `fetch_blocked` after fetching a serializing instruction |
 | the 1-cycle redirect (IF fetches the target in the same cycle) as the default | `late_redirect = false` in `pipeline_default_config()`, or `--mispredict-penalty 1`; the late (2-cycle) redirect is the `late` case in `stage_if()` |
 | make `ecall` serialize (nothing younger starts until it commits) | `hazard_check_common()`: return `STALL_SERIALIZE` while `ecall_pending()`, not only for readers of `a0`/`fa0` |
+| make `ecall` read `a7` and `a0` at WB again (lab sheets 2 and 3), not as source operands | the `!p->lab_sheets_2_3` tests in `slot_sources()` (`pipeline_state.c`), `stage_id()` and `stage_wb()` (`pipeline_stages.c`); `--pipeline*` already do it |
+| count what a fault drains in `squashed` | `squash_younger()` in `pipeline_stages.c`: `p->stats.squashed++` for each slot it invalidates (the reference counts only redirects) |
 | make CSR instructions serializing again (run at commit) | give the `zicsr.c` entries `execute` functions instead of `csr`; then `fcsr` must also be written at commit (flags ORed in `exec_commit()`, not `exec_execute()`) and nothing younger may issue while one is in flight, since `frm` is read in ID |
 | accrue FP flags at commit (WB) instead of EX | move the `cpu->fcsr \|= x->fflags` line from `exec_execute()` to `exec_commit()`; a CSR read in EX then needs a stall until older FP instructions have committed, and `rollback_fcsr()` becomes unnecessary |
 | a bigger `--diagram` | `DIAGRAM_ROWS`, `DIAGRAM_CYCLES` in `pipeline/pipeline_state.h` |
@@ -71,8 +75,9 @@ expectations updated too.
 | remove the MEM/WB forwarding path | `forwarding_forward()`: drop the `wb` line; `forwarding_check()`: stall on `PRODUCER_MEM_WB` |
 | count a new kind of stall | a new `StallKind` in `hazard_interface.h`, its name in `stall_kind_name()`; it is printed automatically |
 | a hazard statistic (say, stalls caused by FP producers) | in `stage_id()` where `p->pending_stalls[why]++`, using the producer from `hazard_find_producer()`: keep it in the `PipeSlot`, add it to a new `PipelineStats` counter in `count_commit()` (so only committed instructions count) and print it in `pipeline_print_stats()` |
-| see what goes wrong without WAW checks | delete the WAW loop in `hazard_check_common()`; `tests/programs/hazards/long_latency.s` fails |
-| a third hazard unit | a new `hazard_*.c` defining a `HazardDetector`, listed in `hazard_detector_find()` and the Makefile |
+| see what goes wrong without WAW checks | delete the WAW loop in `hazard_check_units()`; `tests/programs/hazards/long_latency.s` fails |
+| make `stall` wait for a producer in WB too (lab sheets' 3-latch stalling, always) | `naive_check()` in `hazard_naive.c`: drop `p->lab_sheets_2_3 &&` (the reference goldens then fail) |
+| another hazard unit | a new `hazard_*.c` defining a `HazardDetector` (`hazard_none.c` is the smallest example), listed in `hazard_detector_find()` and the Makefile |
 
 ## Branch prediction
 
@@ -92,7 +97,7 @@ expectations updated too.
 |--------|-------|
 | always print the FP registers | `run_batch()` in `ui/cli_display.c`: drop the `cpu->fp_used` test |
 | print statistics in the single-cycle model by default | `run_batch()`: the `opts->stats` test |
-| change the pipeline statistics block | `pipeline_print_stats()` in `pipeline/pipeline_state.c` (lab sheet 4's block, then lab sheet 3's `pipeline:` line; `tests/check_cli.py` parses both) |
+| change the pipeline statistics block | `pipeline_print_stats()` in `pipeline/pipeline_state.c` (the reference's block for `p->stats_style`: `STATS_LAB2`, `STATS_LAB3`, `STATS_FULL`; then, with `--stats`, the details and lab sheet 3's `pipeline:` line; the goldens in `tests/reference/`, `tests/check_cli.py` and `tests/run_tests.py` parse them) |
 | change the `--trace` line | `pipeline_print_trace_line()` in `pipeline/pipeline_state.c` |
-| change the register dump layout | `print_registers()` (keep in mind graders may parse it) |
+| change the register dump layout | `print_x_registers()` and `print_f_registers()` in `ui/cli_display.c`, the order in `run_batch()` (keep in mind graders may parse it; the reference goldens fix it) |
 | another debugger command | the `if` chain in `run_repl()` |

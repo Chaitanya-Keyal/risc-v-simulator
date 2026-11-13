@@ -15,29 +15,45 @@ Patterson's multi-cycle units (FP add 4, multiply 7, divide 25 cycles, not
 pipelined), and then an instruction can sit in EX for several cycles while
 younger ones pass it. Faults are raised only in WB, so wrong-path
 instructions never fault and the final state always equals the single-cycle
-model's.
+model's (except with hazard unit `none`, lab 2's pipeline, which reads
+stale registers on purpose, as the reference implementation does).
 
-The pipeline is the default model: `./rvsim prog.s --batch` runs lab sheet
-4's configuration (hazard unit `forward`, predictor `2bit`, a mispredict
-costs 2 cycles) with lab sheet 5's 1-cycle units; `--single-cycle` is the
-reference. `./rvsim prog.s --pipeline` runs the pipeline of simulator lab
-sheet 2 (hazard unit `stall`,
-no prediction, branches and jumps resolved in EX with a 1-cycle flush);
-`--pipeline-forward` adds lab sheet 3's forwarding unit and load-use
-detection; both reproduce their sheet's reference figures exactly.
-`--hazard`, `--predictor NAME` and `--mispredict-penalty 1|2` pick each part
-(given explicitly they also override what `--pipeline*` sets). labs.md maps
-the sheets' tasks to this code.
+The pipeline is the default model, and the options pick which lab's
+pipeline runs (`pick_lab()` in `main.c`), as the reference implementation
+is a different program in each lab:
+
+* `--predictor`, or a program that uses FP: lab 5 (hazard unit `forward`,
+  predictor `2bit` unless given, a mispredict costs 2 cycles, lab sheet 5's
+  1-cycle units). Lab 4 is the same pipeline.
+* `--hazard X` alone (integer program): lab 3, the same without prediction
+  (`static-nt`: no BTB, so `jal` also costs 2 cycles).
+* plain `--batch`: lab 2, hazard unit `none` (no stalls, no forwarding, so
+  stale reads are possible) with `static-nt`. Lab 1 runs the same command on
+  the single-cycle handout, so the program first runs on the lab 2 pipeline
+  with its output held back, and if any committed instruction computed with
+  a stale operand, it runs again single-cycle and that run is shown instead.
+* `--lab N` (1-5) picks a lab explicitly; the debugger (no `--batch`) runs
+  lab 5's pipeline.
+
+`--single-cycle` is the reference. `./rvsim prog.s --pipeline` runs the
+pipeline of simulator lab sheet 2 (hazard unit `stall` with the sheet's
+3-latch stalling, no prediction, branches and jumps resolved in EX with a
+1-cycle flush, `ecall` reading its registers at WB); `--pipeline-forward`
+adds lab sheet 3's forwarding unit and load-use detection; both reproduce
+their sheet's reference figures exactly. `--hazard none|stall|forward`,
+`--predictor NAME` and `--mispredict-penalty 1|2` pick each part (given
+explicitly they also override what the lab or `--pipeline*` sets). labs.md
+maps the sheets' tasks to this code.
 
 ## Stages
 
 | Stage | Function in `pipeline_stages.c` | Does |
 |-------|---------------------------------|------|
 | IF | `stage_if` | reads the word at `fetch_pc`, decodes it, asks the predictor (`predict_next`), sets `fetch_pc` to the guess |
-| ID | `stage_id` | resolves the rounding mode, asks the hazard unit (`p->hazard->check`); if clear, reads the operands (`exec_read_operands`) into ID/EX; if not, holds the instruction (IF stalls too) |
-| EX | `stage_ex` | applies forwarding (`forward`), runs `compute` and ORs its FP flags into `fcsr`, or does a CSR access (`exec_execute`), resolves branches (`resolve_control`), then holds the instruction for its unit's latency |
+| ID | `stage_id` | resolves the rounding mode, asks the hazard unit (`p->hazard->check`); if clear, reads the operands (`exec_read_operands`; for `ecall`, `a7` and `a0`) into ID/EX; if not, holds the instruction (IF stalls too) |
+| EX | `stage_ex` | applies forwarding (`forward`, also to an `ecall`'s `a7`/`a0`), runs `compute` and ORs its FP flags into `fcsr`, or does a CSR access (`exec_execute`), resolves branches (`resolve_control`), then holds the instruction for its unit's latency |
 | MEM | `stage_mem` | does the load/store (`exec_memory_access`); a bad address becomes a fault in the slot |
-| WB | `stage_wb` | commits: writes the register (`exec_commit`), runs `ecall`/`ebreak`, or raises the slot's fault |
+| WB | `stage_wb` | commits: writes the register (`exec_commit`), runs `ecall` (with the `a7`/`a0` it read, `exec_commit_ecall`) or `ebreak`, or raises the slot's fault |
 
 ## The latch: `PipeSlot`
 
@@ -74,10 +90,12 @@ Two reasons for this order:
 
 1. **The register file is written in the first half of a cycle and read in
    the second.** WB runs first and writes the register file; ID runs later in
-   the same cycle and reads the new value. With the forwarding unit an
-   instruction can therefore leave ID in the cycle its producer is in WB.
-   The `stall` unit (lab sheet 2's) does not rely on this and waits until
-   the producer has left WB.
+   the same cycle and reads the new value. An instruction can therefore
+   leave ID in the cycle its producer is in WB: the `stall` unit only waits
+   while the producer is in EX or MEM (2 stall cycles right behind it, 1 at
+   distance 2), as in the reference. Lab sheet 2's 3-latch stalling
+   (`--pipeline`, `--pipeline-forward`) does not rely on this and waits
+   until the producer has left WB (3 cycles right behind it).
 2. **Later stages decide things earlier stages need.** EX finds a
    mispredicted branch and sets `p->redirect`; ID (squash the instruction in
    ID) and IF (squash what it fetches this cycle and fetch from the right
@@ -92,20 +110,21 @@ values between stages within a cycle: EX's forwarding reads `cur.ex_mem` and
 
 ## One program, cycle by cycle
 
-The examples in these notes use the default pipeline, the forwarding unit
-and the 2-bit predictor (plain `--batch`, the same as `--hazard forward
---predictor 2bit`); `--pipeline` runs lab sheet 2's pipeline, without
-forwarding or prediction. `--diagram` prints the textbook chart (one row per
-instruction in fetch order, one column per cycle) for
-`docs/examples/pipeline_basics.s`:
+The examples in these notes use lab 5's pipeline, the forwarding unit
+and the 2-bit predictor (`--lab 5`, the same as `--hazard forward
+--predictor 2bit`; plain `--batch` on this integer program would be lab 2,
+and since it is not hazard-free, the single-cycle run); `--pipeline` runs
+lab sheet 2's pipeline, without forwarding or prediction. `--diagram` prints
+the textbook chart (one row per instruction in fetch order, one column per
+cycle) for `docs/examples/pipeline_basics.s`:
 
 ```
-$ ./rvsim docs/examples/pipeline_basics.s --batch --diagram
+$ ./rvsim docs/examples/pipeline_basics.s --batch --lab 5 --diagram
 ------------------------- pipeline diagram ------------------------
 first 13 instructions in fetch order, cycles 1-15
                                   1   2   3   4   5   6   7   8   9   10  11  12  13  14  15
-0004 auipc s0, 0x0                IF  ID  EX  MEM WB
-0008 addi s0, s0, -4                  IF  ID  EX  MEM WB
+0004 lui s0, 0x0                  IF  ID  EX  MEM WB
+0008 addi s0, s0, 0                   IF  ID  EX  MEM WB
 000c addi t0, zero, 5                     IF  ID  EX  MEM WB
 0010 addi t1, zero, 7                         IF  ID  EX  MEM WB
 0014 add t2, t0, t1                               IF  ID  EX  MEM WB
@@ -121,9 +140,12 @@ first 13 instructions in fetch order, cycles 1-15
 
 10 instructions in 15 cycles: 4 to fill the pipeline, 10 commits, and 1 bubble
 for the load-use hazard (`addi t4` sits in ID twice, cycles 9 and 10):
-15 = 10 + 1 stall + 0 flushes + 4. (`li a7, 10` is one `addi`: a constant
-that fits in 12 bits needs no `lui`.) The `add` in cycle 7 gets `t1` from EX/MEM
-and `t0` from MEM/WB. The last rows are the words after the program: zero
+15 = 10 + 1 stall + 0 flushes + 4. (`la s0, x` is `lui` + `addi`, the
+absolute address, as the reference assembles it; `li a7, 10` is one `addi`:
+a constant that fits in 12 bits needs no `lui`.) The `add` in cycle 7 gets
+`t1` from EX/MEM and `t0` from MEM/WB, and the `ecall` in cycle 12 gets `a7`
+from EX/MEM (it reads `a7` and `a0` like any source operand): 6 forwards in
+all. The last rows are the words after the program: zero
 words, decoded as illegal, that flow on behind the exit `ecall` (as in the
 lab sheet) and never commit, because the run ends when the `ecall` reaches
 WB (see "Precise faults" below). A stall shows as a repeated stage, a
@@ -134,7 +156,7 @@ multi-cycle unit as a repeated `EX`, and a wrong-path instruction ends with
 `--trace` prints the same run one cycle per line instead. Cycles 7-10:
 
 ```
-$ ./rvsim docs/examples/pipeline_basics.s --batch --trace
+$ ./rvsim docs/examples/pipeline_basics.s --batch --lab 5 --trace
 [cycle 7] IF 0x0000001c | ID 0x00000018 | EX 0x00000014 | MEM 0x00000010 | WB 0x0000000c
 [cycle 8] IF 0x00000020 | ID 0x0000001c | EX 0x00000018 | MEM 0x00000014 | WB 0x00000010
 [cycle 9] IF 0x00000024 | ID 0x00000020 | EX 0x0000001c | MEM 0x00000018 | WB 0x00000014   IF stall, ID stall: load-use
@@ -176,8 +198,8 @@ units comes from `./rvsim docs/examples/hazards.s --batch --latency hp
                                 17  18  19  20  21  22  23  24  25  26  27  28  29  30  31  32  33  34  35  36
 0024 fcvt.s.w ft0, t2               IF  ID  EX  EX  EX  EX  MEM WB
 0028 fcvt.s.w ft1, t3                   IF  ID  EX  EX  EX  EX  MEM WB
-002c fdiv.s ft2, ft0, ft1                   IF  ID  ID  ID  ID  EX  EX  EX  EX  EX  EX  EX  EX  EX  EX
-0030 fadd.s ft3, ft2, ft2                                   IF  ID  ID  ID  ID  ID  ID  ID  ID  ID  ID
+002c fdiv.s ft2, ft0, ft1                   IF  ID  ID  ID  ID  EX  EX  EX  EX  EX  EX  EX  EX  EX  EX  EX  EX
+0030 fadd.s ft3, ft2, ft2                                   IF  ID  ID  ID  ID  ID  ID  ID  ID  ID  ID  ID  ID
 ```
 
 The first `bne` is taken (back to the loop) but was predicted not taken
@@ -248,8 +270,9 @@ after an `fdiv` reaches WB long before it. That is safe because:
 | `jalr` | pc + 4 (the target is in a register, unknown at fetch) |
 | anything else | pc + 4 |
 
-`static-nt` stands for no prediction hardware at all, the pipeline of lab
-sheets 2 and 3 (what `--pipeline` and `--pipeline-forward` use): without a
+`static-nt` stands for no prediction hardware at all, the pipeline of labs
+2 and 3 (plain `--batch` and `--hazard X` alone, and also `--pipeline` and
+`--pipeline-forward`): without a
 branch target buffer nothing is known at fetch, so IF always continues at
 pc + 4 and EX redirects every taken branch and every jump. The other
 predictors (`not-taken`, `btfn`, `1bit`, `2bit`, `static-t`, `gshare`)
@@ -260,7 +283,7 @@ guesses the same direction as `static-nt` but keeps the free `jal`.
 If they differ, it sets `p->redirect` and the branch or jump counts as one
 redirect. What it costs depends on when IF hears about it:
 
-* **2 cycles (the default, lab sheet 4).** The new pc reaches IF at the
+* **2 cycles (the default: labs 2 to 5, lab sheet 4).** The new pc reaches IF at the
   clock edge, so ID's instruction and the one IF fetches in this cycle are
   both on the wrong path and squashed; the target is fetched in the next
   cycle. The trace marks it (`hazards.s`, the first `bne`):
@@ -286,9 +309,18 @@ serializing instruction; no handler causes one now) is always taken at once.
 ## Serializing instructions: `ecall` and `ebreak`
 
 `ecall` and `ebreak` do their work with the old "whole machine" function at
-commit (WB), reading and writing registers and memory directly, as the lab
-sheet's WB calls the registry's handler for `ecall`. Rules in
-`hazard_check_common()` make that safe:
+commit (WB), as the lab sheet's WB calls the registry's handler for `ecall`.
+But `ecall` reads `a7` (the service) and `a0` (its argument) as source
+operands, as the reference implementation does (`slot_sources()` in
+`pipeline_state.c`): in ID, through the hazard unit (they can stall it) and
+forwarding in EX (counted in `forwards`), and the handler uses the values
+read (`exec_commit_ecall()` in `core/exec.c`). With hazard unit `none` they
+can be stale, exactly as in the reference's lab 2. Anything else a handler
+reads (`a1`, `a2`, `fa0`, memory) comes straight from the machine at WB.
+`--pipeline` and `--pipeline-forward` keep the lab sheets' `ecall`, which
+reads `a7` and `a0` at WB too. Rules in `hazard_check_common()` make the
+work at WB safe (the `none` unit keeps only the first,
+`hazard_check_units()`):
 
 1. Such an instruction leaves ID only when no older instruction is still in
    a functional unit. Older ones in EX/MEM or MEM/WB commit before it
@@ -319,28 +351,42 @@ single-cycle value.
 
 ## Counting cycles: stalls and flushes
 
-Every pipeline batch run (and the debugger's `stats`) prints lab sheet 4's
-statistics block, then lab sheet 3's summary line. For
-`tests/t1_counted_loop.s --batch` (lab sheet 4's program):
+Every pipeline batch run (and the debugger's `stats`) prints the reference
+implementation's statistics block for its lab (`pipeline_print_stats()`,
+`StatsStyle` in `pipeline_state.h`), after the status line, which has the
+cycles:
+
+| Lab | Block |
+|-----|-------|
+| 2 | `pipeline = 5-stage, no hazard handling`, retired, CPI, redirects, squashed |
+| 3 | `pipeline = 5-stage, hazard unit 'X'`, retired, CPI, stalls, forwards, redirects, squashed |
+| 4, 5 | `pipeline = 5-stage, hazard unit 'X', predictor 'Y'`, retired, CPI, stalls, forwards, branches, mispredicts, accuracy (100.0% with no branches), jal, jalr, redirects, squashed |
+
+`--stats` adds the details (a cycles line with the identity below, stall
+kinds, forwarding paths, EX units, the predictor in labs 2 and 3), then lab
+sheet 3's summary line; `--pipeline` and `--pipeline-forward` always print
+them (in the full block's form). For
+`tests/t1_counted_loop.s --batch --lab 4 --stats` (lab sheet 4's program):
 
 ```
+status = ECALL_EXIT   cycles = 45
 pipeline        = 5-stage, hazard unit 'forward', predictor '2bit'
 retired         = 37
-cycles          = 45        retired + 4 + 2 x redirects + stalls
 CPI             = 1.216
 stalls          = 0
-forwards        = 20
-branches        = 10        conditional branches executed
-mispredicts     = 2         ... of which the guess was wrong
+forwards        = 23
+branches        = 10
+mispredicts     = 2
 accuracy        = 80.0%
-jal             = 0         redirected in IF: free
-jalr            = 0         never predicted: 2 cycles each
-redirects       = 2         mispredicts + jalr
-squashed        = 4         instructions thrown away (2 per redirect)
+jal             = 0
+jalr            = 0
+redirects       = 2
+squashed        = 4
+cycles          = 45 = retired + 4 + 2 x redirects + stalls
 stall kinds     = raw 0, load-use 0, waw 0, structural 0, serialize 0, precise 0
-forwarded from  = EX/MEM 11, MEM/WB 9
+forwarded from  = EX/MEM 13, MEM/WB 10
 EX units        = int 1, fpadd 1, mul 1, div 1 (not pipelined)
-pipeline: mode=forward cycles=45 retired=37 stalls=0 flushes=4 CPI=1.216 fwd_ex=11 fwd_mem=9 load_use=0
+pipeline: mode=forward cycles=45 retired=37 stalls=0 flushes=4 CPI=1.216 fwd_ex=13 fwd_mem=10 load_use=0
 ```
 
 and for `tests/sample1_sum_loop.s --pipeline` the summary line is lab sheet
@@ -350,11 +396,13 @@ and for `tests/sample1_sum_loop.s --pipeline` the summary line is lab sheet
 pipeline: mode=stall cycles=108 retired=53 stalls=40 flushes=11 CPI=2.038 fwd_ex=0 fwd_mem=0 load_use=0
 ```
 
-(`mode` is the hazard unit, `stall` or `forward`; `flushes` the cycles lost
-to redirects, penalty x redirects; `fwd_ex`/`fwd_mem` count operands taken
-from EX/MEM and MEM/WB, `load_use` the load-use stalls. With `static-nt`
-the `jal` line says `no BTB, fixed in EX` and `redirects` counts
-mispredicts + jal + jalr.)
+(`mode` is the hazard unit, `none`, `stall` or `forward`; `flushes` the
+cycles lost to redirects, penalty x redirects; `fwd_ex`/`fwd_mem` count
+operands taken from EX/MEM and MEM/WB, the `ecall`'s `a7` and `a0`
+included, `load_use` the load-use stalls. `squashed` counts only the
+instructions redirects throw away, not those a fault drops. With
+`static-nt` (labs 2 and 3, `--pipeline*`) there is no BTB, so `jal` is
+fixed in EX too and `redirects` counts mispredicts + jal + jalr.)
 Every cycle either retires an instruction, is lost to a stall (ID held an
 instruction and sent a bubble into EX), is lost to a redirect (wrong-path
 instructions were squashed: 2 cycles each by default, 1 with
@@ -379,7 +427,8 @@ data address) carries the fault down to WB. In `stage_wb`:
    of them found (`fcsr_before`), which undoes all of them and keeps
    everything older did (`tests/programs/errors/fcsr_rollback*.s`).
 2. Every younger instruction (`seq` greater) still in a latch or unit is
-   squashed (`squash_younger`) and fetching stops.
+   squashed (`squash_younger`; not counted in `squashed`, which is only for
+   redirects, as in the reference) and fetching stops.
 3. Older instructions still in a long-latency unit finish and commit
    normally ("draining").
 4. When the pipeline is empty, the fault is applied: status, message, and
@@ -429,13 +478,14 @@ before it has committed, nothing from it on has started.
   ```
   $ ./rvsim tests/programs/control/endless_loop.s --batch --max-cycles 242
   pc = 0x00000034
-  status = RUNNING   cycles = 1099
+  status = RUNNING   cycles = 266
     -> stopped: reached max cycle limit (242)
-  ...
+  pipeline        = 5-stage, hazard unit 'forward', predictor '2bit'
   retired         = 242
-  cycles          = 1099      retired + 4 + 2 x redirects + stalls
-  CPI             = 4.541
+  CPI             = 1.099
   ```
+
+  (an FP program, so lab 5's pipeline)
 
   `--single-cycle` stops at the same `pc` with the same registers, after 242
   cycles.
@@ -468,22 +518,22 @@ before it has committed, nothing from it on has started.
 | `--trace` (batch) | one line per cycle in lab sheet 4's format: the pc in each stage, then stalls, squashes, redirects and the instructions in units |
 | `pipe` (debugger) | the same for the last cycle, with full disassembly (`hold: breakpoint` / `hold: limit` in ID while stopping) |
 | `step` (debugger, pipeline) | one cycle, then the stage view |
-| statistics block | lab sheet 4's block: CPI, stalls, forwards, branches, mispredicts, accuracy, jal, jalr, redirects, squashed, then stall kinds, forwarding paths, EX units and lab sheet 3's summary line |
+| statistics block | the reference's block for the lab (labs 4/5: CPI, stalls, forwards, branches, mispredicts, accuracy, jal, jalr, redirects, squashed); with `--stats` (always with `--pipeline*`) also stall kinds, forwarding paths, EX units and lab sheet 3's summary line |
 
 ## Demo
 
 ```bash
 ./rvsim docs/examples/no_hazards.s --pipeline --diagram       # lab sheet 2's ideal pipeline: 7 + 4 cycles
 ./rvsim tests/sample1_sum_loop.s --pipeline                   # lab sheet 2's 108 / 40 / 11
-./rvsim tests/t1_counted_loop.s --batch                       # lab sheet 4's block: 45 cycles
-./rvsim docs/examples/pipeline_basics.s --batch --diagram     # the chart above
-./rvsim docs/examples/pipeline_basics.s --batch --trace       # the same, cycle by cycle
-./rvsim docs/examples/hazards.s --batch --diagram             # loop, squashes, 1-cycle FP units
+./rvsim tests/t1_counted_loop.s --batch --lab 4 --stats       # lab sheet 4's block: 45 cycles
+./rvsim docs/examples/pipeline_basics.s --batch --lab 5 --diagram   # the chart above
+./rvsim docs/examples/pipeline_basics.s --batch --lab 5 --trace     # the same, cycle by cycle
+./rvsim docs/examples/hazards.s --batch --diagram             # FP, so lab 5: loop, squashes, 1-cycle FP units
 ./rvsim docs/examples/hazards.s --batch --latency hp --diagram   # the H&P FP units
 ./rvsim docs/examples/hazards.s --batch --mispredict-penalty 1 --trace   # 1-cycle redirects
-./rvsim docs/examples/precise_fault.s --batch --latency hp --trace | tail -30
+./rvsim docs/examples/precise_fault.s --batch --latency hp --trace | sed -n '/cycle 10\]/,/cycle 34\]/p'
 ./rvsim docs/examples/precise_fault.s --batch --single-cycle  # same state, 6 cycles
-./rvsim tests/sample1_sum_loop.s            # then: step, step, step, pipe, run, stats
+./rvsim tests/sample1_sum_loop.s            # debugger, lab 5's pipeline; then: step, step, step, pipe, run, stats
 ```
 
 ## Likely viva questions
@@ -510,10 +560,13 @@ before it has committed, nothing from it on has started.
 * **What makes a fault precise here?** Faults are only raised in WB.
   Everything younger is discarded, everything older is allowed to finish,
   and the pc is set to the faulting instruction.
-* **Why does `ecall` have to wait?** It reads registers (`a0`, `a7`, `fa0`)
-  directly and may write `a0`. Without serializing, an older instruction
-  might not have written `a0` yet, or a younger one might already have read
-  the old value.
+* **Why does `ecall` have to wait?** `a7` and `a0` it reads in ID like any
+  operand (hazard unit and forwarding), but the handler runs at WB, reads
+  any other register it needs (`a1`, `a2`, `fa0`) directly and may write
+  `a0` or `fa0`. So it starts only when nothing older is still in a
+  functional unit (everything older then commits first), and a younger
+  instruction that reads `a0` or `fa0` waits until it has committed:
+  forwarding cannot help, the value only exists at WB.
 * **Why are CSR instructions not serializing, then?** They only touch the
   register file through `rs1` and `rd`, like an `add`, so forwarding
   handles those. The CSR itself (`fcsr`) is read and written only in EX,

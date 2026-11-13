@@ -69,6 +69,13 @@ architectural state correct under every model and option.
   =0x00000001 (frm=0 flags: NX)`. It gives figures for four FP programs
   under both hazard units, lists the IEEE special cases, and names four
   places where RARS 1.6 deviates from the spec (the spec wins).
+* The course's sample tests (received 2026-11-13, now `tests/reference/`):
+  three programs per lab with the reference simulator's complete output for
+  every run, and a table of cycle counts. They are what the hidden tests
+  will look like, and where they differ from the lab sheets they win
+  (labs.md, "The reference implementation's tests"): lab 2 has no hazard
+  handling, the stall unit does not wait for WB, `ecall` reads `a7` and
+  `a0` through the hazard unit, every lab has its own statistics block.
 
 ## Assumptions
 
@@ -76,33 +83,45 @@ Each assumption, and why it was made.
 
 ### Interface and output
 
-1. **The command line and batch output stay as in the handout.** `./rvsim
-   prog.s --batch [--max-cycles N] [--mem-size N]` works unchanged and prints
-   the same lines in the same format. New information (FP registers,
-   statistics, the `--diagram` chart, memory dumps) is printed only after the
-   status line. *Why:* a grading script written for the handout's format
-   keeps working.
-2. **The default is lab sheet 4's pipeline; the single-cycle model is
-   kept as the oracle.** `./rvsim prog.s --batch` runs the pipeline with
-   hazard unit `forward` and predictor `2bit`; `--single-cycle` (or
-   `--model single`) runs the handout's model, in the handout's output
-   format. The register lines are the same in every model. *Why:* lab
-   sheet 4 uses exactly these commands (its stats block ends a plain
-   `--batch` run, `--batch --single-cycle` is its oracle), it is the latest
-   sheet, and a grading script that compares registers and output gets the
-   same answer either way.
+1. **The batch output is the reference simulator's, byte for byte.**
+   `./rvsim prog.s --batch [--max-cycles N] [--mem-size N]` prints the
+   handout's lines; the f registers and `fcsr` (when the program used
+   floating point) come between the x registers and `pc`, and the
+   pipeline's statistics block after the status line, exactly as in the
+   sample tests' goldens. Extra information (`--stats` details, the
+   `--diagram` chart, memory dumps) only when asked for. *Why:* the hidden
+   tests most likely compare against goldens like these.
+2. **The options pick the lab.** The reference is a different program in
+   each lab, and the sample tests run the same options with different
+   meanings, so: `--predictor X`, or a program with FP instructions, is
+   lab 5 (forward, 2bit); `--hazard X` alone is lab 3 (no prediction);
+   plain `--batch` is lab 2 (no hazard handling); `--single-cycle` is the
+   oracle; `--lab N` picks lab N; options given explicitly always win. Lab
+   1 also runs plain `--batch`, on the single-cycle handout, with programs
+   that are not hazard-free, so plain `--batch` first tries the lab 2
+   pipeline with its output held back and shows a single-cycle run (same
+   input, replayed) if any committed instruction used a stale operand.
+   Nothing is read from stdin ahead of the program, so this never waits for
+   input. *Why:* with these rules all
+   41 sample runs match, and plain `--batch` never shows wrong registers.
+   The debugger defaults to lab 5's pipeline.
 3. **`--pipeline` is lab sheet 2's pipeline (naive stalling, no
    prediction, 1-cycle flushes) and `--pipeline-forward` lab sheet 3's
    (the same with forwarding and load-use detection).** `--predictor NAME`
    (also `--bp`) and `--hazard stall|forward` select the units, and given
-   alongside `--pipeline` they win over its defaults. *Why:* these are the
-   sheets' commands, and all three sheets' published figures are
-   reproduced exactly. Every configuration reaches the same final state
-   (checked by the test suite), so the choice only changes timing.
-4. **Cycle counts follow the lab sheets where they are specific, and are
-   design choices elsewhere.** The sheets fix the pipeline's timing,
-   forwarding, prediction and (sheet 5) single-cycle FP units. Registers,
-   memory, status and output never depend on timing.
+   alongside `--pipeline` they win over its defaults. These two keep the
+   sheets' own timing (stalls that also wait for WB, 1-cycle flushes,
+   `ecall` reading its registers at WB), which the reference simulator does
+   not use. *Why:* these are the sheets' commands, and their published
+   figures are reproduced exactly. Every configuration except `--hazard
+   none` reaches the same final state (checked by the test suite), so the
+   choice only changes timing.
+4. **Cycle counts follow the reference's sample tests, then the lab
+   sheets.** Where the two disagree (lab 2's hazard handling, the stall
+   rule, `ecall`'s operands) the sample tests win and the sheets' rules
+   stay behind `--pipeline`/`--pipeline-forward`. Registers, memory, status
+   and output never depend on timing, except with `--hazard none`, which
+   computes wrong values on purpose, as the reference does.
 5. **`--max-cycles N` bounds the number of instructions** (default
    1,000,000, as in the handout). In the single-cycle model one instruction
    is one cycle, exactly the handout's loop. The pipeline issues at most N
@@ -169,7 +188,8 @@ Each assumption, and why it was made.
     instruction counts need it (`t1_counted_loop.s` retires 37), and the
     course cross-checks against RARS. The handout always used `lui` +
     `addi`, so code after a small `li` sits 4 bytes earlier than the
-    handout would put it; register results are the same. `la` is `auipc` + `addi`; `call` and `tail`
+    handout would put it; register results are the same. `la` is `lui` +
+    `addi` (the absolute address), as the reference assembles it; `call` and `tail`
     are a single `jal` (the whole memory is in range). Every other
     pseudo-instruction has RARS's size, including `lw rd, address` with a
     12-bit constant address (one instruction off `x0`).
@@ -225,16 +245,17 @@ Each assumption, and why it was made.
 
 28. **The pipeline is the classic in-order 5-stage IF, ID, EX, MEM, WB.**
     The register file is written in the first half of a cycle and read in the
-    second (the forwarding unit relies on it). The naive unit stalls while
-    a producer is in EX, MEM or WB, the lab sheet's "3-latch" rule, so a
-    back-to-back dependence costs 3 cycles there.
+    second. The stall unit waits while a producer is in EX or MEM, so a
+    back-to-back dependence costs 2 cycles, as in the reference;
+    `--pipeline` keeps lab sheet 2's "3-latch" rule (WB too, 3 cycles). The
+    `none` unit (lab 2) neither stalls nor forwards.
 29. **Branches and jumps resolve in EX, and a redirect costs 2 cycles**
     (lab sheet 4): the instructions in IF and ID are squashed and IF fetches
     the right address in the next cycle. `--pipeline` and
     `--pipeline-forward` keep lab sheets 2 and 3's 1-cycle flush (IF fetches
     the right address in the same cycle), because their figures need it
     (`sample1`: 108 = 53 + 40 + 11 + 4); `--mispredict-penalty 1|2` picks
-    either anywhere. Branch and `jal` targets come from the instruction
+    either anywhere. Labs 2 and 3 have no predictor (`static-nt`). Branch and `jal` targets come from the instruction
     bits at fetch (as if a branch target buffer always hit), so `jal` is
     free; `jalr` targets come from a register, so they are predicted as
     `pc + 4`. `static-nt` stands for no prediction hardware at all: IF
@@ -260,19 +281,23 @@ Each assumption, and why it was made.
     younger one has changed `fcsr`, the fault restores the `fcsr` the
     oldest younger instruction found, so faults stay precise. `instret`
     read in EX counts older instructions still in flight, so it equals the
-    single-cycle value. `ecall` and `ebreak` start only when nothing older
-    is still in a functional unit, and younger instructions keep moving
-    behind them, as in the lab sheets; an instruction that reads `a0` or
-    `fa0`, which an `ecall` may write, waits for it.
+    single-cycle value. `ecall` reads `a7` and `a0` as source operands, in
+    ID and through forwarding like any instruction (they count as
+    forwards, and can stall), and its handler runs in WB with those
+    values, as in the reference. `ecall` and `ebreak` start only when
+    nothing older is still in a functional unit, and younger instructions
+    keep moving behind them; an instruction that reads `a0` or `fa0`, which
+    an `ecall` may write, waits for it.
 33. **Statistics count committed instructions only.** Stalls, redirects,
     branches, jumps and forwards are added when an instruction commits, so
     instructions fetched behind the exit `ecall` count nothing and `cycles
     = retired + stalls + flushes + 4` (flushes = the penalty x redirects)
     holds exactly for every program that ends normally, in every
-    configuration. `forwards` counts forwarded operands (lab sheet 3's
-    `fwd_ex + fwd_mem`, whose tables it matches); lab sheet 4 prints a
-    smaller `forwards` figure for `t1` (12 against our 20) and does not
-    require it to match.
+    configuration. `forwards` counts forwarded operands, `ecall`'s
+    included, and matches every figure in the reference's goldens; lab
+    sheet 4 prints a different `forwards` figure for `t1` (12 against our
+    23) and does not require it to match. `squashed` counts what redirects
+    throw away, not a fault's drain.
 34. **Faults are precise, for any latencies.** A fault becomes visible only
     when the faulting instruction reaches WB; younger instructions are
     discarded and older long-latency ones finish first. Wrong-path
@@ -289,9 +314,13 @@ Each assumption, and why it was made.
     counters weakly not taken (the sheet's reference choice); `btfn`
     predicts taken only for `target < pc`; gshare keeps 6 bits of global
     history, updated when a branch resolves.
-37. **Lab sheet 4's programs `t2`-`t4` are reconstructions.** Only `t1` is
-    printed in the sheet; the other three were rebuilt from its description
-    and tables, and reproduce every figure in them (`tests/t*.s`).
+37. **Lab sheets 4 and 5's programs are reconstructions.** Only sheet 4's
+    `t1` is printed; the others were rebuilt from the sheets' descriptions.
+    Sheet 4's reproduce every figure in its tables. Sheet 5's were tuned
+    to its table before the sample tests showed the reference's stall rule
+    and `ecall` operands; under those they match the forwarding figures'
+    cycles but not the stall figures (labs.md), because they are not the
+    sheet's programs.
 38. **Not modelled:** caches, virtual memory, traps and interrupts (a fault
     stops the machine), compressed and double-precision instructions, and
     self-modifying code (instructions already fetched are not fetched again
