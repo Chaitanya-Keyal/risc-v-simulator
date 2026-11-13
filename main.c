@@ -1,11 +1,9 @@
-/* fork, dup2, fileno, isatty: the hazard-free check of plain --batch */
+/* dup, dup2, fileno: holding back output in plain --batch */
 #define _POSIX_C_SOURCE 200809L
 
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "assembler.h"
@@ -18,6 +16,7 @@
 #include "rv32f.h"
 #include "rv32i_base.h"
 #include "rv32m.h"
+#include "syscalls.h"
 #include "zicsr.h"
 
 #define DEFAULT_MEM_SIZE (1u << 20) /* 1 MB */
@@ -232,67 +231,111 @@ static void apply_lab(Options* o, int lab) {
     c->stats_style = lab == 2 ? STATS_LAB2 : lab == 3 ? STATS_LAB3 : STATS_FULL;
 }
 
+/* Where stdout and stderr go while a run's output is held back */
+typedef struct {
+    int saved[2];
+    FILE* held[2];
+} HeldOutput;
+
+static bool hold_output(HeldOutput* h) {
+    fflush(stdout);
+    fflush(stderr);
+    for (int i = 0; i < 2; i++) {
+        int fd = i == 0 ? STDOUT_FILENO : STDERR_FILENO;
+        h->held[i] = tmpfile();
+        h->saved[i] = dup(fd);
+        if (!h->held[i] || h->saved[i] < 0 ||
+            dup2(fileno(h->held[i]), fd) < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Puts stdout and stderr back; `show` copies what was held to them. */
+static void release_output(HeldOutput* h, bool show) {
+    fflush(stdout);
+    fflush(stderr);
+    for (int i = 0; i < 2; i++) {
+        int fd = i == 0 ? STDOUT_FILENO : STDERR_FILENO;
+        if (h->saved[i] >= 0) {
+            dup2(h->saved[i], fd);
+            close(h->saved[i]);
+        }
+        if (!h->held[i]) continue;
+        if (show) {
+            rewind(h->held[i]);
+            char buf[4096];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), h->held[i])) > 0) {
+                fwrite(buf, 1, n, i == 0 ? stdout : stderr);
+            }
+        }
+        fclose(h->held[i]);
+    }
+    fflush(stdout);
+}
+
+/* A copy of memory, to run a program a second time from the start */
+typedef struct {
+    uint8_t *data, *stack;
+    uint32_t heap_break;
+} MemorySnapshot;
+
+static bool snapshot_memory(const Memory* mem, MemorySnapshot* s) {
+    s->data = malloc(mem->size);
+    s->stack = mem->stack_size ? malloc(mem->stack_size) : NULL;
+    if (!s->data || (mem->stack_size && !s->stack)) return false;
+    memcpy(s->data, mem->data, mem->size);
+    if (s->stack) memcpy(s->stack, mem->stack, mem->stack_size);
+    s->heap_break = mem->heap_break;
+    return true;
+}
+
+static void restore_memory(Memory* mem, const MemorySnapshot* s) {
+    memcpy(mem->data, s->data, mem->size);
+    if (s->stack) memcpy(mem->stack, s->stack, mem->stack_size);
+    mem->heap_break = s->heap_break;
+}
+
 /*
  * Plain --batch is lab 2's command, but lab 1 runs the same command on the
  * single-cycle handout, and lab 1's programs are not written for a
- * pipeline without hazard handling. So the lab 2 pipeline runs first in a
- * child process, with its output thrown away and the same input: if no
- * instruction read a stale operand there, its result is the right one and
- * the lab 2 run is shown; otherwise the program needs hazard handling, so
- * it is a lab 1 program and the single-cycle run is shown.
+ * pipeline without hazard handling. So the lab 2 pipeline runs first with
+ * its output held back and the input it reads recorded: if no instruction
+ * that committed computed with a stale operand, its result is the right
+ * one and its output is shown; otherwise the program needs hazard handling
+ * (it is a lab 1 program) and it runs again on the single-cycle model, from
+ * the same memory image and with the same input. Nothing is read ahead
+ * from stdin, so this never waits for input the program does not ask for.
  */
-static bool hazard_free_without_hazard_unit(Machine* m, const BatchOptions* o,
-                                            const char* input, size_t len) {
-    fflush(stdout);
-    pid_t pid = fork();
-    if (pid < 0) return true; /* cannot check: trust the command line */
-    if (pid == 0) {
-        int null = open("/dev/null", O_RDWR);
-        if (null >= 0) {
-            dup2(null, STDOUT_FILENO);
-            dup2(null, STDERR_FILENO);
-        }
-        FILE* in = tmpfile();
-        if (in && fwrite(input, 1, len, in) == len && fflush(in) == 0 &&
-            lseek(fileno(in), 0, SEEK_SET) == 0) {
-            dup2(fileno(in), STDIN_FILENO);
-        } else if (null >= 0) {
-            dup2(null, STDIN_FILENO);
-        }
-        clearerr(stdin);
-        run_batch_quietly(m, o);
-        _exit(m->pipeline->hazard_seen ? 1 : 0);
+static void run_lab2_or_single_cycle(Machine* m, const BatchOptions* opts) {
+    HeldOutput held;
+    MemorySnapshot image = {0};
+    CPUState start = *m->cpu;
+    if (!snapshot_memory(m->mem, &image) || !hold_output(&held)) {
+        free(image.data);
+        free(image.stack);
+        run_batch(m, opts); /* cannot check: trust the command line */
+        return;
     }
-    int status = 0;
-    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status)) return true;
-    return WEXITSTATUS(status) == 0;
-}
-
-/* All of stdin (when it is not a terminal), so that two runs can read the
- * same input; the buffer is then put back as stdin. */
-static char* buffer_stdin(size_t* len) {
-    *len = 0;
-    if (isatty(STDIN_FILENO)) return NULL;
-    size_t cap = 4096;
-    char* buf = malloc(cap);
-    if (!buf) return NULL;
-    size_t got;
-    while ((got = fread(buf + *len, 1, cap - *len, stdin)) > 0) {
-        *len += got;
-        if (*len == cap) {
-            char* bigger = realloc(buf, cap * 2);
-            if (!bigger) break;
-            buf = bigger;
-            cap *= 2;
-        }
+    syscalls_record_input();
+    batch_run(m, opts);
+    bool hazard_free = !m->pipeline->hazard_seen;
+    release_output(&held, hazard_free);
+    if (hazard_free) {
+        batch_report(m, opts);
+    } else {
+        restore_memory(m->mem, &image);
+        *m->cpu = start;
+        pipeline_destroy(m->pipeline);
+        m->pipeline = NULL;
+        m->model = MODEL_SINGLE_CYCLE;
+        syscalls_replay_input();
+        run_batch(m, opts);
     }
-    FILE* again = tmpfile();
-    if (again && fwrite(buf, 1, *len, again) == *len && fflush(again) == 0 &&
-        lseek(fileno(again), 0, SEEK_SET) == 0) {
-        dup2(fileno(again), STDIN_FILENO);
-    }
-    clearerr(stdin);
-    return buf;
+    free(image.data);
+    free(image.stack);
 }
 
 int main(int argc, char** argv) {
@@ -358,21 +401,13 @@ int main(int argc, char** argv) {
         }
         if (o.opts.diagram) pipeline_enable_diagram(m.pipeline);
     }
-    if (lab == 2 && !o.lab && o.batch) {
-        size_t len;
-        char* input = buffer_stdin(&len);
-        if (!hazard_free_without_hazard_unit(&m, &o.opts, input, len)) {
-            pipeline_destroy(m.pipeline);
-            m.pipeline = NULL;
-            m.model = o.model = MODEL_SINGLE_CYCLE;
-        }
-        free(input);
-    }
 
     if (o.opts.diagram && o.model != MODEL_PIPELINE) {
         fprintf(stderr, "warning: --diagram needs the pipeline model\n");
     }
-    if (o.batch) {
+    if (o.batch && lab == 2 && !o.lab) {
+        run_lab2_or_single_cycle(&m, &o.opts);
+    } else if (o.batch) {
         run_batch(&m, &o.opts);
     } else {
         run_repl(&m);

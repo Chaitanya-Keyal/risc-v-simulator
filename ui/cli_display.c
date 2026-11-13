@@ -327,13 +327,17 @@ static void run_to_end(Machine* m, const BatchOptions* opts, bool trace) {
     }
 }
 
-void run_batch_quietly(Machine* m, const BatchOptions* opts) {
-    run_to_end(m, opts, false);
+void batch_run(Machine* m, const BatchOptions* opts) {
+    run_to_end(m, opts, opts->trace);
 }
 
 void run_batch(Machine* m, const BatchOptions* opts) {
+    batch_run(m, opts);
+    batch_report(m, opts);
+}
+
+void batch_report(Machine* m, const BatchOptions* opts) {
     CPUState* cpu = m->cpu;
-    run_to_end(m, opts, opts->trace);
     /* the reference's dump: x registers, f registers if the program used
      * floating point, then pc and status */
     printf("\n");

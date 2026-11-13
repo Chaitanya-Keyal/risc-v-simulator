@@ -21,6 +21,61 @@ static void memory_fault(CPUState* cpu, uint32_t addr) {
     fault_apply(cpu, &f);
 }
 
+/* ------------------------------------------------------------------ */
+/* Input that can be read twice (see syscalls_record_input)           */
+/* ------------------------------------------------------------------ */
+
+static struct {
+    bool recording;
+    char* buf; /* what the program has read while recording */
+    size_t len, cap;
+    size_t replay_pos, replay_len; /* replaying buf[0 .. replay_len) */
+    bool last_replayed;            /* where in_getc's last char came from */
+} input;
+
+void syscalls_record_input(void) {
+    input.recording = true;
+    input.len = 0;
+}
+
+void syscalls_replay_input(void) {
+    input.recording = false;
+    input.replay_pos = 0;
+    input.replay_len = input.len;
+}
+
+static int in_getc(void) {
+    int c;
+    input.last_replayed = input.replay_pos < input.replay_len;
+    if (input.last_replayed) {
+        c = (unsigned char)input.buf[input.replay_pos++];
+    } else {
+        c = getchar();
+    }
+    if (input.recording && c != EOF) {
+        if (input.len == input.cap) {
+            size_t cap = input.cap ? input.cap * 2 : 256;
+            char* grown = realloc(input.buf, cap);
+            if (!grown) return c; /* cannot record: a replay would differ */
+            input.buf = grown;
+            input.cap = cap;
+        }
+        input.buf[input.len++] = (char)c;
+    }
+    return c;
+}
+
+/* Puts back the character in_getc() just returned. */
+static void in_ungetc(int c) {
+    if (c == EOF) return;
+    if (input.recording && input.len > 0) input.len--;
+    if (input.last_replayed) {
+        input.replay_pos--;
+    } else {
+        ungetc(c, stdin);
+    }
+}
+
 /* Reads one whole line of stdin the way RARS does (Java's readLine): the
  * line ends at "\n", "\r\n" or a lone "\r", and the terminator is dropped.
  * Returns it NUL-terminated in a malloc'ed buffer that the caller frees,
@@ -29,12 +84,12 @@ static void memory_fault(CPUState* cpu, uint32_t addr) {
  * be allocated). */
 static char* read_line(size_t* len) {
     *len = 0;
-    int c = getchar();
+    int c = in_getc();
     if (c == EOF) return NULL;
     size_t cap = 64;
     char* line = malloc(cap);
     if (!line) return NULL;
-    for (; c != EOF && c != '\n' && c != '\r'; c = getchar()) {
+    for (; c != EOF && c != '\n' && c != '\r'; c = in_getc()) {
         if (*len + 1 == cap) {
             char* grown = realloc(line, cap * 2);
             if (!grown) continue;
@@ -43,7 +98,7 @@ static char* read_line(size_t* len) {
         }
         line[(*len)++] = (char)c;
     }
-    if (c == '\r' && (c = getchar()) != '\n' && c != EOF) ungetc(c, stdin);
+    if (c == '\r' && (c = in_getc()) != '\n') in_ungetc(c);
     line[*len] = '\0';
     return line;
 }
@@ -124,7 +179,7 @@ static int32_t read_fd(CPUState* cpu, Memory* mem, uint32_t fd, uint32_t addr,
     if (fd != 0) return -1;
     uint32_t i = 0;
     for (; i < len; i++) {
-        int c = getchar();
+        int c = in_getc();
         if (c == EOF) break;
         if (memory_write_byte(mem, addr + i, (uint8_t)c) != MEM_OK) {
             memory_fault(cpu, addr + i);

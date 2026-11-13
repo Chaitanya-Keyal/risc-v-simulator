@@ -33,8 +33,9 @@ void run_repl(Machine* m);
  * dump the final state. Used by the test scripts and for grading. */
 void run_batch(Machine* m, const BatchOptions* opts);
 
-/* The same run with nothing printed by the simulator (the program's own
- * output still goes to stdout). */
-void run_batch_quietly(Machine* m, const BatchOptions* opts);
+/* run_batch() in two steps: run the program (with --trace, tracing it),
+ * then print the final state and statistics. */
+void batch_run(Machine* m, const BatchOptions* opts);
+void batch_report(Machine* m, const BatchOptions* opts);
 
 #endif /* CLI_DISPLAY_H */
