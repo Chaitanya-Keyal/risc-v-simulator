@@ -320,6 +320,7 @@ static void run_lab2_or_single_cycle(Machine* m, const BatchOptions* opts) {
         return;
     }
     syscalls_record_input();
+    m->pipeline->stop_on_stale = true;
     batch_run(m, opts);
     bool hazard_free = !m->pipeline->hazard_seen;
     release_output(&held, hazard_free);

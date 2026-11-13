@@ -139,6 +139,7 @@ typedef struct Pipeline {
     bool late_redirect;    /* a mispredict costs 2 cycles, not 1 */
     bool lab_sheets_2_3;   /* see PipelineConfig */
     bool hazard_seen;      /* "none" unit: a hazard went unhandled */
+    bool stop_on_stale;    /* ... then stop before it commits (main.c) */
 
     const HazardDetector* hazard;
     BranchPredictor* predictor;

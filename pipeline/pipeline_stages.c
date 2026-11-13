@@ -95,7 +95,16 @@ static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
     PipeSlot* s = &p->cur.mem_wb;
     set_view(p, ST_WB, s, NULL);
     if (!s->valid) return;
-    if (s->stale) p->hazard_seen = true; /* it commits (or faults) */
+    if (s->stale) { /* it would commit (or fault) */
+        p->hazard_seen = true;
+        if (p->stop_on_stale) {
+            /* a trial run (see main.c): the result is wrong from here on,
+             * and everything that committed so far was right, so the
+             * input read so far is what the correct run reads too */
+            cpu->status = CPU_HALTED;
+            return;
+        }
+    }
 
     if (s->fault.status != CPU_RUNNING) {
         /* The fault becomes architectural only now that the instruction is
