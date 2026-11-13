@@ -69,13 +69,16 @@ run: $(BIN)
 memcheck: $(BIN)
 	valgrind --error-exitcode=1 --leak-check=full ./$(BIN) $(PROG) --batch
 
-# Runs every .s file directly under tests/ in batch mode (smoke test).
+# Runs every .s file directly under tests/ in batch mode (smoke test), then
+# compares any of them that have "# RUN:" lines with their goldens in
+# tests/expected/ (the course's install recipe for its sample tests).
 test: $(BIN)
 	@for f in tests/*.s; do \
 		echo "=== $$f ==="; \
-		./$(BIN) "$$f" --batch || exit 1; \
+		./$(BIN) "$$f" --batch </dev/null || exit 1; \
 		echo; \
 	done
+	@if [ -d tests/expected ]; then python3 tests/check_reference.py --dir tests; fi
 
 # The full regression suite: every program under tests/programs/, checked
 # against its expected results under every execution model, debugger

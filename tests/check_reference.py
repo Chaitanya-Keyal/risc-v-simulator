@@ -17,7 +17,12 @@ they are not written for a pipeline without hazard handling.
 Every run is also repeated with --lab N for its lab, which must not change
 anything.
 
-Usage: python3 tests/check_reference.py [-v] [SUBSTRING ...]
+--dir DIR checks the programs in DIR the same way, with their goldens in
+DIR/expected/: the course's install recipe copies a lab's sample programs
+into tests/ and its goldens into tests/expected/, and `make test` then
+runs this on tests/.
+
+Usage: python3 tests/check_reference.py [-v] [--dir DIR] [SUBSTRING ...]
 """
 
 from __future__ import annotations
@@ -59,7 +64,7 @@ def difference(want: str, got: str) -> str:
 
 def check_program(workdir: Path, program: Path, verbose: bool) -> tuple[int, list[str]]:
     shutil.copy(program, workdir / "tests" / program.name)
-    lab = LAB_OF[program.parent.name]
+    lab = LAB_OF.get(program.parent.name)  # None for a --dir program
     runs, problems = 0, []
     if lab == 1:
         cycles, printed = SKELETON[program.stem]
@@ -81,23 +86,35 @@ def check_program(workdir: Path, program: Path, verbose: bool) -> tuple[int, lis
         if not golden.exists():
             continue
         want = golden.read_text()
-        for args in (options.split(), [*options.split(), "--lab", str(lab)]):
+        variants = [options.split()]
+        if lab:
+            variants.append([*options.split(), "--lab", str(lab)])
+        for args in variants:
             runs += 1
             got = rvsim(workdir, program.name, args)
             if got != want:
-                problems.append(f"{program.parent.name}/{program.stem} [{' '.join(args)}]")
+                problems.append(f"{program.parent.name}/{program.stem} [{' '.join(args) or name}]")
                 if verbose:
                     problems.append(difference(want, got))
     return runs, problems
 
 
 def main() -> int:
-    verbose = "-v" in sys.argv
-    only = [a for a in sys.argv[1:] if not a.startswith("-")]
+    args = sys.argv[1:]
+    verbose = "-v" in args
+    directory = None
+    if "--dir" in args:
+        i = args.index("--dir")
+        directory = Path(args[i + 1])
+        del args[i : i + 2]
+    only = [a for a in args if not a.startswith("-")]
     if not RVSIM.exists():
         print(f"{RVSIM} not found: run make first", file=sys.stderr)
         return 2
-    programs = sorted(REFERENCE.glob("lab*/*.s"))
+    if directory:  # programs with # RUN: lines and goldens in DIR/expected
+        programs = [p for p in sorted(directory.glob("*.s")) if RUN.search(p.read_text())]
+    else:
+        programs = sorted(REFERENCE.glob("lab*/*.s"))
     programs = [p for p in programs if not only or any(o in str(p) for o in only)]
     runs, failed = 0, 0
     with tempfile.TemporaryDirectory(prefix="rvref-") as tmp:
@@ -109,7 +126,8 @@ def main() -> int:
             failed += sum(1 for p in problems if not p.startswith(" "))
             for line in problems:
                 print(line if line.startswith(" ") else f"FAIL {line}")
-    print(f"{runs - failed}/{runs} reference runs matched the course's goldens")
+    where = f"golden runs in {directory}" if directory else "reference runs"
+    print(f"{runs - failed}/{runs} {where} matched the course's goldens")
     return 1 if failed else 0
 
 
