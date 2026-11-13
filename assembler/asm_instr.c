@@ -113,6 +113,9 @@ static int emit(Assembler* as, const InstructionHandler* h, Fields f) {
         as->text_start = as->addr;
     }
     if (as->pass == 2) {
+        if (isa_uses_fp(h) || (h->csr && csr_is_fp((uint32_t)f.imm & 0xFFF))) {
+            as->uses_fp = true;
+        }
         check_immediate(as, h, f.imm);
         if (memory_write_word(as->mem, as->addr, encode(h, &f)) != MEM_OK) {
             return asm_error(as, ASM_ERR_MEMORY,
@@ -251,14 +254,6 @@ static void split_pcrel(int32_t delta, int32_t* hi, int32_t* lo) {
     uint32_t upper = (((uint32_t)delta + 0x800) >> 12) & 0xFFFFF;
     *hi = (int32_t)upper;
     *lo = (int32_t)((uint32_t)delta - (upper << 12));
-}
-
-/* Distance from the location counter to an address expression. */
-static int pcrel_distance(Assembler* as, const char* text, int32_t* delta) {
-    ExprValue v;
-    TRY(asm_eval(as, text, &v));
-    *delta = (int32_t)((uint32_t)v.value - as->addr);
-    return ASM_OK;
 }
 
 /* The load/store `h` of the address `sym` through register tmp, in two
@@ -645,15 +640,18 @@ static int p_li(Assembler* as, char** op, int n) {
     return emit_named(as, "addi", fields(rd, rd, 0, lower));
 }
 
-/* la rd, symbol  ->  auipc rd, %pcrel_hi ; addi rd, rd, %pcrel_lo */
+/* la rd, symbol  ->  lui rd, %hi(symbol) ; addi rd, rd, %lo(symbol): the
+ * absolute address, as the reference implementation assembles it (RARS
+ * uses auipc; at a load address of 0 both give the same value, but the
+ * instruction words differ, which a program reading its own code sees). */
 static int p_la(Assembler* as, char** op, int n) {
     TRY(expect_count(as, n, 2, "la rd, symbol"));
     uint32_t rd;
-    int32_t delta, hi, lo;
+    int32_t v, hi, lo;
     TRY(asm_parse_register(as, op[0], REG_INT, &rd));
-    TRY(pcrel_distance(as, op[1], &delta));
-    split_pcrel(delta, &hi, &lo);
-    TRY(emit_named(as, "auipc", fields(rd, 0, 0, hi)));
+    TRY(value(as, op[1], &v));
+    split_pcrel(v, &hi, &lo);
+    TRY(emit_named(as, "lui", fields(rd, 0, 0, hi)));
     return emit_named(as, "addi", fields(rd, rd, 0, lo));
 }
 

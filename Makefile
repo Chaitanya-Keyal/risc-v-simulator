@@ -32,6 +32,7 @@ SRCS := \
 	pipeline/pipeline_diagram.c \
 	pipeline/functional_units.c \
 	pipeline/hazard_common.c \
+	pipeline/hazard_none.c \
 	pipeline/hazard_naive.c \
 	pipeline/hazard_forwarding.c \
 	pipeline/branch_predictor.c \
@@ -78,12 +79,14 @@ test: $(BIN)
 
 # The full regression suite: every program under tests/programs/, checked
 # against its expected results under every execution model, debugger
-# breakpoints, which must stop every model in the same state, and
-# command-line behaviour.
+# breakpoints, which must stop every model in the same state, command-line
+# behaviour, and the course's sample tests against the reference
+# implementation's goldens (tests/reference/).
 check: $(BIN)
 	python3 tests/run_tests.py
 	python3 tests/check_repl.py
 	python3 tests/check_cli.py
+	python3 tests/check_reference.py
 
 # Random programs, compared across all models (and against RARS if present).
 fuzz: $(BIN)

@@ -44,6 +44,7 @@ typedef struct {
     bool strict;   /* undefined symbols are errors even in pass 1 */
     bool ended;    /* .end seen: the rest of the source is ignored */
     bool have_text_start;
+    bool uses_fp; /* an F instruction, or a CSR access to fflags/frm/fcsr */
     uint32_t text_start; /* address of the first instruction in .text */
     Symbol* symbols;
     int nsymbols, symbol_capacity;

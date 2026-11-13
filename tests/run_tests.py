@@ -9,7 +9,9 @@ in batch mode under every execution model:
   * the pipeline with each hazard unit (stall, forward) and each branch
     predictor (not-taken, btfn, 1bit, 2bit, static-nt, static-t, gshare),
   * the pipeline with multi-cycle functional units (Hennessy & Patterson's
-    latencies, and an unusual setting), and
+    latencies, and an unusual setting),
+  * the labs' own command lines: plain --batch (lab 2) and --hazard alone
+    (lab 3), and
     with lab sheets 2 and 3's 1-cycle mispredict penalty.
 
 Each run is checked against the expectations written in the program's
@@ -64,6 +66,12 @@ CONFIGS += [
     ("pipe/odd-units", [*FORWARD_2BIT, "--latency", "fpadd=2,mul=3,div=5"]),
     # lab sheets 2 and 3: a redirect from EX costs 1 cycle, not 2
     ("pipe/stall/static-nt/1", [*STALL_STATIC_NT, "--mispredict-penalty", "1"]),
+    # the labs' own command lines (see pick_lab() in main.c): plain --batch
+    # is lab 2's pipeline with no hazard handling, or the single-cycle model
+    # when the program needs hazard handling; --hazard alone is lab 3's
+    ("lab2/plain", []),
+    ("lab3/forward", ["--hazard", "forward"]),
+    ("lab3/stall", ["--hazard", "stall"]),
     ("pipe/forward/gshare/1", [*FORWARD_2BIT[:-1], "gshare", "--mispredict-penalty", "1"]),
 ]
 QUICK = {"single", "pipe/forward/2bit", "pipe/stall/static-nt/1"}

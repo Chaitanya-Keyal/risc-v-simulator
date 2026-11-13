@@ -38,6 +38,7 @@ const char* stall_kind_name(StallKind kind) {
 /* Lab sheet 4 calls the units "stall" and "forward"; "naive" and
  * "forwarding" are their older names. */
 const HazardDetector* hazard_detector_find(const char* name) {
+    if (strcmp(name, "none") == 0) return &hazard_none;
     if (strcmp(name, "stall") == 0 || strcmp(name, "naive") == 0) {
         return &hazard_naive;
     }
@@ -76,7 +77,7 @@ static bool ecall_pending(const Pipeline* p) {
     return false;
 }
 
-StallKind hazard_check_common(const Pipeline* p, const PipeSlot* id) {
+StallKind hazard_check_units(const Pipeline* p, const PipeSlot* id) {
     bool ok = slot_ok(id);
 
     /* Serialization: ecall and ebreak read and write the architectural
@@ -125,11 +126,19 @@ StallKind hazard_check_common(const Pipeline* p, const PipeSlot* id) {
         }
     }
 
+    return STALL_NONE;
+}
+
+StallKind hazard_check_common(const Pipeline* p, const PipeSlot* id) {
+    StallKind units = hazard_check_units(p, id);
+    if (units != STALL_NONE) return units;
     /* An ecall writes its result (a0 or fa0) in WB, too late to forward:
      * an instruction that reads one of them waits until the ecall has
      * committed. A memory access needs no such care, since WB runs before
      * MEM within a cycle. */
-    if (ok && reads_ecall_result(id) && ecall_pending(p)) return STALL_RAW;
+    if (slot_ok(id) && reads_ecall_result(id) && ecall_pending(p)) {
+        return STALL_RAW;
+    }
     return STALL_NONE;
 }
 

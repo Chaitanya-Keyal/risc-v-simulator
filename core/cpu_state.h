@@ -47,6 +47,8 @@ typedef struct {
     uint64_t cycle_count; /* clock cycles simulated */
     uint64_t instret;     /* instructions completed (retired) */
     bool fp_used;         /* an F-extension instruction has completed */
+    uint32_t written;     /* x registers written, one bit each (see
+                             exec_commit_ecall) */
     int32_t exit_code;    /* argument of the exit syscall (0 for a7 = 10) */
 
     /* Diagnostics for the CLI when something goes wrong */

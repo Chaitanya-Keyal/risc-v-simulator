@@ -778,6 +778,7 @@ AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,
             result->entry_point = as.have_text_start ? as.text_start : 0;
         }
         result->end = as.end;
+        result->uses_fp = as.uses_fp;
     }
 
     for (int i = 0; i < nlines; i++) free(lines[i].text);

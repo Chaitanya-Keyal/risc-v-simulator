@@ -61,6 +61,8 @@ typedef struct PipeSlot {
      * instruction restores what the oldest younger one found there */
     bool executed;
     uint32_t fcsr_before;
+    /* with no hazard unit: it computed with a stale operand value */
+    bool stale;
     uint32_t squashed;
     uint32_t fwd_ex, fwd_mem;
 } PipeSlot;
@@ -113,6 +115,14 @@ typedef struct {
 
 #define MAX_FU_SLOTS 64 /* > total latency of all units */
 
+/* Which statistics block a run ends with: the reference implementation's,
+ * lab by lab (see pipeline_print_stats) */
+typedef enum {
+    STATS_LAB2, /* no hazard handling: retired, CPI, redirects, squashed */
+    STATS_LAB3, /* + the hazard unit, stalls and forwards */
+    STATS_FULL  /* + the predictor and the branch counts (labs 4 and 5) */
+} StatsStyle;
+
 typedef struct Pipeline {
     PipelineLatches cur;       /* latch contents at the start of this cycle */
     PipelineLatches next;      /* being filled in during this cycle */
@@ -127,6 +137,8 @@ typedef struct Pipeline {
     uint32_t redirect_pc;  /* ... here (set by EX or WB) */
     uint64_t redirect_seq; /* the branch/jump that redirected (0: WB) */
     bool late_redirect;    /* a mispredict costs 2 cycles, not 1 */
+    bool lab_sheets_2_3;   /* see PipelineConfig */
+    bool hazard_seen;      /* "none" unit: a hazard went unhandled */
 
     const HazardDetector* hazard;
     BranchPredictor* predictor;
@@ -152,12 +164,21 @@ typedef struct Pipeline {
     StageView view[NUM_STAGES];
     uint64_t last_commit_cycle; /* for the deadlock watchdog */
     PipelineDiagram* diagram;   /* NULL unless --diagram was given */
+    StatsStyle stats_style;
+    bool stats_details; /* also the breakdowns and lab sheet 3's line */
 } Pipeline;
 
 typedef struct {
-    const char* hazard;    /* "stall" or "forward" */
+    const char* hazard;    /* "none", "stall" or "forward" */
     const char* predictor; /* one of BRANCH_PREDICTOR_NAMES */
     bool late_redirect;    /* see stage_if in pipeline_stages.c */
+    /* Lab sheets 2 and 3's timing, which the reference implementation's
+     * tests do not follow: the stall unit also waits for a producer in WB,
+     * and ecall reads a7 and a0 from the register file when it commits
+     * instead of through the hazard unit (--pipeline, --pipeline-forward). */
+    bool lab_sheets_2_3;
+    StatsStyle stats_style;
+    bool stats_details;
     FuncUnitConfig units[NUM_UNITS];
 } PipelineConfig;
 
@@ -197,6 +218,13 @@ static inline bool slot_ok(const PipeSlot* s) {
 /* True if `s` will write (cls, reg) through the normal writeback path.
  * x0 is never "written", and serializing instructions write at commit. */
 bool slot_writes(const PipeSlot* s, RegClass cls, uint32_t reg);
+
+/* The registers `s` reads, three at most (REG_NONE for an unused slot). An
+ * ecall reads a7 (the service) and a0 (its argument), as in the reference
+ * implementation, unless the pipeline follows lab sheets 2 and 3. */
+void slot_sources(const struct Pipeline* p, const PipeSlot* s, RegClass cls[3],
+                  uint32_t reg[3]);
+bool slot_is_ecall(const PipeSlot* s);
 
 /* --diagram recording (pipeline_diagram.c) */
 void pipeline_enable_diagram(Pipeline* p);

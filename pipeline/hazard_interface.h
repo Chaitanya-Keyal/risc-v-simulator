@@ -11,15 +11,18 @@
  *             read from the register file in ID, or a newer result still in
  *             the EX/MEM or MEM/WB latch?
  *
- * Two detectors exist:
- *   hazard_naive.c       no forwarding at all: an instruction waits in ID
- *                        until every producer of its operands has written
- *                        the register file
+ * Three detectors exist:
+ *   hazard_none.c        no hazard handling at all (lab 2's pipeline): an
+ *                        instruction reads whatever the register file holds,
+ *                        stale or not, as the reference implementation does
+ *   hazard_naive.c       no forwarding: an instruction waits in ID until
+ *                        every producer of its operands has written the
+ *                        register file ("stall")
  *   hazard_forwarding.c  full forwarding from EX/MEM and MEM/WB; the only
  *                        data stalls left are load-use and waiting on a
- *                        multi-cycle unit
+ *                        multi-cycle unit ("forward")
  *
- * Both share the checks that do not depend on forwarding (structural, WAW,
+ * All share the checks that do not depend on forwarding (structural, WAW,
  * serialization and precise-fault hazards), implemented in hazard_common.c.
  */
 
@@ -49,11 +52,12 @@ typedef struct HazardDetector {
                              uint32_t reg);
 } HazardDetector;
 
+extern const HazardDetector hazard_none;
 extern const HazardDetector hazard_naive;
 extern const HazardDetector hazard_forwarding;
 
-/* By name ("stall" or "forward", also "naive" or "forwarding"); NULL if
- * unknown. */
+/* By name ("none", "stall" or "forward", also "naive" or "forwarding");
+ * NULL if unknown. */
 const HazardDetector* hazard_detector_find(const char* name);
 
 const char* stall_kind_name(StallKind kind);
@@ -61,7 +65,13 @@ const char* stall_kind_name(StallKind kind);
 /* ---- shared helpers (hazard_common.c) ---- */
 
 /* Structural, WAW, serialization and precise-fault checks for the
- * instruction in ID. */
+ * instruction in ID: what keeps the pipeline itself working, with any
+ * hazard unit. */
+StallKind hazard_check_units(const struct Pipeline* p,
+                             const struct PipeSlot* id);
+
+/* hazard_check_units(), plus: an instruction that reads a0 or fa0 waits
+ * for an older ecall (which may write them in WB) to commit. */
 StallKind hazard_check_common(const struct Pipeline* p,
                               const struct PipeSlot* id);
 

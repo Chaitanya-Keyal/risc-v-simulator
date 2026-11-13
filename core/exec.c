@@ -153,6 +153,17 @@ void exec_commit(CPUState* cpu, const InstructionHandler* h,
     cpu->instret++;
 }
 
+void exec_commit_ecall(CPUState* cpu, Memory* mem, const InstructionHandler* h,
+                       DecodedInstr* d, uint32_t a7, uint32_t a0) {
+    uint32_t file_a7 = cpu->regs[17], file_a0 = cpu->regs[10];
+    cpu->regs[17] = a7;
+    cpu->regs[10] = a0;
+    cpu->written = 0;
+    exec_commit_serializing(cpu, mem, h, d);
+    if (!(cpu->written & (1u << 17))) cpu->regs[17] = file_a7;
+    if (!(cpu->written & (1u << 10))) cpu->regs[10] = file_a0;
+}
+
 void exec_commit_serializing(CPUState* cpu, Memory* mem,
                              const InstructionHandler* h, DecodedInstr* d) {
     cpu->next_pc = cpu->pc + 4;

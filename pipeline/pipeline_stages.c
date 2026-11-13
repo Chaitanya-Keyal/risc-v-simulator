@@ -20,13 +20,14 @@ static void set_view(Pipeline* p, StageId stage, const PipeSlot* s,
     snprintf(v->note, sizeof(v->note), "%s", note ? note : "");
 }
 
-/* Squashes every instruction younger than `seq` that has not reached WB. */
+/* Squashes every instruction younger than `seq` that has not reached WB
+ * (after a fault). `squashed` counts only what redirects throw away, as in
+ * the reference implementation. */
 static void squash_younger(Pipeline* p, uint64_t seq) {
     PipeSlot* latches[] = {&p->cur.if_id, &p->cur.id_ex, &p->cur.ex_mem};
     for (int i = 0; i < 3; i++) {
         if (latches[i]->valid && latches[i]->seq > seq) {
             latches[i]->valid = false;
-            p->stats.squashed++;
             if (latches[i] != &p->cur.if_id) p->issued--; /* had left ID */
             diagram_squash(p, latches[i]->seq);
         }
@@ -34,7 +35,6 @@ static void squash_younger(Pipeline* p, uint64_t seq) {
     int kept = 0;
     for (int i = 0; i < p->nfu; i++) {
         if (p->fu[i].seq > seq) {
-            p->stats.squashed++;
             p->issued--;
             diagram_squash(p, p->fu[i].seq);
         } else {
@@ -95,6 +95,7 @@ static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
     PipeSlot* s = &p->cur.mem_wb;
     set_view(p, ST_WB, s, NULL);
     if (!s->valid) return;
+    if (s->stale) p->hazard_seen = true; /* it commits (or faults) */
 
     if (s->fault.status != CPU_RUNNING) {
         /* The fault becomes architectural only now that the instruction is
@@ -120,7 +121,13 @@ static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
          * memory (MEM runs after WB). No handler changes the next pc, so the
          * redirect below never happens behind an ecall. */
         cpu->pc = s->pc;
-        exec_commit_serializing(cpu, mem, s->h, &s->d);
+        if (slot_is_ecall(s) && !p->lab_sheets_2_3) {
+            /* the a7 and a0 it read in ID, forwarded in EX (or stale,
+             * with no hazard unit) */
+            exec_commit_ecall(cpu, mem, s->h, &s->d, s->x.src1, s->x.src2);
+        } else {
+            exec_commit_serializing(cpu, mem, s->h, &s->d);
+        }
         if (cpu->status != CPU_RUNNING) return; /* exit, ebreak or fault */
         if (cpu->next_pc != s->predicted_next) {
             p->redirect = true;
@@ -214,15 +221,54 @@ static uint64_t older_in_flight(const Pipeline* p, uint64_t seq) {
     return n;
 }
 
+/* With no hazard unit, does `e` compute with a stale operand: a value other
+ * than the one a forwarding unit would have given it, or a0/fa0 that an
+ * older ecall still in MEM may write? Then its result may differ from the
+ * single-cycle model's. (A stale read of a value that has not changed, as
+ * in "auipc s0, 0; addi s0, s0, 256" at address 0, does no harm.) */
+static bool reads_stale_operand(const Pipeline* p, const PipeSlot* e,
+                                const RegClass cls[3], const uint32_t reg[3]) {
+    const uint32_t value[3] = {e->x.src1, e->x.src2, e->x.src3};
+    bool ecall_in_mem =
+        slot_is_ecall(&p->cur.ex_mem) && p->cur.ex_mem.seq < e->seq;
+    for (int i = 0; i < 3; i++) {
+        for (int k = 0; k < p->nfu; k++) { /* not computed yet */
+            if (slot_writes(&p->fu[k], cls[i], reg[i])) return true;
+        }
+        switch (hazard_forwarding.forward(p, e, cls[i], reg[i])) {
+            case FWD_EX_MEM:
+                /* MEM has run this cycle: next.mem_wb holds that
+                 * instruction with its final value (a load's included) */
+                if (p->next.mem_wb.x.result != value[i]) return true;
+                break;
+            case FWD_MEM_WB:
+                if (p->cur.mem_wb.x.result != value[i]) return true;
+                break;
+            case FWD_NONE:
+                break;
+        }
+        if (ecall_in_mem && cls[i] != REG_NONE && reg[i] == 10) return true;
+    }
+    return false;
+}
+
 static void stage_ex(Pipeline* p, CPUState* cpu) {
     PipeSlot* s = &p->cur.id_ex;
     set_view(p, ST_EX, s, NULL);
     if (s->valid) {
         PipeSlot e = *s;
+        if (slot_ok(&e)) {
+            RegClass cls[3];
+            uint32_t reg[3];
+            slot_sources(p, &e, cls, reg);
+            if (p->hazard == &hazard_none) {
+                e.stale = reads_stale_operand(p, &e, cls, reg);
+            }
+            e.x.src1 = forward(p, &e, cls[0], reg[0], e.x.src1);
+            e.x.src2 = forward(p, &e, cls[1], reg[1], e.x.src2);
+            e.x.src3 = forward(p, &e, cls[2], reg[2], e.x.src3);
+        }
         if (slot_ok(&e) && !isa_is_serializing(e.h)) {
-            e.x.src1 = forward(p, &e, e.h->rs1_class, e.d.rs1, e.x.src1);
-            e.x.src2 = forward(p, &e, e.h->rs2_class, e.d.rs2, e.x.src2);
-            e.x.src3 = forward(p, &e, e.h->rs3_class, e.d.rs3, e.x.src3);
             e.executed = true;
             e.fcsr_before = cpu->fcsr;
             /* instret, as a CSR read here sees it: everything older,
@@ -316,6 +362,9 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
     }
     if (slot_ok(&out) && !isa_is_serializing(out.h)) {
         exec_read_operands(cpu, out.h, &out.d, &out.x);
+    } else if (slot_is_ecall(&out) && !p->lab_sheets_2_3) {
+        out.x.src1 = cpu_read_reg(cpu, 17); /* a7 */
+        out.x.src2 = cpu_read_reg(cpu, 10); /* a0 */
     }
     memcpy(out.stalls, p->pending_stalls, sizeof(out.stalls));
     memset(p->pending_stalls, 0, sizeof(p->pending_stalls));

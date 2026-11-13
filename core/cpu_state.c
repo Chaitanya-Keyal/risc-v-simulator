@@ -30,6 +30,7 @@ uint32_t cpu_read_reg(const CPUState* cpu, int idx) {
 void cpu_write_reg(CPUState* cpu, int idx, uint32_t value) {
     if (idx == 0) return; /* x0 hardwired to zero, writes silently discarded */
     cpu->regs[idx & 0x1F] = value;
+    cpu->written |= 1u << (idx & 0x1F);
 }
 
 uint32_t cpu_read_freg(const CPUState* cpu, int idx) {

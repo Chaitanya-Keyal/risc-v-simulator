@@ -12,6 +12,9 @@ void pipeline_default_config(PipelineConfig* cfg) {
     cfg->hazard = "forward";
     cfg->predictor = "2bit";
     cfg->late_redirect = true;
+    cfg->lab_sheets_2_3 = false;
+    cfg->stats_style = STATS_FULL;
+    cfg->stats_details = false;
     functional_units_default(cfg->units);
 }
 
@@ -19,7 +22,7 @@ bool pipeline_check_config(const PipelineConfig* cfg, char* err,
                            size_t err_size) {
     if (!hazard_detector_find(cfg->hazard)) {
         snprintf(err, err_size,
-                 "unknown hazard unit '%s' (choose stall or forward)",
+                 "unknown hazard unit '%s' (choose none, stall or forward)",
                  cfg->hazard);
         return false;
     }
@@ -47,6 +50,9 @@ Pipeline* pipeline_create(const PipelineConfig* cfg, uint32_t entry_pc,
     p->hazard = hazard_detector_find(cfg->hazard);
     p->predictor = predictor;
     p->late_redirect = cfg->late_redirect;
+    p->lab_sheets_2_3 = cfg->lab_sheets_2_3;
+    p->stats_style = cfg->stats_style;
+    p->stats_details = cfg->stats_details;
     memcpy(p->units, cfg->units, sizeof(p->units));
     p->fetch_pc = entry_pc;
     p->next_seq = 1; /* seq 0 means "no instruction" in stage views */
@@ -67,6 +73,24 @@ bool slot_writes(const PipeSlot* s, RegClass cls, uint32_t reg) {
         return false;
     }
     return !(cls == REG_INT && reg == 0);
+}
+
+bool slot_is_ecall(const PipeSlot* s) {
+    return slot_ok(s) && s->h->format == FMT_I_SYS &&
+           strcmp(s->h->mnemonic, "ecall") == 0;
+}
+
+void slot_sources(const Pipeline* p, const PipeSlot* s, RegClass cls[3],
+                  uint32_t reg[3]) {
+    if (slot_is_ecall(s) && !p->lab_sheets_2_3) {
+        cls[0] = REG_INT, reg[0] = 17; /* a7 */
+        cls[1] = REG_INT, reg[1] = 10; /* a0 */
+        cls[2] = REG_NONE, reg[2] = 0;
+        return;
+    }
+    cls[0] = s->h->rs1_class, reg[0] = s->d.rs1;
+    cls[1] = s->h->rs2_class, reg[1] = s->d.rs2;
+    cls[2] = s->h->rs3_class, reg[2] = s->d.rs3;
 }
 
 /* ------------------------------------------------------------------ */
@@ -140,68 +164,68 @@ void pipeline_print_trace_line(const Pipeline* p, FILE* out) {
     fputc('\n', out);
 }
 
-/* One "name = value   comment" line of the statistics block */
-static void stat_line(FILE* out, const char* name, const char* value,
-                      const char* comment) {
-    if (comment) {
-        fprintf(out, "%-16s= %-10s%s\n", name, value, comment);
-    } else {
-        fprintf(out, "%-16s= %s\n", name, value);
-    }
+/* One "name            = value" line of the statistics block */
+static void stat_line(FILE* out, const char* name, const char* value) {
+    fprintf(out, "%-16s= %s\n", name, value);
 }
 
-static void stat_count(FILE* out, const char* name, uint64_t n,
-                       const char* comment) {
+static void stat_count(FILE* out, const char* name, uint64_t n) {
     char value[24];
     snprintf(value, sizeof(value), "%llu", (unsigned long long)n);
-    stat_line(out, name, value, comment);
+    stat_line(out, name, value);
 }
 
-/* The block lab sheet 4 shows at the end of a --batch run, then the
- * details behind it, then lab sheet 3's one-line summary. */
+/* The block the reference implementation prints at the end of a pipeline
+ * run, in the form of the lab it belongs to (p->stats_style; the sample
+ * tests' goldens), then with --stats the details behind it and lab sheet
+ * 3's one-line summary. */
 void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out) {
     const PipelineStats* s = &p->stats;
     const unsigned penalty = p->late_redirect ? 2 : 1;
-    const bool no_btb = p->predictor->sequential;
     char text[160];
 
-    snprintf(text, sizeof(text), "5-stage, hazard unit '%s', predictor '%s'",
-             p->hazard->name, p->predictor->name);
-    stat_line(out, "pipeline", text, NULL);
-    stat_count(out, "retired", cpu->instret, NULL);
-    snprintf(text, sizeof(text), "retired + 4 + %u x redirects + stalls",
-             penalty);
-    stat_count(out, "cycles", cpu->cycle_count, text);
+    if (p->stats_style == STATS_LAB2) {
+        snprintf(text, sizeof(text), "5-stage, no hazard handling");
+    } else if (p->stats_style == STATS_LAB3) {
+        snprintf(text, sizeof(text), "5-stage, hazard unit '%s'",
+                 p->hazard->name);
+    } else {
+        snprintf(text, sizeof(text),
+                 "5-stage, hazard unit '%s', predictor '%s'", p->hazard->name,
+                 p->predictor->name);
+    }
+    stat_line(out, "pipeline", text);
+    stat_count(out, "retired", cpu->instret);
     double cpi = cpu->instret ? (double)cpu->cycle_count / cpu->instret : 0;
     snprintf(text, sizeof(text), "%.3f", cpi);
-    stat_line(out, "CPI", text, NULL);
+    stat_line(out, "CPI", text);
     uint64_t stalls = 0;
     for (int k = STALL_RAW; k < NUM_STALL_KINDS; k++) stalls += s->stalls[k];
-    stat_count(out, "stalls", stalls, NULL);
-    stat_count(out, "forwards", s->fwd_ex + s->fwd_mem, NULL);
-    stat_count(out, "branches", s->branches, "conditional branches executed");
-    stat_count(out, "mispredicts", s->branch_mispredicts,
-               "... of which the guess was wrong");
-    if (s->branches) {
-        snprintf(text, sizeof(text), "%.1f%%",
-                 100.0 * (double)(s->branches - s->branch_mispredicts) /
-                     (double)s->branches);
-    } else {
-        snprintf(text, sizeof(text), "n/a");
+    if (p->stats_style != STATS_LAB2) {
+        stat_count(out, "stalls", stalls);
+        stat_count(out, "forwards", s->fwd_ex + s->fwd_mem);
     }
-    stat_line(out, "accuracy", text, NULL);
-    snprintf(text, sizeof(text), "no BTB, fixed in EX: %u cycle%s each",
-             penalty, penalty == 1 ? "" : "s");
-    stat_count(out, "jal", s->jal, no_btb ? text : "redirected in IF: free");
-    snprintf(text, sizeof(text), "never predicted: %u cycle%s each", penalty,
-             penalty == 1 ? "" : "s");
-    stat_count(out, "jalr", s->jalr, text);
-    stat_count(out, "redirects", s->redirects,
-               no_btb ? "mispredicts + jal + jalr" : "mispredicts + jalr");
-    snprintf(text, sizeof(text), "instructions thrown away (%u per redirect)",
-             penalty);
-    stat_count(out, "squashed", s->squashed, text);
+    if (p->stats_style == STATS_FULL) {
+        stat_count(out, "branches", s->branches);
+        stat_count(out, "mispredicts", s->branch_mispredicts);
+        double accuracy =
+            s->branches
+                ? 100.0 * (double)(s->branches - s->branch_mispredicts) /
+                      (double)s->branches
+                : 100.0;
+        snprintf(text, sizeof(text), "%.1f%%", accuracy);
+        stat_line(out, "accuracy", text);
+        stat_count(out, "jal", s->jal);
+        stat_count(out, "jalr", s->jalr);
+    }
+    stat_count(out, "redirects", s->redirects);
+    stat_count(out, "squashed", s->squashed);
+    if (!p->stats_details) return;
 
+    /* the details: where the cycles went */
+    snprintf(text, sizeof(text), "%llu = retired + 4 + %u x redirects + stalls",
+             (unsigned long long)cpu->cycle_count, penalty);
+    stat_line(out, "cycles", text);
     text[0] = '\0';
     for (int k = STALL_RAW; k < NUM_STALL_KINDS; k++) {
         size_t len = strlen(text);
@@ -209,10 +233,14 @@ void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out) {
                  k == STALL_RAW ? "" : ", ", stall_kind_name((StallKind)k),
                  (unsigned long long)s->stalls[k]);
     }
-    stat_line(out, "stall kinds", text, NULL);
+    stat_line(out, "stall kinds", text);
     snprintf(text, sizeof(text), "EX/MEM %llu, MEM/WB %llu",
              (unsigned long long)s->fwd_ex, (unsigned long long)s->fwd_mem);
-    stat_line(out, "forwarded from", text, NULL);
+    stat_line(out, "forwarded from", text);
+    if (p->stats_style != STATS_FULL) {
+        snprintf(text, sizeof(text), "%s", p->predictor->name);
+        stat_line(out, "predictor", text);
+    }
     text[0] = '\0';
     for (int u = 0; u < NUM_UNITS; u++) {
         size_t len = strlen(text);
@@ -220,7 +248,7 @@ void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out) {
                  u == 0 ? "" : ", ", p->units[u].name, p->units[u].latency,
                  p->units[u].pipelined ? "" : " (not pipelined)");
     }
-    stat_line(out, "EX units", text, NULL);
+    stat_line(out, "EX units", text);
 
     /* Lab sheet 3's summary line: mode is the hazard unit ("stall" for
      * --pipeline, "forward" for --pipeline-forward), and flushes counts

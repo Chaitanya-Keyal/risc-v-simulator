@@ -12,7 +12,7 @@
 /* State display                                                      */
 /* ------------------------------------------------------------------ */
 
-void print_registers(const CPUState* cpu) {
+static void print_x_registers(const CPUState* cpu) {
     printf(
         "---------------------------- registers "
         "----------------------------\n");
@@ -24,13 +24,20 @@ void print_registers(const CPUState* cpu) {
         }
         printf("\n");
     }
+}
+
+void print_registers(const CPUState* cpu) {
+    print_x_registers(cpu);
     printf("pc = 0x%08x\n", cpu->pc);
 }
 
-void print_fp_registers(const CPUState* cpu) {
+/* The f registers and fcsr in the reference implementation's format;
+ * `values` adds the non-zero registers as decimal numbers (the debugger's
+ * fregs command). */
+static void print_f_registers(const CPUState* cpu, bool values) {
     printf(
-        "--------------------------- fp registers "
-        "--------------------------\n");
+        "------------------------- fp registers "
+        "----------------------------\n");
     for (int row = 0; row < 8; row++) {
         for (int col = 0; col < 4; col++) {
             int idx = row + col * 8;
@@ -39,10 +46,10 @@ void print_fp_registers(const CPUState* cpu) {
         }
         printf("\n");
     }
-    /* lab sheet 5's line: "fcsr =0x00000001 (frm=0 flags: NX)" */
+    /* "fcsr =0x00000001  (frm=0  flags: NX)", as the reference prints it */
     uint32_t flags = cpu->fcsr & FFLAGS_MASK;
     uint32_t frm = (cpu->fcsr >> FRM_SHIFT) & FRM_MASK;
-    printf("fcsr =0x%08x (frm=%u flags: ", cpu->fcsr, frm);
+    printf("fcsr =0x%08x  (frm=%u  flags: ", cpu->fcsr, frm);
     static const char* flag_names[5] = {"NX", "UF", "OF", "DZ", "NV"};
     bool any = false;
     for (int bit = 4; bit >= 0; bit--) {
@@ -52,6 +59,7 @@ void print_fp_registers(const CPUState* cpu) {
         }
     }
     printf("%s)\n", any ? "" : "none");
+    if (!values) return;
 
     /* the non-zero registers once more, as numbers */
     int printed = 0;
@@ -66,6 +74,8 @@ void print_fp_registers(const CPUState* cpu) {
     }
     if (printed % 4 != 0) printf("\n");
 }
+
+void print_fp_registers(const CPUState* cpu) { print_f_registers(cpu, true); }
 
 void print_status(const CPUState* cpu) {
     printf("status = %s   cycles = %llu\n", cpu_status_str(cpu->status),
@@ -306,26 +316,35 @@ static bool limit_reached(const Machine* m, const BatchOptions* opts) {
     return m->cpu->cycle_count >= opts->max_cycles;
 }
 
-void run_batch(Machine* m, const BatchOptions* opts) {
-    CPUState* cpu = m->cpu;
+static void run_to_end(Machine* m, const BatchOptions* opts, bool trace) {
     if (m->model == MODEL_PIPELINE) m->pipeline->issue_limit = opts->max_cycles;
-    while (cpu->status == CPU_RUNNING && !limit_reached(m, opts)) {
-        if (opts->trace && m->model == MODEL_SINGLE_CYCLE) {
-            print_next_instruction(m);
-        }
+    while (m->cpu->status == CPU_RUNNING && !limit_reached(m, opts)) {
+        if (trace && m->model == MODEL_SINGLE_CYCLE) print_next_instruction(m);
         machine_step(m);
-        if (opts->trace && m->model == MODEL_PIPELINE) {
+        if (trace && m->model == MODEL_PIPELINE) {
             pipeline_print_trace_line(m->pipeline, stdout);
         }
     }
+}
+
+void run_batch_quietly(Machine* m, const BatchOptions* opts) {
+    run_to_end(m, opts, false);
+}
+
+void run_batch(Machine* m, const BatchOptions* opts) {
+    CPUState* cpu = m->cpu;
+    run_to_end(m, opts, opts->trace);
+    /* the reference's dump: x registers, f registers if the program used
+     * floating point, then pc and status */
     printf("\n");
-    print_registers(cpu);
+    print_x_registers(cpu);
+    if (cpu->fp_used) print_f_registers(cpu, false);
+    printf("pc = 0x%08x\n", cpu->pc);
     print_status(cpu);
     if (cpu->status == CPU_RUNNING) {
         printf("  -> stopped: reached max cycle limit (%llu)\n",
                (unsigned long long)opts->max_cycles);
     }
-    if (cpu->fp_used) print_fp_registers(cpu);
     if (m->model == MODEL_PIPELINE || opts->stats) print_stats(m);
     if (opts->diagram && m->model == MODEL_PIPELINE) {
         pipeline_print_diagram(m->pipeline, stdout);

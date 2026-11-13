@@ -71,4 +71,12 @@ void exec_commit(CPUState* cpu, const InstructionHandler* h,
 void exec_commit_serializing(CPUState* cpu, Memory* mem,
                              const InstructionHandler* h, DecodedInstr* d);
 
+/* exec_commit_serializing() for an ecall whose a7 and a0 were read by the
+ * pipeline (ID, then forwarding): the handler sees those values, which
+ * differ from the register file only when no hazard unit kept them fresh.
+ * Afterwards a7 and a0 keep their register-file values unless the handler
+ * wrote them (a result in a0). */
+void exec_commit_ecall(CPUState* cpu, Memory* mem, const InstructionHandler* h,
+                       DecodedInstr* d, uint32_t a7, uint32_t a0);
+
 #endif /* EXEC_H */

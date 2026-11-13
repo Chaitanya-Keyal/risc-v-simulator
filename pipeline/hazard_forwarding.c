@@ -26,11 +26,11 @@
 static StallKind forwarding_check(const Pipeline* p, const PipeSlot* id) {
     StallKind common = hazard_check_common(p, id);
     if (common != STALL_NONE) return common;
-    if (!slot_ok(id) || isa_is_serializing(id->h)) return STALL_NONE;
+    if (!slot_ok(id)) return STALL_NONE;
 
-    const InstructionHandler* h = id->h;
-    const RegClass cls[3] = {h->rs1_class, h->rs2_class, h->rs3_class};
-    const uint32_t reg[3] = {id->d.rs1, id->d.rs2, id->d.rs3};
+    RegClass cls[3];
+    uint32_t reg[3];
+    slot_sources(p, id, cls, reg);
     for (int i = 0; i < 3; i++) {
         const PipeSlot* producer;
         switch (hazard_find_producer(p, id, cls[i], reg[i], &producer)) {
