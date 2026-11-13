@@ -147,7 +147,7 @@ About 5 seconds. It must end with these four lines, all passing (the
 counts grow as tests are added):
 
 ```
-168/168 programs passed under 22 configurations each
+169/169 programs passed under 22 configurations each
 14/14 debugger sessions matched the single-cycle model under 21 pipeline configurations
 6/6 command-line checks passed
 88/88 reference runs matched the course's goldens
@@ -187,8 +187,22 @@ mkdir -p /tmp/lab/tests && cp tests/reference/lab3_hazards/h1_broad.s /tmp/lab/t
   | diff - tests/reference/lab3_hazards/expected/h1_broad.stall.out && echo SAME
 ```
 
-(Our `make test` is the handout's smoke test, which only runs each
-`tests/*.s`; the lab sheets' `make test` corresponds to our `make check`.)
+### For the evaluators
+
+One `./rvsim` is every lab's simulator (section 3), so the course's tests
+can be run either way:
+
+* **The course's recipe works as written.** Copy a lab's programs into
+  `tests/` and its goldens into `tests/expected/`, then `make test`:
+  ```bash
+  cp sample_tests/lab3_hazards/*.s         tests/
+  cp sample_tests/lab3_hazards/expected/*  tests/expected/
+  make && make test      # ... 12/12 golden runs in tests matched the course's goldens
+  ```
+  `make test` runs every `tests/*.s`, then compares each program's
+  `# RUN:` lines with its goldens and fails on any difference.
+* **Or copy `rvsim` into a lab folder** of the course's own layout and run
+  its `tests/run_tests.sh`: the output is the reference's, byte for byte.
 
 Optional, slower checks:
 
