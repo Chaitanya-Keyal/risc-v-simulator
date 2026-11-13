@@ -147,7 +147,7 @@ About 5 seconds. It must end with these four lines, all passing (the
 counts grow as tests are added):
 
 ```
-167/167 programs passed under 22 configurations each
+168/168 programs passed under 22 configurations each
 14/14 debugger sessions matched the single-cycle model under 21 pipeline configurations
 6/6 command-line checks passed
 88/88 reference runs matched the course's goldens
