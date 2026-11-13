@@ -116,6 +116,9 @@ def main() -> int:
     else:
         programs = sorted(REFERENCE.glob("lab*/*.s"))
     programs = [p for p in programs if not only or any(o in str(p) for o in only)]
+    if directory and not programs:
+        print(f"no programs with # RUN: lines in {directory} (copy a lab's samples there)")
+        return 0
     runs, failed = 0, 0
     with tempfile.TemporaryDirectory(prefix="rvref-") as tmp:
         workdir = Path(tmp)
