@@ -18,22 +18,19 @@ instructions never fault and the final state always equals the single-cycle
 model's (except with hazard unit `none`, lab 2's pipeline, which reads
 stale registers on purpose, as the reference implementation does).
 
-The pipeline is the default model, and the options pick which lab's
-pipeline runs (`pick_lab()` in `main.c`), as the reference implementation
-is a different program in each lab:
+The pipeline is the default model, and by default it is the finished one
+of labs 4 and 5, which the course's evaluator runs: hazard unit `forward`,
+predictor `2bit`, a mispredict costs 2 cycles, lab sheet 5's 1-cycle units.
+Every option is independent (`--hazard stall` alone is `stall` + `2bit`).
+`--lab N` (1-5) is only there to reproduce the course's per-lab sample
+tests, as the reference implementation was a different program in each lab
+(`apply_lab()` in `main.c`):
 
-* `--predictor`, or a program that uses FP: lab 5 (hazard unit `forward`,
-  predictor `2bit` unless given, a mispredict costs 2 cycles, lab sheet 5's
-  1-cycle units). Lab 4 is the same pipeline.
-* `--hazard X` alone (integer program): lab 3, the same without prediction
-  (`static-nt`: no BTB, so `jal` also costs 2 cycles).
-* plain `--batch`: lab 2, hazard unit `none` (no stalls, no forwarding, so
-  stale reads are possible) with `static-nt`. Lab 1 runs the same command on
-  the single-cycle handout, so the program first runs on the lab 2 pipeline
-  with its output held back, and if any committed instruction computed with
-  a stale operand, it runs again single-cycle and that run is shown instead.
-* `--lab N` (1-5) picks a lab explicitly; the debugger (no `--batch`) runs
-  lab 5's pipeline.
+* `--lab 2`: hazard unit `none` (no stalls, no forwarding, so stale reads
+  are possible) with `static-nt`, and lab 2's statistics block.
+* `--lab 3`: no prediction (`static-nt`: no BTB, so `jal` also costs 2
+  cycles), the hazard unit as given (default `forward`), lab 3's block.
+* `--lab 1` is the single-cycle model, `--lab 4` and `--lab 5` the defaults.
 
 `--single-cycle` is the reference. `./rvsim prog.s --pipeline` runs the
 pipeline of simulator lab sheet 2 (hazard unit `stall` with the sheet's
@@ -42,7 +39,7 @@ pipeline of simulator lab sheet 2 (hazard unit `stall` with the sheet's
 adds lab sheet 3's forwarding unit and load-use detection; both reproduce
 their sheet's reference figures exactly. `--hazard none|stall|forward`,
 `--predictor NAME` and `--mispredict-penalty 1|2` pick each part (given
-explicitly they also override what the lab or `--pipeline*` sets). labs.md
+explicitly they also override what `--lab N` or `--pipeline*` sets). labs.md
 maps the sheets' tasks to this code.
 
 ## Stages
@@ -110,16 +107,15 @@ values between stages within a cycle: EX's forwarding reads `cur.ex_mem` and
 
 ## One program, cycle by cycle
 
-The examples in these notes use lab 5's pipeline, the forwarding unit
-and the 2-bit predictor (`--lab 5`, the same as `--hazard forward
---predictor 2bit`; plain `--batch` on this integer program would be lab 2,
-and since it is not hazard-free, the single-cycle run); `--pipeline` runs
-lab sheet 2's pipeline, without forwarding or prediction. `--diagram` prints
-the textbook chart (one row per instruction in fetch order, one column per
-cycle) for `docs/examples/pipeline_basics.s`:
+The examples in these notes use the default pipeline, the forwarding unit
+and the 2-bit predictor (plain `--batch`, the same as `--hazard forward
+--predictor 2bit`); `--pipeline` runs lab sheet 2's pipeline, without
+forwarding or prediction. `--diagram` prints the textbook chart (one row
+per instruction in fetch order, one column per cycle) after the dump, for
+`docs/examples/pipeline_basics.s`:
 
 ```
-$ ./rvsim docs/examples/pipeline_basics.s --batch --lab 5 --diagram
+$ ./rvsim docs/examples/pipeline_basics.s --batch --diagram
 ------------------------- pipeline diagram ------------------------
 first 13 instructions in fetch order, cycles 1-15
                                   1   2   3   4   5   6   7   8   9   10  11  12  13  14  15
@@ -153,23 +149,26 @@ multi-cycle unit as a repeated `EX`, and a wrong-path instruction ends with
 `squashed`. The chart covers the first 32 instructions and 64 cycles
 (`DIAGRAM_ROWS`, `DIAGRAM_CYCLES` in `pipeline_state.h`).
 
-`--trace` prints the same run one cycle per line instead. Cycles 7-10:
+`--trace` prints the same run one cycle per line instead, before the dump.
+Cycles 7-10:
 
 ```
-$ ./rvsim docs/examples/pipeline_basics.s --batch --lab 5 --trace
-[cycle 7] IF 0x0000001c | ID 0x00000018 | EX 0x00000014 | MEM 0x00000010 | WB 0x0000000c
-[cycle 8] IF 0x00000020 | ID 0x0000001c | EX 0x00000018 | MEM 0x00000014 | WB 0x00000010
-[cycle 9] IF 0x00000024 | ID 0x00000020 | EX 0x0000001c | MEM 0x00000018 | WB 0x00000014   IF stall, ID stall: load-use
-[cycle 10] IF 0x00000024 | ID 0x00000020 | EX ---------- | MEM 0x0000001c | WB 0x00000018
+$ ./rvsim docs/examples/pipeline_basics.s --batch --trace
+[cycle     7] IF 0x0000001c | ID 0x00000018 | EX 0x00000014 | MEM 0x00000010 | WB 0x0000000c
+[cycle     8] IF 0x00000020 | ID 0x0000001c | EX 0x00000018 | MEM 0x00000014 | WB 0x00000010
+[cycle     9] IF 0x00000024 | ID 0x00000020 | EX 0x0000001c | MEM 0x00000018 | WB 0x00000014
+[cycle    10] IF 0x00000024 | ID 0x00000020 | EX ---------- | MEM 0x0000001c | WB 0x00000018
 ```
 
-This is lab sheet 4's format: each column shows the pc the stage handled
-that cycle (`----------` for a bubble), then what the stages noted (stall,
-squashed, redirect, fault) and the instructions inside the EX units
-(`units: ...`). In cycle 9 ID holds `addi`, IF is frozen on the next
-instruction, and a bubble goes into EX (the `EX ----------` in cycle 10).
-The diagram draws the fetch of 0x24 only once, in cycle 10, when IF/ID has
-room again; the trace shows IF waiting on it in cycle 9. Without forwarding
+This line is the course's reference ui/'s (`print_stage_line()` in
+`ui/cli_display.c`), printed before each cycle: the pc each stage holds in
+the coming cycle (`----------` for a bubble), from
+`pipeline_stage_views()` in `pipeline_state.c` (IF is `fetch_pc`; a
+multi-cycle instruction shows in EX while it is in its unit). It has no
+notes: a stall shows as IF and ID keeping their pcs while EX gets a bubble
+(cycles 9 to 10: `lw` is in EX in cycle 9, so `addi` waits in ID). The
+debugger's `step` and `pipe` name it (`ID ... stall: load-use`, `IF ...
+stall`), as `--diagram` does with the repeated `ID`. Without forwarding
 (`--pipeline`) the same program takes 26 cycles (see
 03-hazards-forwarding.md).
 
@@ -271,7 +270,7 @@ after an `fdiv` reaches WB long before it. That is safe because:
 | anything else | pc + 4 |
 
 `static-nt` stands for no prediction hardware at all, the pipeline of labs
-2 and 3 (plain `--batch` and `--hazard X` alone, and also `--pipeline` and
+2 and 3 (`--lab 2`, `--lab 3`, and also `--pipeline` and
 `--pipeline-forward`): without a
 branch target buffer nothing is known at fetch, so IF always continues at
 pc + 4 and EX redirects every taken branch and every jump. The other
@@ -286,21 +285,26 @@ redirect. What it costs depends on when IF hears about it:
 * **2 cycles (the default: labs 2 to 5, lab sheet 4).** The new pc reaches IF at the
   clock edge, so ID's instruction and the one IF fetches in this cycle are
   both on the wrong path and squashed; the target is fetched in the next
-  cycle. The trace marks it (`hazards.s`, the first `bne`):
+  cycle. In the trace (`hazards.s --batch --trace`, the first `bne` is in EX
+  in cycle 11) cycle 12 has two bubbles, and IF is at the target 0x1c:
 
   ```
-  [cycle 11] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM 0x0000001c | WB 0x00000018   IF squashed, ID squashed
-  [cycle 12] IF 0x0000001c | ID ---------- | EX ---------- | MEM 0x00000020 | WB 0x0000001c
+  [cycle    11] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM 0x0000001c | WB 0x00000018
+  [cycle    12] IF 0x0000001c | ID ---------- | EX ---------- | MEM 0x00000020 | WB 0x0000001c
   ```
+
+  (The debugger's `step` after cycle 11 marks IF and ID `squashed`.)
 
 * **1 cycle (`--pipeline`, `--pipeline-forward`, or `--mispredict-penalty
   1`).** IF fetches from the right address in the same cycle (as lab sheet
   2's IF "fetches from redirect_pc if a flush is in progress this cycle"),
-  so only the instruction in ID is lost:
+  so only the instruction in ID is lost: in cycle 12 the target 0x1c is
+  already in ID, with one bubble behind it:
 
   ```
   $ ./rvsim docs/examples/hazards.s --batch --mispredict-penalty 1 --trace
-  [cycle 11] IF 0x0000001c | ID 0x00000024 | EX 0x00000020 | MEM 0x0000001c | WB 0x00000018   IF redirect, ID squashed
+  [cycle    11] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM 0x0000001c | WB 0x00000018
+  [cycle    12] IF 0x00000020 | ID 0x0000001c | EX ---------- | MEM 0x00000020 | WB 0x0000001c
   ```
 
 `stage_if()` does both (`p->late_redirect` picks). A redirect from WB (after a
@@ -352,21 +356,24 @@ single-cycle value.
 ## Counting cycles: stalls and flushes
 
 Every pipeline batch run (and the debugger's `stats`) prints the reference
-implementation's statistics block for its lab (`pipeline_print_stats()`,
-`StatsStyle` in `pipeline_state.h`), after the status line, which has the
-cycles:
+implementation's statistics block (`pipeline_format_stats()` writes it into
+the engine's buffer, the reference ui/'s `run_batch()` prints it), after the
+status line, which has the cycles. The course's evaluator grades the
+counters in it. By default it is the full block; `--lab 2` and `--lab 3`
+print those labs' (`StatsStyle` in `pipeline_state.h`):
 
 | Lab | Block |
 |-----|-------|
 | 2 | `pipeline = 5-stage, no hazard handling`, retired, CPI, redirects, squashed |
 | 3 | `pipeline = 5-stage, hazard unit 'X'`, retired, CPI, stalls, forwards, redirects, squashed |
-| 4, 5 | `pipeline = 5-stage, hazard unit 'X', predictor 'Y'`, retired, CPI, stalls, forwards, branches, mispredicts, accuracy (100.0% with no branches), jal, jalr, redirects, squashed |
+| 4, 5 (default) | `pipeline = 5-stage, hazard unit 'X', predictor 'Y'`, retired, CPI, stalls, forwards, branches, mispredicts, accuracy (100.0% with no branches), jal, jalr, redirects, squashed |
 
-`--stats` adds the details (a cycles line with the identity below, stall
-kinds, forwarding paths, EX units, the predictor in labs 2 and 3), then lab
-sheet 3's summary line; `--pipeline` and `--pipeline-forward` always print
-them (in the full block's form). For
-`tests/t1_counted_loop.s --batch --lab 4 --stats` (lab sheet 4's program):
+`--stats` adds the details after the dump (`pipeline_print_details()`,
+called from `console_batch_extras()` in `app/console.c`: a cycles line with
+the identity below, stall kinds, forwarding paths, EX units, the predictor
+in labs 2 and 3), then lab sheet 3's summary line; `--pipeline` and
+`--pipeline-forward` always print them (in the full block's form). For
+`tests/t1_counted_loop.s --batch --stats` (lab sheet 4's program):
 
 ```
 status = ECALL_EXIT   cycles = 45
@@ -401,7 +408,7 @@ cycles lost to redirects, penalty x redirects; `fwd_ex`/`fwd_mem` count
 operands taken from EX/MEM and MEM/WB, the `ecall`'s `a7` and `a0`
 included, `load_use` the load-use stalls. `squashed` counts only the
 instructions redirects throw away, not those a fault drops. With
-`static-nt` (labs 2 and 3, `--pipeline*`) there is no BTB, so `jal` is
+`static-nt` (`--lab 2`, `--lab 3`, `--pipeline*`) there is no BTB, so `jal` is
 fixed in EX too and `redirects` counts mispredicts + jal + jalr.)
 Every cycle either retires an instruction, is lost to a stall (ID held an
 instruction and sent a bubble into EX), is lost to a redirect (wrong-path
@@ -437,7 +444,8 @@ data address) carries the fault down to WB. In `stage_wb`:
 `docs/examples/precise_fault.s` faults on a load while an older `fsqrt` is in
 the divider, so it needs `--latency hp`. Then the fault reaches WB in cycle
 13, the `fsqrt` commits in cycle 34, and the machine stops with `MEM_FAULT`
-at `pc = 0x14`, `ft1 = 3.0` and the next `addi` not executed. That is the
+at `pc = 0x14`, `ft1 = 3.0` (`--fregs` shows it) and the next `addi` not
+executed. That is the
 single-cycle model's final state. (With the default 1-cycle units the
 `fsqrt` has committed before the load reaches WB, and the run stops in
 cycle 10 in the same state.)
@@ -453,42 +461,41 @@ WB).
 
 If no instruction commits for 100,000 cycles (`WATCHDOG_CYCLES`), the
 pipeline must be stuck, which would be a simulator bug, so it stops with
-status `HALTED` and "internal error: pipeline made no progress". No test has
-ever triggered it.
+status `HALTED` (the message "internal error: pipeline made no progress" is
+in `fault_msg`, which the reference ui/ does not print for `HALTED`). No
+test has ever triggered it.
 
 ## Stopping at an instruction: the limit and breakpoints
 
 At an arbitrary clock edge the state is not one the single-cycle model is
 ever in: some instructions are half done, and with multi-cycle units
 (`--latency`) a younger `addi` may have committed while an older `div` is
-still in its unit. Two features need such
-a state anyway, and get it the same way: ID holds the next instruction
-instead of issuing it (`hold_reason()` in `pipeline_stages.c`), the
-instructions already issued finish, and when nothing is in flight
-(`pipeline_stopped()`), `cpu->pc` is set to the held instruction. Everything
-before it has committed, nothing from it on has started.
+still in its unit. Breakpoints need such
+a state anyway: ID holds the next instruction instead of issuing it
+(`hold_reason()` in `pipeline_stages.c`), the instructions already issued
+finish, and when nothing is in flight (`pipeline_stopped()`), `cpu->pc` is
+set to the held instruction. Everything before it has committed, nothing
+from it on has started.
 
-* **`--max-cycles N`** sets `issue_limit`: ID issues at most N instructions
-  (`issued` counts them, minus any that a fault squashes). The run then stops
-  with status `RUNNING` in exactly the state the single-cycle model has after
-  N instructions, which is N of its cycles. A program therefore gets the
-  same budget in every model; with a cycle budget the pipeline (CPI above 1)
-  would stop long programs early.
+* **`--max-cycles N`** does not do this: it counts clock cycles, as the
+  handout says, in both models. The reference ui/'s `run_batch()` steps
+  while the status is `RUNNING` and `cycle_count < N`, then the run stops
+  with status `RUNNING` wherever the pipeline is (half-done instructions
+  included):
 
   ```
-  $ ./rvsim tests/programs/control/endless_loop.s --batch --max-cycles 242
-  pc = 0x00000034
-  status = RUNNING   cycles = 266
+  $ ./rvsim tests/cli/endless_loop.s --batch --max-cycles 242
+  pc = 0x00000038
+  status = RUNNING   cycles = 242
     -> stopped: reached max cycle limit (242)
   pipeline        = 5-stage, hazard unit 'forward', predictor '2bit'
-  retired         = 242
-  CPI             = 1.099
+  retired         = 220
+  CPI             = 1.100
   ```
 
-  (an FP program, so lab 5's pipeline)
-
-  `--single-cycle` stops at the same `pc` with the same registers, after 242
-  cycles.
+  `--single-cycle` also stops after 242 cycles, but at `pc = 0x00000034`
+  with 242 instructions done, so a cycle limit stops the models in
+  different states (`tests/check_cli.py` checks both stop at 242).
 * **Breakpoints** (`break`, then `run` in the debugger):
   `pipeline_set_breakpoints()` installs them for the run, and an instruction
   whose pc is one of them is held in ID. `tests/repl/divide_overtaken.s`
@@ -515,25 +522,25 @@ before it has committed, nothing from it on has started.
 | How | Shows |
 |-----|-------|
 | `--diagram` (batch) | the instruction x cycle chart of the first 32 instructions (`pipeline_diagram.c`) |
-| `--trace` (batch) | one line per cycle in lab sheet 4's format: the pc in each stage, then stalls, squashes, redirects and the instructions in units |
-| `pipe` (debugger) | the same for the last cycle, with full disassembly (`hold: breakpoint` / `hold: limit` in ID while stopping) |
-| `step` (debugger, pipeline) | one cycle, then the stage view |
-| statistics block | the reference's block for the lab (labs 4/5: CPI, stalls, forwards, branches, mispredicts, accuracy, jal, jalr, redirects, squashed); with `--stats` (always with `--pipeline*`) also stall kinds, forwarding paths, EX units and lab sheet 3's summary line |
+| `--trace` (batch) | one line per cycle, the reference ui/'s: the pc each stage holds in the coming cycle, `----------` for a bubble (no notes) |
+| `pipe` (debugger) | what each stage held in the last cycle, with full disassembly and what it noted: stall (and its kind), squashed, redirect, fault, the instructions in units (`hold: breakpoint` in ID while stopping) |
+| `step` (debugger, pipeline) | one cycle, then the same stage view |
+| statistics block | the reference's block (by default CPI, stalls, forwards, branches, mispredicts, accuracy, jal, jalr, redirects, squashed; `--lab 2`/`--lab 3` their labs'); with `--stats` (always with `--pipeline*`) also, after the dump, stall kinds, forwarding paths, EX units and lab sheet 3's summary line |
 
 ## Demo
 
 ```bash
 ./rvsim docs/examples/no_hazards.s --pipeline --diagram       # lab sheet 2's ideal pipeline: 7 + 4 cycles
 ./rvsim tests/sample1_sum_loop.s --pipeline                   # lab sheet 2's 108 / 40 / 11
-./rvsim tests/t1_counted_loop.s --batch --lab 4 --stats       # lab sheet 4's block: 45 cycles
-./rvsim docs/examples/pipeline_basics.s --batch --lab 5 --diagram   # the chart above
-./rvsim docs/examples/pipeline_basics.s --batch --lab 5 --trace     # the same, cycle by cycle
-./rvsim docs/examples/hazards.s --batch --diagram             # FP, so lab 5: loop, squashes, 1-cycle FP units
+./rvsim tests/t1_counted_loop.s --batch --stats               # lab sheet 4's block: 45 cycles
+./rvsim docs/examples/pipeline_basics.s --batch --diagram     # the chart above
+./rvsim docs/examples/pipeline_basics.s --batch --trace       # the same, cycle by cycle
+./rvsim docs/examples/hazards.s --batch --diagram             # loop, squashes, 1-cycle FP units
 ./rvsim docs/examples/hazards.s --batch --latency hp --diagram   # the H&P FP units
 ./rvsim docs/examples/hazards.s --batch --mispredict-penalty 1 --trace   # 1-cycle redirects
-./rvsim docs/examples/precise_fault.s --batch --latency hp --trace | sed -n '/cycle 10\]/,/cycle 34\]/p'
+./rvsim docs/examples/precise_fault.s --batch --latency hp --trace | sed -n '/cycle  *10\]/,/cycle  *34\]/p'
 ./rvsim docs/examples/precise_fault.s --batch --single-cycle  # same state, 6 cycles
-./rvsim tests/sample1_sum_loop.s            # debugger, lab 5's pipeline; then: step, step, step, pipe, run, stats
+./rvsim tests/sample1_sum_loop.s            # debugger, the default pipeline; then: step, step, step, pipe, run, stats
 ```
 
 ## Likely viva questions
@@ -556,7 +563,8 @@ before it has committed, nothing from it on has started.
 * **How does the debugger stop at a breakpoint if instructions finish out
   of order?** The instruction at the breakpoint is not issued until
   everything older has committed, the way a serializing instruction waits.
-  The same hold implements `--max-cycles`.
+  (`--max-cycles` does not hold anything: it counts clock cycles, so it
+  stops the pipeline mid-flight.)
 * **What makes a fault precise here?** Faults are only raised in WB.
   Everything younger is discarded, everything older is allowed to finish,
   and the pc is set to the faulting instruction.

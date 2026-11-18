@@ -1,7 +1,8 @@
 # Every kind of pipeline hazard in one program. Run it with
 #   ./rvsim docs/examples/hazards.s --batch --trace
-# (an FP program, so lab 5's pipeline: forward, 2bit) and compare with
-# --pipeline (lab sheet 2's 3-latch stalling, no prediction).
+# (the defaults: forward, 2bit; the trace shows the address in each
+# stage, --diagram or the debugger's step shows why one waits) and
+# compare with --pipeline (lab sheet 2's 3-latch stalling, no prediction).
 # By default every EX unit takes 1 cycle (lab sheet 5); add --latency hp
 # for Hennessy & Patterson's multi-cycle FP units, which the cycle counts
 # in the comments below assume.

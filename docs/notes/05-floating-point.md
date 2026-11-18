@@ -15,7 +15,7 @@ operands are f registers, so the hazard unit and forwarding treat them like
 x registers, and every EX unit, FP and M included, takes 1 cycle. `fcsr` is
 read and written in EX, in program order (FP flags are ORed in there, the
 CSR instructions run there), so it needs no forwarding and no stall; a
-fault restores it. `--latency hp`, an extension beyond the sheet, gives
+fault (or the exit `ecall`) restores it. `--latency hp`, an extension beyond the sheet, gives
 Hennessy & Patterson's multi-cycle units: an FP adder (4 cycles,
 pipelined), a multiplier shared with integer multiply (7, pipelined) and a
 divider/square-root unit shared with integer divide (25, not pipelined).
@@ -79,13 +79,15 @@ number refers to.
 
 Flags are sticky: each instruction ORs its `fflags` into `fcsr` in EX
 (`exec_execute()` in `core/exec.c`), and only a CSR write clears them. The
-batch dump decodes the register as the reference implementation does (lab
+course's reference `ui/` prints no f registers, so the batch dump has none;
+`--fregs` prints them after it (`print_f_registers()` in `app/console.c`),
+with `fcsr` decoded as in the reference implementation's lab 5 goldens (lab
 sheet 5's line, with two spaces before `(` and before `flags`), flags in
 the order NV DZ OF UF NX, `none` when clear:
 
 ```
-fcsr =0x00000001  (frm=0  flags: NX)       (tests/t1_fp_arith.s)
-fcsr =0x0000000a  (frm=0  flags: DZ UF)    (tests/programs/fp/flags_accrual.s)
+fcsr =0x00000001  (frm=0  flags: NX)       (tests/t1_fp_arith.s --batch --fregs)
+fcsr =0x0000000a  (frm=0  flags: DZ UF)    (tests/programs/fp/flags_accrual.s --batch --fregs)
 ```
 
 ### fcsr in the pipeline: EX, in program order
@@ -126,6 +128,13 @@ older one. Then the younger ones are squashed, so the fault stays precise.
 zero and a `csrwi frm, 3` behind it, and `fcsr` must end as in the
 single-cycle model, all zero (`fcsr_rollback_slow_int.s`: the same with a
 4-cycle integer unit).
+
+The exit `ecall` is the same case: it ends the program in WB, and the
+instructions behind it never run, but one may already have been through EX
+and raised a flag. So `stage_wb()` calls `rollback_fcsr()` whenever WB
+stops the CPU (exit, `ebreak` or a fault), not only for a fault.
+`tests/programs/fp/flags_after_exit.s` has an `fdiv.s` by zero right after
+the exit `ecall`: `fcsr` must end with no flag, as in the single-cycle model.
 
 If `fcsr` were written in WB instead (this simulator's design before lab
 sheet 5: flags ORed at commit, CSR instructions serializing), an `frflags`
@@ -250,10 +259,10 @@ reads as NaN there; here registers start at +0.0.
 
 ## The FP unit in the pipeline
 
-Lab sheet 5 adds nothing to the pipeline. A program that uses FP always
-runs lab 5's pipeline (`forward`, `2bit`), since no other lab can run it:
-plain `--batch` picks it, and `--hazard stall` or `--hazard forward` only
-change the hazard unit (still `2bit`). The operand classes in the
+Lab sheet 5 adds nothing to the pipeline. A program that uses FP runs on
+the same pipeline as any other: plain `--batch` is `forward`, `2bit`, and
+`--hazard stall` or `--hazard forward` only change the hazard unit (still
+`2bit`). The operand classes in the
 registry entry (`FFF`, `XF_`, ...) tell ID which file to read, the hazard
 unit and forwarding which register file a number belongs to (`slot_writes`
 compares both), and WB which file to write. With the default 1-cycle units
@@ -297,12 +306,29 @@ same hazard unit (details in 02-pipeline.md and 03-hazards-forwarding.md):
 
 From `docs/examples/waw_structural.s` (`--batch --latency hp --trace`; 0x10
 is the first `fdiv.s`, 0x14 the `fadd.s`, 0x18 the second `fdiv.s`, 0x1c and
-0x20 the `fmul.s`):
+0x20 the `fmul.s`; EX shows the oldest instruction in a unit when ID/EX is
+empty):
 
 ```
-[cycle 10] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB ----------   IF stall, ID stall: waw   units: fdiv.s
-[cycle 32] IF 0x0000001c | ID 0x00000018 | EX 0x00000014 | MEM ---------- | WB ----------   IF stall, ID stall: structural   units: fdiv.s, fadd.s
-[cycle 37] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM ---------- | WB 0x00000014   units: fdiv.s, fmul.s, fmul.s
+[cycle    10] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB ----------
+[cycle    32] IF 0x0000001c | ID 0x00000018 | EX 0x00000014 | MEM ---------- | WB ----------
+[cycle    37] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM ---------- | WB 0x00000014
+```
+
+The trace line only shows addresses; why ID waits, and what is in each
+unit, is in the debugger's `step` (`./rvsim docs/examples/waw_structural.s
+--latency hp`, then `step 31`, `step`). In cycle 10 the `fadd.s` waits with
+`stall: waw`; in cycle 32 the second `fdiv.s`:
+
+```
+pipeline after cycle 32 (stage: instruction it held)
+  IF   0x0000001c  fmul.s ft4, ft0, ft1             stall
+  ID   0x00000018  fdiv.s ft3, ft0, ft0             stall: structural
+  EX   0x00000014  fadd.s ft2, ft0, ft1
+  MEM  -
+  WB   -
+  in div   unit: 0x00000010  fdiv.s ft2, ft0, ft1  (finishes EX in cycle 34)
+  in fpadd unit: 0x00000014  fadd.s ft2, ft0, ft1  (finishes EX in cycle 35)
 ```
 
 It takes 62 cycles that way, 15 without `--latency hp` (no stall at all).
@@ -313,10 +339,11 @@ suite also runs every program with `--latency hp` and with
 ## Demo
 
 ```bash
-./rvsim tests/programs/fp/special_values.s --batch --single-cycle | sed -n '/fp registers/,$p'
-./rvsim tests/programs/fp/rounding_static.s --batch --single-cycle | tail -4
+./rvsim tests/programs/fp/special_values.s --batch --single-cycle --fregs | sed -n '/fp registers/,$p'
+./rvsim tests/programs/fp/rounding_static.s --batch --single-cycle --fregs | tail -4
 ./rvsim tests/programs/syscalls/print_float.s --batch | head -12   # RARS-style printing
-./rvsim tests/programs/errors/fcsr_rollback.s --batch | grep -E 'status|fcsr'   # DZ undone by the fault
+./rvsim tests/programs/errors/fcsr_rollback.s --batch --fregs | grep -E 'status|fcsr'   # DZ undone by the fault
+./rvsim tests/programs/fp/flags_after_exit.s --batch --fregs | grep -E 'status|fcsr'  # DZ behind the exit undone
 ./rvsim docs/examples/waw_structural.s --batch --latency hp --diagram   # the H&P FP units at work
 ./rvsim tests/programs/hazards/long_latency.s --batch --latency hp | grep CPI   # 7.143; 1.095 by default
 ```
@@ -357,8 +384,10 @@ suite also runs every program with `--latency hp` and with
 * **What if an older instruction faults after a younger one changed
   `fcsr`?** `rollback_fcsr()` restores the `fcsr` the oldest younger
   instruction found in EX before the younger ones are squashed, so the fault
-  is precise (`tests/programs/errors/fcsr_rollback*.s`). That is an
-  addition to the sheet, whose argument only covers branches.
+  is precise (`tests/programs/errors/fcsr_rollback*.s`). The exit `ecall`
+  does the same for the instructions behind it
+  (`tests/programs/fp/flags_after_exit.s`). That is an addition to the
+  sheet, whose argument only covers branches.
 * **FP added a second register file, a third source and a status register.
   Why did the pipeline not need changing?** (1) Operand metadata lives in
   the registry entry (`rd_class` ... `rs3_class`, `has_rm`, `match_rs2`),
@@ -398,7 +427,7 @@ suite also runs every program with `--latency hp` and with
 | pipelined divider | `pipelined = true` for `div` in `functional_units_default()` |
 | different latencies | `functional_units_default()` (1 each, the sheet's), `functional_units_hp()` (`--latency hp`), or `--latency U=N` |
 | `fcsr` written in WB instead of EX | OR the flags in `exec_commit()` instead of `exec_execute()`; give the CSR instructions an `execute` function (serializing) again, or stall a CSR access while an older FP instruction is in flight; `rollback_fcsr()` is then unnecessary |
-| the `fcsr` line in the dump | `print_f_registers()` in `ui/cli_display.c` (the batch dump and the debugger's `fregs`) |
+| the `fcsr` line | `print_f_registers()` in `app/console.c` (`--fregs` after a batch run, and the debugger's `fregs`); not `ui/`, which the evaluator replaces |
 | default rounding mode when the operand is omitted | `fields()` in `assembler/asm_instr.c` (`RM_DYN`) |
-| print FP registers as floats only | `print_f_registers()` in `ui/cli_display.c` (the decoded values are printed only for `fregs`, its `values` argument) |
+| print FP registers as floats only | `print_f_registers()` in `app/console.c` (the decoded values are printed only for `fregs`, its `values` argument) |
 | D extension | 64-bit FP registers, NaN-boxing for single values, a new `isa/rv32d.c` |

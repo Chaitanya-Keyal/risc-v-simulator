@@ -13,8 +13,11 @@ operand lives in, whether it is a load or store, whether it is a branch, and
 which functional unit runs it. `core/exec.c` holds the datapath steps (read
 operands, execute, memory access, commit) that both the single-cycle model
 and the pipeline call, so both always produce the same state (except lab
-2's pipeline with no hazard handling, which reads stale registers on
-purpose, as the course's reference implementation does).
+2's pipeline with no hazard handling, `--hazard none`, which reads stale
+registers on purpose, as the course's reference implementation does).
+Display stays out of the engine too: `ui/` is the course's reference `ui/`
+(the evaluator swaps it in), which drives either model through the
+`SimEngine` interface in `core/sim_engine.h`.
 
 ## The handout's design
 
@@ -42,6 +45,7 @@ Status codes replace exceptions everywhere: `CPU_ILLEGAL_INSTRUCTION`,
 | the pipeline needs to know what an instruction does without running it | metadata: `mem` + `mem_bytes` + `mem_signed`, `ctrl` (branch/jal/jalr), `unit` (functional unit), `has_rm` |
 | CSR instructions read and write a CSR as well as registers | a third kind of behaviour, `csr` (a `CsrFn`: `bool f(CPUState*, const DecodedInstr*, ExecCtx*)`): like `compute` it takes its operand in `x.src1` (or the 5-bit immediate) and leaves rd's value in `x.result`, but it may also read and write the CSRs; it returns false (changing nothing) for an illegal access. It runs where `compute` runs (EX in the pipeline, lab sheet 5) |
 | `ecall` and `ebreak` need the whole machine | they keep the old `ExecuteFn` signature as `execute`; such instructions are *serializing* and run when they commit (see 02-pipeline.md) |
+| `ui/` called `run_batch(cpu, mem, max_cycles)`, so it only knew the single-cycle executor | the course's reference `ui/` (kept byte for byte) takes a `SimEngine` (`core/sim_engine.h`): `step()` one clock cycle, `stage_views()` (what each stage holds, for the trace line), `format_stats()` (the statistics block), `cpu`, `mem`. `machine_engine()` in `machine.c` builds one for either model; our extras (debugger, `--stats`, `--fregs`, ...) are in `app/console.c` |
 
 The handout README's way of adding an instruction still works: a positional
 entry `{"mul", 0x33, 0x0, 0x01, FMT_R, exec_mul}` fills `execute`, so it
@@ -220,11 +224,11 @@ C leaves both undefined, so `exec_div` and `exec_rem` check them first.
 ```bash
 make && make test                                         # every tests/*.s, no warnings
 ./rvsim tests/sample1_sum_loop.s --batch --single-cycle   # same output as the handout
-./rvsim tests/sample1_sum_loop.s --batch                  # the same: it has hazards, so plain --batch shows the single-cycle run (lab 1)
+./rvsim tests/sample1_sum_loop.s --batch --lab 1          # the same: lab 1 is the single-cycle model
 ./rvsim tests/programs/calls/factorial.s --batch          # recursion with sp starting at 0
-./rvsim tests/programs/errors/illegal_word.s --batch      # ILLEGAL_INSTRUCTION with the pc (lab 2's pipeline)
+./rvsim tests/programs/errors/illegal_word.s --batch      # ILLEGAL_INSTRUCTION with the pc
 ./rvsim tests/programs/syscalls/print_formats.s --batch   # RARS syscalls
-./rvsim tests/programs/algorithms/strings.s --batch --single-cycle --trace | head   # disassembly
+./rvsim tests/programs/algorithms/strings.s --batch --single-cycle --trace | head   # the pc of each cycle
 ```
 
 Point at `core/isa_registry.h` (the struct) and one table in

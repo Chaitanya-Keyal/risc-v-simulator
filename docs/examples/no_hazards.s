@@ -7,8 +7,8 @@
 #   ./rvsim docs/examples/no_hazards.s --pipeline --diagram
 #
 # Elsewhere the ecall reads a7 in ID, right behind the addi: forwarded
-# with --lab 5 (11 cycles), 2 stalls with --hazard stall (13), and stale
-# with no hazard handling, so plain --batch shows the single-cycle run.
+# by default (11 cycles), 2 stalls with --hazard stall (13), and stale
+# with no hazard handling (--lab 2: a7 = 0, not an exit).
 #
 # @expect x1=10 x2=20 x3=30 x4=40 x5=50
 # @rars no

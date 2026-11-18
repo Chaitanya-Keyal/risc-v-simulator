@@ -8,8 +8,9 @@ the demo and viva. Read them in this order:
 - [labs.md](labs.md): where the labs are, simulator lab sheets 2 (the
   pipeline), 3 (forwarding), 4 (branch prediction) and 5 (floating point)
   task by task against this code, and their reference figures
-- [../../RUNNING.md](../../RUNNING.md): how to build, run the demo and run
-  the tests
+- [../../RUNNING.md](../../RUNNING.md): how the course evaluates the
+  submission (`make submission`), how to build, run the demo and run the
+  tests
 - [01-simulator-basics.md](01-simulator-basics.md): the handout's
   registry-driven design, what was generalised (compute functions, register
   classes, mask/match decoding), the memory map, one instruction end to end,
@@ -17,7 +18,8 @@ the demo and viva. Read them in this order:
 - [02-pipeline.md](02-pipeline.md): the five stages, the latches, why the
   stages are simulated back to front, the functional units (1 cycle, or
   multi-cycle with `--latency hp`), `ecall` serialization and CSR
-  instructions in EX, precise faults, `--trace` and `--diagram`
+  instructions in EX, precise faults, `--trace` (the reference `ui/`'s
+  line) and `--diagram`
 - [03-hazards-forwarding.md](03-hazards-forwarding.md): RAW, load-use,
   structural and WAW (multi-cycle units only) and control hazards; the
   `none` (lab 2), `stall` and `forward` units with the textbook conditions;
@@ -31,7 +33,8 @@ the demo and viva. Read them in this order:
   a fault), where RARS differs from the spec, the FP units in the pipeline
 - [testing.md](testing.md): the annotated test programs, the 22-configuration
   runner, the course's sample tests against the reference implementation's
-  outputs, the RARS checker and the fuzzer
+  outputs, the course's evaluator on everything it can grade, the RARS
+  checker and the fuzzer
 - [demo.md](demo.md): a step-by-step demo covering every lab topic
 - [modifications.md](modifications.md): where to make the changes most likely
   to be asked for
@@ -40,11 +43,13 @@ Each topic file opens with an "In short", then follows the same order: the
 idea, the code (files and functions), real output, the demo, likely viva
 questions with answers, and likely code changes with where to make them.
 
-Which lab a command runs (plain `--batch` is lab 2, `--hazard` lab 3,
-`--predictor` or an FP program lab 5, `--lab N` says it) is explained in
-[../../README.md](../../README.md#which-lab-a-command-runs); the notes give
-`--lab 4` or `--lab 5` where they mean the forwarding pipeline with a
-predictor on an integer program.
+Every command in the notes runs the finished simulator (`--hazard forward
+--predictor 2bit` unless the options say otherwise, each option
+independent), as the course's evaluator runs it; `--lab 2` (no hazard
+handling) and `--lab 3` (no prediction) reproduce those labs' reference
+simulators, see [../../README.md](../../README.md#which-lab-a-command-runs).
+The batch dump is the reference `ui/`'s (no f registers): `--fregs`,
+`--stats`, `--diagram` and `--dump-mem` add to it.
 
 The example programs used in the notes are in `docs/examples/`; they carry
 `@expect` annotations, so `make check` runs them too. Every output quoted was

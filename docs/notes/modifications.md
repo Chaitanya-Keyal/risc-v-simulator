@@ -1,7 +1,9 @@
 # Making changes on the spot
 
 After editing, run `make` (only changed files rebuild) and `make check` (all
-programs, all configurations). A change that alters timing only must keep
+programs, all configurations, and the course's evaluator). Never edit `ui/`:
+it is the course's reference `ui/`, which the evaluator puts in place of
+ours, so a change there is lost (and `check_evaluator.py` fails). A change that alters timing only must keep
 `make check` green; a change that alters results needs the affected test
 expectations updated too.
 
@@ -15,7 +17,7 @@ expectations updated too.
 | add an extension | a new `isa/rv32x.c` with `register_rv32x()`, a call in `main.c` next to `register_rv32f()`, the file in `SRCS` in the Makefile |
 | change which unit an instruction uses | `.unit = UNIT_...` in its table row |
 | add a syscall | a `case` in `syscall_ecall()`, `isa/syscalls.c` |
-| make `ebreak` pause instead of halting | `exec_ebreak()` in `isa/rv32i_base.c` (and the `run` loop in `ui/cli_display.c`) |
+| make `ebreak` pause instead of halting | `exec_ebreak()` in `isa/rv32i_base.c` (and the debugger's `run_to_breakpoint()` in `app/console.c`) |
 | add a CSR | `csr_names[]`, `csr_read()`, `csr_write()` in `core/csr.c` |
 | change what `fcvt.w.s` does on overflow | `fp_to_int()` in `isa/rv32f.c` |
 
@@ -43,9 +45,8 @@ expectations updated too.
 | a bigger or moved stack segment | `STACK_SEGMENT_SIZE` in `core/memory.h`, `locate()` in `core/memory.c` |
 | fault on misaligned loads/stores | `exec_memory_access()` in `core/exec.c`: check `x->addr % mem_bytes` and return an error |
 | default memory size or cycle limit | `DEFAULT_MEM_SIZE`, `DEFAULT_MAX_CYCLES` in `main.c` |
-| make `--max-cycles` count clock cycles in the pipeline | `limit_reached()` and `run_batch()` in `ui/cli_display.c`: compare `cpu->cycle_count` in both models and leave `issue_limit` unset (a stop then depends on timing) |
-| another default model, hazard unit, predictor or penalty | which lab the options pick is `pick_lab()` in `main.c`, what each lab sets is `apply_lab()` (model, hazard unit, `static-nt` for labs 2 and 3, the statistics block); the base is `pipeline_default_config()` in `pipeline/pipeline_state.c` (`forward` / `2bit` / `late_redirect = true`); what `--pipeline` and `--pipeline-forward` imply is the `lab_hazard` block at the end of `parse_args()` |
-| make plain `--batch` always show lab 2's pipeline (no single-cycle fallback for programs with hazards) | `main()`: drop the `if (lab == 2 && !o.lab && o.batch)` block that calls `hazard_free_without_hazard_unit()` (or run with `--lab 2`) |
+| make `--max-cycles` count instructions (every model stopping in the same state) | not in batch mode: the loop is the reference `ui/`'s `run_batch()`, which compares `cpu->cycle_count`. In the pipeline it would need an issue limit: count instructions leaving ID in `stage_id()`, hold the next one in ID (`hold_reason()` in `pipeline_stages.c`, as for a breakpoint) once N have left, and stop when `pipeline_stopped()` |
+| another default model, hazard unit, predictor or penalty | the base is `pipeline_default_config()` in `pipeline/pipeline_state.c` (`forward` / `2bit` / `late_redirect = true`; the evaluator expects these defaults) and `o->model` in `parse_args()`; what `--lab N` sets is `apply_lab()` in `main.c` (model, `none` for lab 2, `static-nt` for labs 2 and 3, the statistics block); what `--pipeline` and `--pipeline-forward` imply is the `lab_hazard` block at the end of `parse_args()` |
 | make `--pipeline` start the debugger instead of a batch run | the `--pipeline` branch of `parse_args()`: drop `o->batch = true` (the lab sheet's `--pipeline > pipe.txt` would then wait for input) |
 
 ## Pipeline
@@ -95,9 +96,10 @@ expectations updated too.
 
 | Change | Where |
 |--------|-------|
-| always print the FP registers | `run_batch()` in `ui/cli_display.c`: drop the `cpu->fp_used` test |
-| print statistics in the single-cycle model by default | `run_batch()`: the `opts->stats` test |
-| change the pipeline statistics block | `pipeline_print_stats()` in `pipeline/pipeline_state.c` (the reference's block for `p->stats_style`: `STATS_LAB2`, `STATS_LAB3`, `STATS_FULL`; then, with `--stats`, the details and lab sheet 3's `pipeline:` line; the goldens in `tests/reference/`, `tests/check_cli.py` and `tests/run_tests.py` parse them) |
-| change the `--trace` line | `pipeline_print_trace_line()` in `pipeline/pipeline_state.c` |
-| change the register dump layout | `print_x_registers()` and `print_f_registers()` in `ui/cli_display.c`, the order in `run_batch()` (keep in mind graders may parse it; the reference goldens fix it) |
-| another debugger command | the `if` chain in `run_repl()` |
+| always print the FP registers | `console_batch_extras()` in `app/console.c`: drop the `opts->fregs` test (they then come after the dump, which the reference `ui/` prints) |
+| print statistics in the single-cycle model by default | `machine_engine()` in `machine.c` gives it no `format_stats`, so the reference `ui/` prints none; `console_batch_extras()` prints its two-line block with `--stats` |
+| change the pipeline statistics block | `pipeline_format_stats()` in `pipeline/pipeline_state.c` (the reference's block for `p->stats_style`: `STATS_LAB2`, `STATS_LAB3`, `STATS_FULL`; `evaluate.py` grades its counters, so the names and the `name = value` form must stay); the `--stats` details and lab sheet 3's `pipeline:` line are `pipeline_print_details()`. The goldens in `tests/reference/`, `tests/check_cli.py`, `tests/run_tests.py` and `tests/check_evaluator.py` parse them |
+| change what the `--trace` line shows | the line is printed by the reference `ui/` (`print_stage_line()`); what each stage holds comes from `pipeline_stage_views()` in `pipeline/pipeline_state.c` (the single-cycle model's one `PC` view from `engine_stage_views()` in `machine.c`) |
+| show stall/squash notes per cycle | the debugger's `step` prints them (`pipeline_print_state()` in `pipeline/pipeline_state.c`); `--diagram` is `pipeline/pipeline_diagram.c` |
+| change the register dump layout | `print_registers()` is the reference `ui/`'s (not ours to change, and graders parse it); the f registers are `print_f_registers()` in `app/console.c` |
+| another debugger command | the `if` chain in `console_repl()` in `app/console.c` |

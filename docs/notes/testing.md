@@ -2,7 +2,7 @@
 
 ## In short
 
-Five layers. **150 hand-written programs** in `tests/programs/` each state
+Six layers. **150 hand-written programs** in `tests/programs/` each state
 their expected final state in comments; `run_tests.py` runs each one (plus the
 handout samples and lab sheet programs directly in `tests/` and the
 five examples in `docs/examples/`) under 22 configurations and requires every
@@ -10,6 +10,8 @@ run to match the expectations *and* every other run. **`check_repl.py`** and **`
 cannot: debugger breakpoints and command-line details. **`check_reference.py`**
 runs the course's sample tests (`tests/reference/`) and requires the
 reference implementation's output byte for byte, timing included.
+**`check_evaluator.py`** builds the simulator the way the course's
+evaluator does (`tests/evaluator/`) and grades every run it can.
 **`check_rars.py`** checks the
 expectations against RARS, an independent simulator, wherever RARS follows
 the RISC-V spec. **`fuzz.py`** generates random programs and compares RARS
@@ -19,11 +21,12 @@ bug shows up as a difference.
 
 | Command | What | Time |
 |---------|------|------|
-| `make check` | every program (the handout samples and lab sheet programs in tests/, tests/programs, docs/examples) x 22 configurations, then `check_repl.py`, `check_cli.py` and `check_reference.py`; lab sheet 4's `make test` | about 4 s |
+| `make check` | every program (the handout samples and lab sheet programs in tests/, tests/programs, docs/examples) x 22 configurations, then `check_repl.py`, `check_cli.py`, `check_reference.py` and `check_evaluator.py`; lab sheet 4's `make test` | about 10 s |
 | `python3 tests/run_tests.py -k fp --quick -v` | a subset, 3 configurations | seconds |
 | `python3 tests/check_rars.py` | every `@rars yes` program against RARS | about 10 s |
 | `make fuzz` | 200 random programs against RARS and all configurations | about 2 min |
 | `make test` | the handout's smoke test: `--batch` on every `tests/*.s` | instant |
+| `make submission ID1=<id> ID2=<id>` | builds `FA_<ID1>_<ID2>.zip` from the last commit and runs the course's `evaluate.py` on it with the sample | seconds |
 
 ## Annotations
 
@@ -54,13 +57,13 @@ models.
 |-----------|----------|
 | `basic/` | every RV32I ALU instruction, shifts, `lui`/`auipc`, x0 |
 | `memory/` | every load/store width, sign/zero extension, little endian, misaligned |
-| `control/` | signed and unsigned branches, branch pseudos, loops, `jal`/`jalr`/`call`/`tail`, an endless loop stopped by `--max-cycles` |
+| `control/` | signed and unsigned branches, branch pseudos, loops, `jal`/`jalr`/`call`/`tail` |
 | `calls/` | recursion (factorial, Fibonacci), callee-saved registers |
 | `rv32m/` | multiply high, divide by zero, overflow |
-| `fp/` | arithmetic, rounding modes, NaN/inf/zero rules, conversions, fused ops, flags, subnormals |
+| `fp/` | arithmetic, rounding modes, NaN/inf/zero rules, conversions, fused ops, flags, subnormals, flags raised behind the exit `ecall` taken back (`flags_after_exit.s`) |
 | `csr/` | Zicsr on `fflags`/`frm`/`fcsr`, the FP CSR pseudos, counters, constants defined later as CSR operands |
 | `syscalls/` | every print service, exit with a code, the reads on whole lines (with `@stdin`) |
-| `hazards/` | RAW chains, load-use, FP chains, long-latency and WAW, int/FP interleaving, a program needing more cycles than instructions |
+| `hazards/` | RAW chains, load-use, FP chains, long-latency and WAW, int/FP interleaving, a program needing more cycles than instructions (`cycle_budget.s`: `--max-cycles` counts cycles) |
 | `branches/` | predictor workloads: nested loops, patterns, correlated branches, early exits |
 | `algorithms/` | sorting, matrix multiply (int and float), sieve, gcd, strings, Newton's method |
 | `data/` | data directives, `value : count`, `.eqv`, `.equ`/`.set` (forward references, label aliases), labels, expressions, `%hi`/`%lo` |
@@ -80,15 +83,15 @@ For each program, 22 runs:
 | `pipe/hp-units` | `forward`, `2bit`, `--latency hp` (Hennessy & Patterson: fpadd 4, mul 7, div 25) |
 | `pipe/odd-units` | `forward`, `2bit`, `--latency fpadd=2,mul=3,div=5` |
 | `pipe/stall/static-nt/1` | close to lab sheet 2's pipeline: `stall`, `static-nt`, `--mispredict-penalty 1` (but the reference's 2-latch stalling, not `--pipeline`'s 3-latch) |
-| `lab2/plain` | no options: lab 2's pipeline (`none`), or the single-cycle model for a program that needs hazard handling |
-| `lab3/forward`, `lab3/stall` | `--hazard forward` or `--hazard stall` alone: lab 3 (no prediction) |
+| `default` | no options: the defaults, `forward` and `2bit` (what a test without options runs) |
+| `lab3/forward`, `lab3/stall` | `--lab 3 --hazard forward` or `--lab 3 --hazard stall`: lab 3's pipeline (no prediction) and statistics block |
 | `pipe/forward/gshare/1` | `forward`, `gshare`, `--mispredict-penalty 1` |
 
-Every run has `--batch --stats` in front (so the details and lab sheet 3's
-summary line are printed), and the explicit `--hazard`/`--predictor` runs
-are lab 5's pipeline ([which lab](../../README.md#which-lab-a-command-runs)).
-`lab2/plain` is how lab 1 and lab 2 run a program: a program with hazards
-must still end in the right state, shown by the single-cycle model.
+Every run has `--batch --stats --fregs` in front (so the details, lab
+sheet 3's summary line and the f registers are printed). Every option is
+independent, so the explicit `--hazard`/`--predictor` runs are exactly
+those; only the `lab3/*` runs use `--lab`
+([which lab](../../README.md#which-lab-a-command-runs)).
 
 Each run is parsed from the batch output (`parse_output()`: program output,
 registers, FP registers, `fcsr`, `pc`, status and fault message, `retired`,
@@ -121,7 +124,7 @@ a crash, a hang or a successful assembly fails it.
 ## `check_repl.py` and `check_cli.py`
 
 `check_repl.py` pipes debugger commands into each of the 21 pipeline
-configurations (in the debugger, `lab2/plain` is lab 5's pipeline):
+configurations (14 sessions):
 breakpoints, then `run`, `regs`, `fregs`, `stats` and `mem` until the program
 ends, and requires the output of every command to equal the single-cycle
 model's (cycle counts aside). Its programs are the scenarios in `tests/repl/`
@@ -129,24 +132,30 @@ model's (cycle counts aside). Its programs are the scenarios in `tests/repl/`
 units, a loop hitting its breakpoint again and again, `step` before `run`) and
 a breakpoint at every instruction of several test programs.
 
-`check_cli.py` runs the lab sheets' commands (6 checks). Lab sheets 2 and 3:
+`check_cli.py` runs the lab sheets' commands (7 checks). Lab sheets 2 and 3:
 `--batch --single-cycle` is the reference, `--pipeline` and
 `--pipeline-forward` must run to the end without input and match its
 register lines, and the summary line of `micro.s`, `sample1`, `sample2`,
 `sample4` and the ideal-pipeline example must be exactly the sheets'
-reference figures, in both modes. Lab sheet 4 (`check_lab_sheet_4`):
-`--lab 4` must be the `forward`/`2bit` pipeline, and for `t1_counted_loop.s`
-.. `t4_calls.s` every one of `not-taken`, `btfn`, `1bit`, `2bit` must leave
-the oracle's registers and give the sheet's cycles, branches, mispredicts,
-`jal`, `jalr` and redirects (and `static-nt` lab sheet 2's column of
-cycles). Lab sheet 5 (`check_lab_sheet_5`): its four programs, rebuilt from
-the sheet, must run lab 5's pipeline under `--hazard forward` and `--hazard
-stall` and leave the oracle's registers and `fcsr`; their timing is no
-longer pinned to the sheet's table, since the reference implementation's
-goldens are the timing authority and give different figures (05-floating-point.md).
-It also checks the CPI in both models (cycles / instructions, also after a
-fault), any number of `--dump-mem` ranges, and that an unknown `--hazard`
-or `--predictor` name is a usage error.
+reference figures, in both modes. Lab sheet 4 (`check_lab_sheet_4`): `--lab
+4` must be the `forward`/`2bit` pipeline (the defaults), and for
+`t1_counted_loop.s` .. `t4_calls.s` every one of `not-taken`, `btfn`,
+`1bit`, `2bit` must leave the oracle's registers and give the sheet's
+cycles, branches, mispredicts, `jal`, `jalr` and redirects (and `static-nt`
+lab sheet 2's column of cycles). Lab sheet 5 (`check_lab_sheet_5`): its four
+programs, rebuilt from the sheet, must keep the `2bit` predictor under
+`--hazard forward` and `--hazard stall` and leave the oracle's registers and
+`fcsr` (`--fregs`); their timing is no longer pinned to the sheet's table,
+since the reference implementation's goldens are the timing authority and
+give different figures (05-floating-point.md). It also checks the CPI in
+both models (cycles / instructions, also after a fault), any number of
+`--dump-mem` ranges, that an unknown `--hazard` or `--predictor` name is a
+usage error, and (`check_max_cycles`) that `--max-cycles 242` stops
+`tests/cli/endless_loop.s` after exactly 242 clock cycles in either model,
+with `status = RUNNING` and the reference's `-> stopped: reached max cycle
+limit (242)` line. That program is not in `tests/programs/`: the models stop
+in different places, since a cycle is one instruction only in the
+single-cycle model.
 
 ## `check_reference.py`
 
@@ -157,17 +166,22 @@ implementation's complete output for every run in `expected/` (41 goldens).
 `check_reference.py` runs each from a scratch directory (as
 `tests/<program>.s`, the path the goldens were made with) and requires
 exactly the golden, byte for byte: registers, `fcsr` line, status, cycles
-and every statistic, `forwards` included. Every run is repeated with `--lab
-N`, which must change nothing. The lab 1 programs have no goldens: plain
-`--batch` must print exactly what `--single-cycle` prints (they are not
-written for a pipeline without hazard handling) with the course's oracle
-cycles and output. 41 x 2 + 3 x 2 = 88 runs. Three goldens record wrong
-results on purpose (`h1`-`h3` under `--hazard none`); the simulator gives
-the same wrong results.
+and every statistic, `forwards` included. Each lab's reference was its own
+program, and labs 2 and 3 gave the same options other meanings (no hazard
+handling, no predictor), so their runs add `--lab 2` or `--lab 3`. Labs 4
+and 5 are the finished simulator: their runs must match as given and with
+`--lab N` too. The lab 5 goldens come from an older ui/ that printed the f
+registers before `pc`; the reference ui/ prints none, so they are compared
+without that block, and the block itself against `--fregs`. The lab 1
+programs have no goldens: `--lab 1` must print exactly what
+`--single-cycle` prints, with the course's oracle cycles and output. That
+is 6 + 12 + 2 x 15 + 2 x 8 + 3 = 67 runs. Three goldens record wrong results on
+purpose (`h1`-`h3` under `--hazard none`); the simulator gives the same
+wrong results.
 
 ```
 $ python3 tests/check_reference.py
-88/88 reference runs matched the course's goldens
+67/67 reference runs matched the course's goldens
 ```
 
 ```
@@ -178,13 +192,47 @@ PASS tests/programs/branches/early_exit.s
 7/7 programs passed under 3 configurations each
 ```
 
+## `check_evaluator.py`
+
+`tests/evaluator/` is the course's student package as handed out:
+`evaluate.py` (the script of the final evaluation), `ref_ui/` (the
+reference `ui/` it puts in place of ours before building) and a sample
+test. `evaluate.py` runs `./rvsim prog.s --batch <options from the # RUN:
+line>` (stdin closed, 10 s limit) and scores `x1`-`x31` and `pc`
+("register state match") and the counters `cycles`, `retired`, `stalls`,
+`branches`, `mispredicts`, `jal`, `jalr`, `redirects`, `squashed`
+("counter match"; with `--single-cycle` only `cycles`). The check:
+
+1. requires `ui/` to be byte for byte `ref_ui/`, so our build is the
+   evaluator's build;
+2. builds the repository with `evaluate.py`'s own `prepare_and_build()` (a
+   clean copy, `ref_ui/` swapped in, plain `make`);
+3. runs the sample and every sample-test run with a golden (labs 2 and 3
+   with `--lab N`) the way `evaluate.py` runs one, and grades it with its
+   own `parse_dump()`: every register, every counter and the status must
+   match;
+4. runs `evaluate.py` itself, end to end, on the sample.
+
+```
+$ python3 tests/check_evaluator.py
+42/42 runs got full marks from the course's evaluator
+```
+
+`make submission ID1=<id> ID2=<id>` builds `FA_<ID1>_<ID2>.zip` the way
+the course asks for it (one folder `FA_<ID1>_<ID2>/` with the Makefile at
+its top) from `git archive HEAD`, so only committed files go in, without
+`tests/evaluator/`, and then runs `evaluate.py` on it with the sample.
+In the zip, `check_evaluator.py` skips.
+
 ## `check_rars.py`
 
 Runs each `@rars yes` program in RARS (`java -jar rars1_6.jar nc me sm ...`)
 and compares the registers named in `@expect`/`@expect-freg`, `fflags`, the
 output and the status. It makes the expectations trustworthy without trusting
 this simulator. A program's `--max-cycles` (from `@args`) becomes RARS's step
-limit, and `@stdin` is fed to RARS too. `@rars no` programs are skipped: they
+limit (RARS counts instructions, this simulator cycles; the one program
+with a limit, `cycle_budget.s`, finishes well within it), and `@stdin` is
+fed to RARS too. `@rars no` programs are skipped: they
 use this simulator's own features (the handout syntax, misaligned access,
 faults, assembly errors) or cover a case where
 RARS 1.6 breaks the spec (the table in 05-floating-point.md). Set `RARS_JAR`
@@ -247,8 +295,8 @@ fuzz: 8 programs x 22 configs vs RARS + single-cycle, seed 7 (indices 0-7): 0 fa
   model's exact final state on every program, under 21 pipeline
   configurations, including H&P's and odd latencies, plus thousands of random
   programs. The single-cycle model is itself checked against RARS.
-  (`--hazard none` is the exception by design; plain `--batch` checks that
-  the lab 2 pipeline read nothing stale, else it shows the single-cycle run.)
+  (`--hazard none` is the exception by design: it reads stale values, as
+  the reference does.)
 * **Why compare against RARS at all?** Two simulators that share code could
   share a bug. RARS is independent: the expectations were checked against
   it, and the fuzzer compares with it directly.
@@ -260,10 +308,11 @@ fuzz: 8 programs x 22 configs vs RARS + single-cycle, seed 7 (indices 0-7): 0 fa
 * **What is `@varies` for?** `rdcycle` reads the cycle counter, which differs
   between models by design.
 * **How do you know the pipeline's counters are right?** They reproduce
-  the reference implementation's goldens and lab sheets 2-4's figures
-  exactly, and every program under every pipeline
-  configuration satisfies `cycles = retired + stalls + flushes + 4`, which
-  breaks as soon as one counter is incremented in the wrong place.
+  the reference implementation's goldens (and get full marks from the
+  course's evaluator) and lab sheets 2-4's figures exactly, and every
+  program under every pipeline configuration satisfies `cycles = retired +
+  stalls + flushes + 4`, which breaks as soon as one counter is incremented
+  in the wrong place.
 * **How do you test the debugger?** `check_repl.py` drives it like a user
   would and compares every stop with the single-cycle model.
 

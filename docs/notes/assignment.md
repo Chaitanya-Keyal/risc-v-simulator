@@ -76,6 +76,16 @@ architectural state correct under every model and option.
   (labs.md, "The reference implementation's tests"): lab 2 has no hazard
   handling, the stall unit does not wait for WB, `ecall` reads `a7` and
   `a0` through the hazard unit, every lab has its own statistics block.
+* The evaluation (announced 2026-11-18; the student package is in
+  `tests/evaluator/`): MOSS for code similarity, then the course's
+  `evaluate.py` on a zip `FA_<ID1>_<ID2>.zip`. It replaces `ui/` with the
+  course's reference `ui/` (which needs `core/sim_engine.h`), runs `make`,
+  then `./rvsim prog.s --batch <RUN options>` on 5 hidden programs, and
+  scores the registers `x1`-`x31`, `pc` and the counters `cycles, retired,
+  stalls, branches, mispredicts, jal, jalr, redirects, squashed`. The
+  defaults are `--hazard forward --predictor 2bit`, and a test may use any
+  `--hazard`/`--predictor` combination or `--single-cycle`. Deadline:
+  2026-11-21.
 
 ## Assumptions
 
@@ -83,28 +93,24 @@ Each assumption, and why it was made.
 
 ### Interface and output
 
-1. **The batch output is the reference simulator's, byte for byte.**
-   `./rvsim prog.s --batch [--max-cycles N] [--mem-size N]` prints the
-   handout's lines; the f registers and `fcsr` (when the program used
-   floating point) come between the x registers and `pc`, and the
-   pipeline's statistics block after the status line, exactly as in the
-   sample tests' goldens. Extra information (`--stats` details, the
-   `--diagram` chart, memory dumps) only when asked for. *Why:* the hidden
-   tests most likely compare against goldens like these.
-2. **The options pick the lab.** The reference is a different program in
-   each lab, and the sample tests run the same options with different
-   meanings, so: `--predictor X`, or a program with FP instructions, is
-   lab 5 (forward, 2bit); `--hazard X` alone is lab 3 (no prediction);
-   plain `--batch` is lab 2 (no hazard handling); `--single-cycle` is the
-   oracle; `--lab N` picks lab N; options given explicitly always win. Lab
-   1 also runs plain `--batch`, on the single-cycle handout, with programs
-   that are not hazard-free, so plain `--batch` first tries the lab 2
-   pipeline with its output held back and shows a single-cycle run (same
-   input, replayed) if any committed instruction used a stale operand.
-   Nothing is read from stdin ahead of the program, so this never waits for
-   input. *Why:* with these rules all
-   41 sample runs match, and plain `--batch` never shows wrong registers.
-   The debugger defaults to lab 5's pipeline.
+1. **The batch output is the course's reference `ui/`'s.** `ui/` is that
+   `ui/`, byte for byte (the evaluator swaps it in anyway), and batch mode
+   prints through its `run_batch()`: the x registers and `pc`, the status
+   line, then the engine's statistics block, which `pipeline_format_stats()`
+   writes exactly as the reference does. Anything else (`--stats` details,
+   `--fregs`, `--diagram`, memory dumps) comes after it, only when asked
+   for. *Why:* the final evaluation reads this output, built with that
+   `ui/`.
+2. **Every option is independent; the defaults are `--hazard forward
+   --predictor 2bit`.** That is the finished simulator the evaluator runs.
+   `--single-cycle` is the oracle. `--lab N` reproduces a lab's own
+   reference simulator for the course's per-lab sample tests: 1 the
+   single-cycle model, 2 no hazard handling and no predictor, 3 no
+   predictor, each with its lab's statistics block; options given
+   explicitly still win. *Why:* the evaluator's README says so, and its
+   sample and all 42 gradable sample-test runs get full marks this way. (An
+   earlier version guessed the lab from the options and ran a trial lab 2
+   run behind plain `--batch`; the evaluator's rules replaced that.)
 3. **`--pipeline` is lab sheet 2's pipeline (naive stalling, no
    prediction, 1-cycle flushes) and `--pipeline-forward` lab sheet 3's
    (the same with forwarding and load-use detection).** `--predictor NAME`
@@ -122,15 +128,14 @@ Each assumption, and why it was made.
    stay behind `--pipeline`/`--pipeline-forward`. Registers, memory, status
    and output never depend on timing, except with `--hazard none`, which
    computes wrong values on purpose, as the reference does.
-5. **`--max-cycles N` bounds the number of instructions** (default
-   1,000,000, as in the handout). In the single-cycle model one instruction
-   is one cycle, exactly the handout's loop. The pipeline issues at most N
-   instructions, lets them finish, and stops with status `RUNNING` and `pc`
-   at the next instruction. *Why:* counting clock cycles would stop a long
-   program early in the pipeline (its CPI is above 1), so a program the
-   handout finishes might not finish here; and a stop at an arbitrary clock
-   edge would leave a state that depends on timing. Now a program stopped by
-   the limit ends in the same state in every model.
+5. **`--max-cycles N` bounds the number of clock cycles** (default
+   1,000,000, as in the handout), in either model: the reference `ui/`'s
+   `run_batch()` stops when the cycle count reaches it, with status
+   `RUNNING` and "-> stopped: reached max cycle limit (N)". In the
+   single-cycle model a cycle is one instruction; in the pipeline the state
+   at the limit depends on timing. *Why:* the handout and the reference
+   `ui/` do it this way. (An earlier version counted instructions, so that
+   every model stopped in the same state.)
 6. **The process exit code is 0 after any run**, even after a fault or an
    exit with a non-zero code (that code is printed instead). *Why:* the
    handout does the same, and a non-zero exit could make a script treat a
@@ -330,7 +335,8 @@ Each assumption, and why it was made.
 
 | Topic | Files | Notes |
 |-------|-------|-------|
-| Simulator basics | `core/`, `isa/rv32i_base.c`, `assembler/`, `ui/`, `main.c` | [01-simulator-basics.md](01-simulator-basics.md) |
+| Simulator basics | `core/`, `isa/rv32i_base.c`, `assembler/`, `ui/` (the course's reference), `app/` (debugger, extras), `machine.c`, `main.c` | [01-simulator-basics.md](01-simulator-basics.md) |
+| The evaluation | `core/sim_engine.h`, `machine.c`, `make submission`, `tests/evaluator/`, `tests/check_evaluator.py` | [labs.md](labs.md), `RUNNING.md` |
 | Pipeline | `pipeline/pipeline_state.*`, `pipeline/pipeline_stages.c`, `pipeline/pipeline_diagram.c`, `machine.c` | [02-pipeline.md](02-pipeline.md), [labs.md](labs.md) |
 | Hazard detection and forwarding | `pipeline/hazard_interface.h`, `hazard_common.c`, `hazard_naive.c`, `hazard_forwarding.c` | [03-hazards-forwarding.md](03-hazards-forwarding.md) |
 | Branch predictor | `pipeline/branch_predictor_interface.h`, `branch_predictor*.c` | [04-branch-prediction.md](04-branch-prediction.md), [labs.md](labs.md) |

@@ -18,10 +18,10 @@ forward not taken), `1bit` and `2bit` (the default of labs 4 and 5). Three
 more are kept for comparison: `static-nt` (no prediction hardware at all: no
 BTB, so `jal` is also fixed in EX, the pipeline of labs 2 and 3), `static-t`
 and `gshare` (global history, the "next predictor up" of the sheet's last
-section). `./rvsim prog.s --batch --predictor NAME` (any `--predictor` runs
-lab 5's pipeline: `forward` and that predictor); `--lab 4` is lab sheet 4's
-`forward`/`2bit` pipeline. Plain `--batch` (lab 2) and `--hazard X` alone
-(lab 3) run `static-nt`.
+section). `./rvsim prog.s --batch --predictor NAME` runs the `forward` pipeline
+with that predictor; plain `--batch` is lab sheet 4's `forward`/`2bit`
+pipeline (the defaults). Only `--lab 2` and `--lab 3`, for those labs'
+sample tests, switch to `static-nt`.
 
 ## When the pipeline predicts and when it learns
 
@@ -41,17 +41,18 @@ The sheet's trace of `t1_counted_loop.s` shows both cases
 (`./rvsim tests/t1_counted_loop.s --batch --trace --predictor 2bit`):
 
 ```
-[cycle 7] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB 0x00000008   IF squashed, ID squashed
-[cycle 8] IF 0x00000008 | ID ---------- | EX ---------- | MEM 0x00000010 | WB 0x0000000c
+[cycle     7] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB 0x00000008
+[cycle     8] IF 0x00000008 | ID ---------- | EX ---------- | MEM 0x00000010 | WB 0x0000000c
 ...
-[cycle 11] IF 0x00000008 | ID 0x00000010 | EX 0x0000000c | MEM 0x00000008 | WB ----------
-[cycle 12] IF 0x0000000c | ID 0x00000008 | EX 0x00000010 | MEM 0x0000000c | WB 0x00000008
-[cycle 13] IF 0x00000010 | ID 0x0000000c | EX 0x00000008 | MEM 0x00000010 | WB 0x0000000c
+[cycle    11] IF 0x00000008 | ID 0x00000010 | EX 0x0000000c | MEM 0x00000008 | WB ----------
+[cycle    12] IF 0x0000000c | ID 0x00000008 | EX 0x00000010 | MEM 0x0000000c | WB 0x00000008
+[cycle    13] IF 0x00000010 | ID 0x0000000c | EX 0x00000008 | MEM 0x00000010 | WB 0x0000000c
 ```
 
 In cycle 7 the `bne` (0x10) is in EX, and IF and ID hold the fall-through
 path, because the counter still said weakly not taken: both are squashed,
-and two bubbles follow. By cycle 11 `update` has pushed the counter to
+and two bubbles follow. (The trace line does not say "squashed"; `--diagram`
+does, in the rows of 0x14 and 0x18, and so does the debugger's `step`.) By cycle 11 `update` has pushed the counter to
 taken: IF walks 0x08, 0x0c, 0x10, 0x08 with no bubble anywhere.
 
 **Lab sheets 2 and 3** counted 1 cycle per flush: there, IF fetches the
@@ -62,7 +63,7 @@ figures still hold; everything else uses the 2-cycle redirect.
 ### The statistics and the two identities
 
 ```
-$ ./rvsim tests/t4_calls.s --batch --lab 4
+$ ./rvsim tests/t4_calls.s --batch
 ...
 status = ECALL_EXIT   cycles = 278
 pipeline        = 5-stage, hazard unit 'forward', predictor '2bit'
@@ -190,16 +191,16 @@ at resolve, not at fetch, so `update()` must train the same counter that
 
 Accuracy (correct / conditional branches) and CPI, lab sheet 4's pipeline
 (forwarding, 2-cycle mispredicts, the default 1-cycle EX units:
-`./rvsim prog.s --batch --predictor NAME`, lab 5's command line):
+`./rvsim prog.s --batch --predictor NAME`, the defaults but the predictor):
 
 | program | branches | not-taken | btfn | 1bit | 2bit | static-nt | static-t | gshare |
 |---|---|---|---|---|---|---|---|---|
 | `correlated.s` | 1200 | 41.8% / 1.54 | 58.2% / 1.39 | 16.6% / 1.77 | 24.8% / 1.69 | 41.8% / 1.54 | 58.2% / 1.39 | 90.2% / 1.09 |
 | `early_exit.s` | 60 | 50.0% / 1.35 | 81.7% / 1.19 | 70.0% / 1.25 | 73.3% / 1.23 | 50.0% / 1.39 | 50.0% / 1.35 | 55.0% / 1.33 |
-| `nested_loops.s` | 360 | 37.8% / 1.29 | 62.2% / 1.17 | 24.7% / 1.34 | 61.4% / 1.18 | 37.8% / 1.29 | 62.2% / 1.17 | 90.3% / 1.05 |
-| `patterns.s` | 500 | 28.6% / 1.50 | 48.2% / 1.36 | 43.2% / 1.39 | 60.4% / 1.28 | 28.6% / 1.56 | 71.4% / 1.20 | 75.6% / 1.17 |
+| `nested_loops.s` | 360 | 37.8% / 1.29 | 62.2% / 1.17 | 24.7% / 1.35 | 61.4% / 1.18 | 37.8% / 1.29 | 62.2% / 1.17 | 90.3% / 1.05 |
+| `patterns.s` | 500 | 28.6% / 1.49 | 48.2% / 1.36 | 43.2% / 1.39 | 60.4% / 1.28 | 28.6% / 1.56 | 71.4% / 1.20 | 75.6% / 1.17 |
 | `bubble_sort.s` | 128 | 39.1% / 1.41 | 71.9% / 1.25 | 64.8% / 1.28 | 73.4% / 1.24 | 39.1% / 1.41 | 60.9% / 1.30 | 69.5% / 1.26 |
-| `insertion_sort.s` | 57 | 64.9% / 1.21 | 84.2% / 1.14 | 70.2% / 1.19 | 80.7% / 1.15 | 64.9% / 1.30 | 35.1% / 1.32 | 61.4% / 1.22 |
+| `insertion_sort.s` | 57 | 64.9% / 1.21 | 84.2% / 1.14 | 70.2% / 1.19 | 80.7% / 1.15 | 64.9% / 1.31 | 35.1% / 1.32 | 61.4% / 1.22 |
 | `binary_search.s` | 78 | 78.2% / 1.25 | 78.2% / 1.25 | 79.5% / 1.24 | 83.3% / 1.22 | 78.2% / 1.43 | 21.8% / 1.53 | 82.1% / 1.23 |
 | `sieve.s` | 315 | 13.3% / 1.63 | 73.7% / 1.26 | 80.0% / 1.23 | 88.3% / 1.18 | 13.3% / 1.64 | 86.7% / 1.19 | 79.4% / 1.23 |
 | `collatz.s` | 555 | 58.7% / 1.32 | 82.5% / 1.15 | 65.8% / 1.27 | 81.4% / 1.16 | 58.7% / 1.54 | 41.3% / 1.45 | 76.6% / 1.19 |
@@ -266,10 +267,10 @@ stack for this; see the changes below.
 ```bash
 ./rvsim tests/t1_counted_loop.s --batch --predictor not-taken | grep -E '^status|^mispred'  # 59 cycles, 9
 ./rvsim tests/t1_counted_loop.s --batch --predictor btfn | grep -E '^status|^mispred'       # 43 cycles, 1
-./rvsim tests/t1_counted_loop.s --batch --lab 4 --trace | grep -E '^.cycle [78].'  # a mispredict: 2 bubbles
+./rvsim tests/t1_counted_loop.s --batch --trace | grep -E '^.cycle +[78]\]'  # a mispredict: 2 bubbles
 ./rvsim tests/t2_nested_loops.s --batch --predictor 1bit | grep -E '^status|^mispred'      # 76, 10
 ./rvsim tests/t2_nested_loops.s --batch --predictor 2bit | grep -E '^status|^mispred'      # 70, 7
-./rvsim tests/t4_calls.s --batch --lab 4 | grep -E '^jal|^redirects'  # 33 jal free, 18 jalr cost 36 cycles
+./rvsim tests/t4_calls.s --batch | grep -E '^jal|^redirects'  # 33 jal free, 18 jalr cost 36 cycles
 ./rvsim tests/t4_calls.s --batch --predictor static-nt | grep status  # 344: every jal costs 2 too
 ./rvsim tests/programs/branches/correlated.s --batch --predictor gshare | grep accuracy  # 90.2%
 ./rvsim docs/examples/hazards.s --batch --diagram   # squashed rows after the loop branch
@@ -332,5 +333,5 @@ stack for this; see the changes below.
 | start 2-bit counters at weakly taken | the `= 1` initialisation in `bp_two_bit_create()` / `bp_gshare_create()` |
 | predict `ret` with a return address stack | in `predict_next()`: push pc + 4 on `jal`/`jalr` with `rd = ra`, pop on `jalr x0, 0(ra)`; check it in `resolve_control()` as now |
 | resolve branches in ID (1-cycle penalty) | call `resolve_control()` from `stage_id` after reading operands, and make the hazard check stall a branch whose operands are still being computed |
-| default predictor or hazard unit | `cfg->predictor`, `cfg->hazard` in `pipeline_default_config()` (`pipeline/pipeline_state.c`); what each lab's command line picks is `pick_lab()` / `apply_lab()` in `main.c` |
-| report per-branch accuracy | count hits and misses per pc in `resolve_control()` and print them in `pipeline_print_stats()` |
+| default predictor or hazard unit | `cfg->predictor`, `cfg->hazard` in `pipeline_default_config()` (`pipeline/pipeline_state.c`); what `--lab N` changes is `apply_lab()` in `main.c` |
+| report per-branch accuracy | count hits and misses per pc in `resolve_control()` and print them in `pipeline_print_details()` (with `--stats`; the graded block, `pipeline_format_stats()`, must stay the reference's) |

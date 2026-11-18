@@ -9,7 +9,7 @@ the newest place it exists: the EX/MEM latch, the MEM/WB latch, or the value
 read from the register file. Three units exist behind one interface, picked
 with `--hazard none|stall|forward` (`naive` and `forwarding` are the old
 names and still work):
-`none` (`hazard_none.c`, lab 2's pipeline, what plain `--batch` runs, see below) stalls
+`none` (`hazard_none.c`, lab 2's pipeline, `--lab 2`, see below) stalls
 for nothing and forwards nothing, so a consumer closer than 3 instructions to
 its producer reads a stale value;
 `stall` (`hazard_naive.c`) has no forwarding, so a consumer waits while its
@@ -17,13 +17,13 @@ producer is in EX or MEM and reads the register file in the producer's WB
 cycle (written in the first half, read in the second): 2 bubbles for a
 back-to-back dependence. `--pipeline` keeps lab sheet 2's "naive 3-latch
 stalling", which also waits for WB (3 bubbles);
-`forward` (`hazard_forwarding.c`, labs 3-5, the debugger, and
-`--pipeline-forward`) forwards from EX/MEM and MEM/WB, so the only data stalls
+`forward` (`hazard_forwarding.c`, the default: plain `--batch`, labs 3-5,
+the debugger, and `--pipeline-forward`) forwards from EX/MEM and MEM/WB, so the only data stalls
 left are load-use (1 bubble) and, with multi-cycle units (`--latency`),
 results still inside a unit.
-`--hazard X` alone on an integer program is lab 3's pipeline (no prediction:
-`static-nt`, no BTB); with `--predictor`, or for an FP program, it is lab 5's
-(2-bit predictor). An `ecall` reads `a7` and `a0` as source operands, so it
+Every option is independent: `--hazard X` alone keeps the default 2-bit
+predictor; lab 3's pipeline (no prediction: `static-nt`, no BTB) is `--lab 3
+--hazard X`. An `ecall` reads `a7` and `a0` as source operands, so it
 waits for them or gets them forwarded like any other instruction (except
 under `--pipeline*`, where it reads them at WB).
 All three share the checks that do not depend on forwarding: structural hazards
@@ -187,15 +187,23 @@ the register file in the producer's WB cycle (Patterson & Hennessy's
 register file, written in the first half of a cycle and read in the
 second). So a consumer right behind its producer loses 2 cycles: the
 reference implementation's timing. With `docs/examples/pipeline_basics.s`
-and `--hazard stall` (lab 3; `0x10` is `addi t1`, `0x14` the `add`):
+and `--hazard stall` (no branches, so lab 3's timing too; `0x10` is `addi
+t1`, `0x14` the `add`):
 
 ```
 $ ./rvsim docs/examples/pipeline_basics.s --batch --hazard stall --trace
-[cycle 7] IF 0x00000014 | ID 0x00000010 | EX 0x0000000c | MEM 0x00000008 | WB ----------
-[cycle 8] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB 0x00000008   IF stall, ID stall: raw
-[cycle 9] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM 0x00000010 | WB 0x0000000c   IF stall, ID stall: raw
-[cycle 10] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM ---------- | WB 0x00000010
+[cycle     7] IF 0x00000014 | ID 0x00000010 | EX 0x0000000c | MEM 0x00000008 | WB ----------
+[cycle     8] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB 0x00000008
+[cycle     9] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM 0x00000010 | WB 0x0000000c
+[cycle    10] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM ---------- | WB 0x00000010
+[cycle    11] IF 0x0000001c | ID 0x00000018 | EX 0x00000014 | MEM ---------- | WB ----------
 ```
+
+Each line is what every stage holds in that cycle (the reference ui/'s
+`print_stage_line()`), with no reasons: a stall shows as the same pcs staying
+in IF and ID while a bubble (`----------`) enters EX. The reason is in
+`--diagram` (`ID  ID  ID` in the instruction's row) and in the debugger's
+`step`, which marks the `add` in ID with `stall: raw`.
 
 The `add` waits while the `addi` is in EX and MEM (cycles 8-9) and reads
 `t1` in cycle 10, while the `addi` writes it. The program takes 24 cycles
@@ -210,10 +218,12 @@ check runs only with `p->lab_sheets_2_3`, which `--pipeline` and
 
 ```
 $ ./rvsim docs/examples/pipeline_basics.s --pipeline --trace
-[cycle 8] IF 0x00000014 | ID 0x00000010 | EX 0x0000000c | MEM 0x00000008 | WB ----------
-[cycle 9] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB 0x00000008   IF stall, ID stall: raw
-[cycle 10] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM 0x00000010 | WB 0x0000000c   IF stall, ID stall: raw
-[cycle 11] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM ---------- | WB 0x00000010   IF stall, ID stall: raw
+[cycle     8] IF 0x00000014 | ID 0x00000010 | EX 0x0000000c | MEM 0x00000008 | WB ----------
+[cycle     9] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB 0x00000008
+[cycle    10] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM 0x00000010 | WB 0x0000000c
+[cycle    11] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM ---------- | WB 0x00000010
+[cycle    12] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM ---------- | WB ----------
+[cycle    13] IF 0x0000001c | ID 0x00000018 | EX 0x00000014 | MEM ---------- | WB ----------
 ```
 
 The `add` needs `t1` from `addi t1` (in EX in cycle 9). It waits while that
@@ -265,20 +275,20 @@ case PRODUCER_EX_MEM:   if (producer->h->mem == MEM_LOAD) return STALL_LOAD_USE;
 which is the textbook load-use check (`ID/EX.MemRead and ID/EX.rd` matches a
 source of the instruction in IF/ID), generalised to multi-cycle units.
 
-Load-use in `pipeline_basics.s` (cycle 9, `--hazard forward`, `--lab 5` or
+Load-use in `pipeline_basics.s` (cycle 9, plain `--batch` or
 `--pipeline-forward`): `addi t4, t3, 1` (`0x20`) waits one cycle for
 `lw t3` (`0x1c`), then gets `t3` from MEM/WB:
 
 ```
-[cycle 9] IF 0x00000024 | ID 0x00000020 | EX 0x0000001c | MEM 0x00000018 | WB 0x00000014   IF stall, ID stall: load-use
-[cycle 10] IF 0x00000024 | ID 0x00000020 | EX ---------- | MEM 0x0000001c | WB 0x00000018
-[cycle 11] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM ---------- | WB 0x0000001c
+[cycle     9] IF 0x00000024 | ID 0x00000020 | EX 0x0000001c | MEM 0x00000018 | WB 0x00000014
+[cycle    10] IF 0x00000024 | ID 0x00000020 | EX ---------- | MEM 0x0000001c | WB 0x00000018
+[cycle    11] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM ---------- | WB 0x0000001c
 ```
 
 ## No hazard handling (`hazard_none.c`)
 
-Lab 2's pipeline (plain `--batch`, `--lab 2`, or `--hazard none`, which
-prints lab 3's block): `none_check()` is just `hazard_check_units()` and
+Lab 2's pipeline (`--lab 2`; `--hazard none` alone is the same unit with
+the 2-bit predictor and the full statistics block): `none_check()` is just `hazard_check_units()` and
 `none_forward()` always returns `FWD_NONE`, so a consumer gets whatever the
 register file held when it was in ID. A wrong answer is the expected
 result here, as in the reference implementation (the `--hazard none`
@@ -290,15 +300,9 @@ loop reads stale values and leaves early, its print `ecall` reads a stale
 exit `ecall` reads a stale `a7 = 1` and prints `a0` (0) instead of exiting,
 and the program runs off the end of its code into `ILLEGAL_INSTRUCTION`.
 
-To catch that, `stage_ex` marks a slot `stale` (`reads_stale_operand()`)
-when, with no hazard unit, an operand differs from what the forwarding unit
-would have given it, and `stage_wb` sets `p->hazard_seen` when such an
-instruction commits. Plain `--batch` (without `--lab 2`) first runs the
-program this way with its output held back; if `hazard_seen`, the program
-needs hazard handling (a lab 1 program), and it runs again on the
-single-cycle model, with the same input, and that run is shown instead
-(`run_lab2_or_single_cycle()` in `main.c`). So `./rvsim tests/sample1_sum_loop.s --batch`
-prints the single-cycle output (53 cycles, no statistics block).
+Plain `--batch` is not lab 2's pipeline any more: it is the finished one
+(`forward`, `2bit`), so `./rvsim tests/sample1_sum_loop.s --batch` gives the
+right answer in 59 cycles. No hazard handling only runs when asked for.
 
 ## Structural and WAW hazards in action
 
@@ -317,17 +321,36 @@ fmul.s ft5, ft1, ft1
 
 ```
 $ ./rvsim docs/examples/waw_structural.s --batch --latency hp --trace
-[cycle 10] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB ----------   IF stall, ID stall: waw   units: fdiv.s
+[cycle    10] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB ----------
   ...
-[cycle 29] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM ---------- | WB ----------   IF stall, ID stall: waw   units: fdiv.s
-[cycle 30] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM ---------- | WB ----------   IF stall, ID stall: structural   units: fdiv.s
-[cycle 31] IF 0x00000018 | ID 0x00000014 | EX ---------- | MEM ---------- | WB ----------   units: fdiv.s
-[cycle 32] IF 0x0000001c | ID 0x00000018 | EX 0x00000014 | MEM ---------- | WB ----------   IF stall, ID stall: structural   units: fdiv.s, fadd.s
-[cycle 33] IF 0x0000001c | ID 0x00000018 | EX ---------- | MEM ---------- | WB ----------   IF stall, ID stall: structural   units: fdiv.s, fadd.s
-[cycle 34] IF 0x0000001c | ID 0x00000018 | EX ---------- | MEM ---------- | WB ----------   units: fadd.s
-[cycle 35] IF 0x00000020 | ID 0x0000001c | EX 0x00000018 | MEM 0x00000010 | WB ----------   units: fdiv.s
-[cycle 36] IF 0x00000024 | ID 0x00000020 | EX 0x0000001c | MEM 0x00000014 | WB 0x00000010   units: fdiv.s, fmul.s
-[cycle 37] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM ---------- | WB 0x00000014   units: fdiv.s, fmul.s, fmul.s
+[cycle    31] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM ---------- | WB ----------
+[cycle    32] IF 0x0000001c | ID 0x00000018 | EX 0x00000014 | MEM ---------- | WB ----------
+[cycle    33] IF 0x0000001c | ID 0x00000018 | EX 0x00000010 | MEM ---------- | WB ----------
+[cycle    34] IF 0x0000001c | ID 0x00000018 | EX 0x00000010 | MEM ---------- | WB ----------
+[cycle    35] IF 0x00000020 | ID 0x0000001c | EX 0x00000018 | MEM 0x00000010 | WB ----------
+[cycle    36] IF 0x00000024 | ID 0x00000020 | EX 0x0000001c | MEM 0x00000014 | WB 0x00000010
+[cycle    37] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM ---------- | WB 0x00000014
+```
+
+(EX shows an instruction still inside a unit when no new one entered EX,
+so it shows `0x10` again in cycles 33-34.) The trace gives no reasons and
+no units; `--stats` counts them (`stall kinds = raw 3, load-use 0, waw 20,
+structural 3, serialize 21, precise 0`) and the debugger's `step` shows
+them cycle by cycle:
+
+```
+$ ./rvsim docs/examples/waw_structural.s --latency hp
+(sim) step 29
+status = RUNNING   cycles = 29
+(sim) step
+status = RUNNING   cycles = 30
+pipeline after cycle 30 (stage: instruction it held)
+  IF   0x00000018  fdiv.s ft3, ft0, ft0             stall
+  ID   0x00000014  fadd.s ft2, ft0, ft1             stall: structural
+  EX   -
+  MEM  -
+  WB   -
+  in div   unit: 0x00000010  fdiv.s ft2, ft0, ft1  (finishes EX in cycle 34)
 ```
 
 * The first `fdiv` runs EX in cycles 10-34. The `fadd` (4 cycles) would
@@ -339,7 +362,9 @@ $ ./rvsim docs/examples/waw_structural.s --batch --latency hp --trace
 * The second `fdiv` waits for the divider in cycles 32-33 (structural) and
   starts EX in cycle 35, when the first one has left it.
 * The two `fmul`s issue on consecutive cycles: the multiplier is pipelined,
-  so both are inside it at once (`units: fdiv.s, fmul.s, fmul.s`).
+  so both are inside it at once (after cycle 37 `step` lists `in mul unit`
+  twice, next to the second `fdiv` in the divider).
+* The `ecall` then waits 21 cycles (serialize) for the units to empty.
 
 With the default 1-cycle units the same program runs in 15 cycles (11
 instructions + 4) without a single stall: every instruction leaves EX the
@@ -350,8 +375,7 @@ cycle after it entered, in program order, so nothing can overtake anything.
 Each cycle that ID holds an instruction adds 1 to one of the `stall kinds`
 counters (`stats.stalls[]`), with the first reason found, in the order
 serialize, structural, WAW, precise, RAW/load-use. Cycles in which ID holds
-an instruction for a breakpoint or the `--max-cycles` limit are not stalls
-and are not counted. The counts are added when the instruction commits, so
+an instruction for a breakpoint are not stalls and are not counted. The counts are added when the instruction commits, so
 an instruction behind the exit `ecall` adds nothing; `stalls =` is their
 sum, the lab sheet's counter (`stall kinds` is printed with `--stats`).
 `squashed` counts wrong-path instructions thrown away by redirects (not
@@ -360,9 +384,9 @@ MEM/WB.
 
 ## Stall vs forward, measured
 
-Lab 5's pipeline (2-bit predictor, 2-cycle mispredict penalty, 1-cycle
-units), only the hazard unit changed (`./rvsim prog --batch --lab 5 --hazard
-stall|forward`):
+The default pipeline (2-bit predictor, 2-cycle mispredict penalty, 1-cycle
+units, as in labs 4 and 5), only the hazard unit changed (`./rvsim prog
+--batch --hazard stall|forward --stats`):
 
 | program | instructions | stall: cycles (CPI) | forward: cycles (CPI) | stall: RAW stalls | forward: RAW + load-use stalls |
 |---|---|---|---|---|---|
@@ -377,10 +401,9 @@ stall|forward`):
 | `sieve.s` | 1045 | 2185 (2.09) | 1229 (1.18) | 1062 | 0 + 106 |
 | `fibonacci.s` | 31172 | 66646 (2.14) | 41922 (1.34) | 29022 | 0 + 4298 |
 
-Without `--lab 5` (or a `--predictor`), `--hazard stall|forward` on an
-integer program is lab 3's pipeline, with no prediction: every taken branch
-and every `jal` costs 2 cycles. `sample1_sum_loop.s` then takes 109 / 79
-cycles, `matmul_int.s` 3064 / 1426.
+With `--lab 3` added it is lab 3's pipeline, with no prediction: every
+taken branch and every `jal` costs 2 cycles. `sample1_sum_loop.s` then takes
+109 / 79 cycles, `matmul_int.s` 3064 / 1426.
 
 What it shows:
 
@@ -403,14 +426,14 @@ What it shows:
 ./rvsim tests/micro.s --pipeline-forward --diagram                  # 0 stalls, fwd_ex=2 fwd_mem=1
 ./rvsim tests/sample4_data_hazards.s --pipeline-forward | tail -1   # load_use=2
 ./rvsim docs/examples/pipeline_basics.s --pipeline --trace           # 3-cycle RAW stalls (lab sheet 2)
-./rvsim docs/examples/pipeline_basics.s --batch --hazard stall --trace   # 2-cycle RAW stalls (lab 3)
-./rvsim docs/examples/pipeline_basics.s --batch --lab 5 --trace      # load-use, forwarding
+./rvsim docs/examples/pipeline_basics.s --batch --hazard stall --diagram   # 2-cycle RAW stalls (lab 3)
+./rvsim docs/examples/pipeline_basics.s --batch --trace              # load-use, forwarding
 ./rvsim tests/sample1_sum_loop.s --batch --lab 2                     # no hazard handling: stale a7
 ./rvsim docs/examples/hazards.s --batch --trace                      # load-use, RAW, control
 ./rvsim docs/examples/hazards.s --batch --latency hp --trace         # + RAW on a unit result
 ./rvsim docs/examples/waw_structural.s --batch --latency hp --trace  # WAW, structural
-./rvsim tests/programs/algorithms/matmul_int.s --batch --lab 5 --hazard stall | sed -n '/^pipeline /,$p'
-./rvsim tests/programs/algorithms/matmul_int.s --batch --lab 5 | sed -n '/^pipeline /,$p'
+./rvsim tests/programs/algorithms/matmul_int.s --batch --hazard stall | sed -n '/^pipeline /,$p'
+./rvsim tests/programs/algorithms/matmul_int.s --batch | sed -n '/^pipeline /,$p'
 ```
 
 ## Likely viva questions
@@ -477,7 +500,7 @@ What it shows:
 | count stalls per instruction kind, or per register | `stage_id()` where `p->pending_stalls[why]++`, and where `stage_wb()` adds a committed slot's `stalls` |
 | make the stall unit always wait for WB too (3 bubbles, the lab sheets' 3-latch rule) | drop `p->lab_sheets_2_3 &&` from the `p->cur.mem_wb` check in `naive_check()`; the reference goldens then no longer match |
 | make `ecall` read `a7`/`a0` at WB again (no hazard on them) | `slot_sources()` in `pipeline_state.c`, the `ecall` branch in `stage_id()` and `stage_wb()` (what `lab_sheets_2_3` already does) |
-| count forwards per register or per path and operand | `forward()` in `pipeline_stages.c` (where `fwd_ex`/`fwd_mem` are counted), added up in `count_commit()`, printed in `pipeline_print_stats()` |
+| count forwards per register or per path and operand | `forward()` in `pipeline_stages.c` (where `fwd_ex`/`fwd_mem` are counted), added up in `count_commit()`, printed by `pipeline_format_stats()` (the graded block) or `pipeline_print_details()` (`--stats`) |
 | let FP results bypass EX/MEM (forward from the end of a unit) | in `forwarding_check()`, allow a producer in a unit whose `ex_done == p->cycle + 1`, and add that source to `forward()` |
 | another hazard unit | a new `hazard_*.c` defining a `HazardDetector` (`hazard_none.c` is the smallest example), listed in `hazard_detector_find()` and the Makefile |
 | ignore WAW (to see what goes wrong) | remove the WAW loop in `hazard_check_units()`; `tests/programs/hazards/long_latency.s` then fails |

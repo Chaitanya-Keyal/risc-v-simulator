@@ -7,14 +7,22 @@ The course's labs build this simulator one piece at a time on the handout
 3 (after the midsem) adds the hazard detection unit and forwarding, lab
 sheet 4 branch prediction and lab sheet 5 floating point (RV32F).
 
-Two kinds of reference exist, and they do not agree everywhere:
+Three kinds of reference exist, and they do not agree everywhere:
 
+* **The course's evaluator** (`tests/evaluator/`): the final evaluation
+  builds the submission with the course's reference `ui/` swapped in and
+  grades `./rvsim prog.s --batch <options>` on 5 hidden programs (registers
+  and counters). It is the finished simulator (defaults `--hazard forward
+  --predictor 2bit`, every option independent), and this simulator is
+  graded full marks by it on everything it can grade (`make check`,
+  `tests/check_evaluator.py`). See "The course's evaluation" below.
 * **The course's sample tests** (`tests/reference/`): three programs per
-  lab with the reference simulator's complete output for every run. They
-  are what the hidden tests will look like, so they are the authority, and
-  every one of their 41 runs is reproduced byte for byte (`make check`,
-  `tests/check_reference.py`). How they differ from the sheets is in "The
-  reference implementation's tests" below.
+  lab with the reference simulator's complete output for every run, made
+  with each lab's own reference simulator. Every one is reproduced, byte
+  for byte apart from the f-register block the evaluator's `ui/` no longer
+  prints (`tests/check_reference.py`; labs 1-3 with `--lab N`). How they
+  differ from the sheets is in "The reference implementation's tests"
+  below.
 * **The lab sheets' tables.** Sheets 2 and 3's figures need a slightly
   different pipeline (stalls that also wait for WB, 1-cycle flushes);
   `--pipeline` and `--pipeline-forward` keep it, so those figures are
@@ -22,7 +30,7 @@ Two kinds of reference exist, and they do not agree everywhere:
   Sheet 5's programs were not handed out; see its section.
 
 ```
-$ ./rvsim tests/reference/lab3_hazards/h3_kernel.s --batch --hazard forward
+$ ./rvsim tests/reference/lab3_hazards/h3_kernel.s --batch --lab 3 --hazard forward
 1939
 ...
 pipeline        = 5-stage, hazard unit 'forward'
@@ -76,7 +84,7 @@ with multi-cycle units), so the names differ; the ideas map one to one.
 | `alu_result`, `store_val`, `wb_val` | `x.result` (the loaded value replaces it in MEM), `x.store_value` |
 | `fault` (`PF_ILLEGAL`, `PF_FETCH`, `PF_MEM`) and `fault_addr` | `PipeSlot.fault` (a `Fault`: status `ILLEGAL_INSTRUCTION` or `MEM_FAULT`, address, message), raised only in WB |
 | `cycles`, `retired`, `stalls`, `flushes` | `cpu->cycle_count`, `cpu->instret`, `stats.stalls[]` (by kind) and `stats.redirects` |
-| `pipeline_init()`, `pipeline_run_batch()` | `pipeline_create()`, `run_batch()` (`ui/cli_display.c`) |
+| `pipeline_init()`, `pipeline_run_batch()` | `pipeline_create()`, then the course's reference `run_batch()` (`ui/cli_display.c`) through the `SimEngine` of `machine.c` |
 
 ### Task 1 - control signals
 
@@ -121,9 +129,9 @@ instruction as `PipeSlot.h`:
 
 `./rvsim prog.s --pipeline` runs this sheet's pipeline in batch mode. The
 sheet's reference run is plain `--batch`, the single-cycle model at the
-time. Plain `--batch` is now lab 2's pipeline with no hazard handling (see
-"The reference implementation's tests"), so the commands below spell the
-reference `--batch --single-cycle`.
+time. Plain `--batch` is now the finished pipeline (forwarding, 2-bit
+predictor), so the commands below spell the reference `--batch
+--single-cycle`.
 
 ## The sheet's verification, here
 
@@ -431,7 +439,7 @@ stall. Both are now the defaults here (the multi-cycle units are kept as
 | Task 2: `fadd.s` ... `fsqrt.s`, the four fused multiply-adds, five rounding modes | `isa/rv32f.c` |
 | Task 3: `feq`/`flt`/`fle`, `fmin`/`fmax`, the four conversions | `isa/rv32f.c` |
 | Task 4: the five sticky flags, `frflags`/`fsflags`/`frrm`/`fsrm` | flags accrue in EX; the pseudo-instructions are in the assembler |
-| `--batch` decodes fcsr: `fcsr =0x00000001  (frm=0  flags: NX)` (the goldens' spacing) | `print_f_registers()` in `ui/cli_display.c` |
+| `--batch` decodes fcsr: `fcsr =0x00000001  (frm=0  flags: NX)` (the goldens' spacing) | `--fregs` (`print_f_registers()` in `app/console.c`): the reference `ui/` the evaluator uses prints no f registers |
 
 ### The sheet's verification, here
 
@@ -532,39 +540,57 @@ not say:
 
 | The reference does | The sheets said or implied | Here |
 |---|---|---|
-| lab 2's pipeline has **no hazard handling** at all, and its programs keep producers three instructions from consumers | sheet 2: stall on every hazard ("3-latch") | `--hazard none` (`pipeline/hazard_none.c`); plain `--batch` is lab 2 |
+| lab 2's pipeline has **no hazard handling** at all, and its programs keep producers three instructions from consumers | sheet 2: stall on every hazard ("3-latch") | `--hazard none` (`pipeline/hazard_none.c`); `--lab 2` |
 | the stall unit waits while a producer is in EX or MEM, **not WB** (the register file is written in the first half of the cycle) | sheet 3: also WB (one more stall each) | `hazard_naive.c`; `--pipeline` keeps the sheets' rule |
 | a redirect costs **2 cycles** in every lab | sheets 2 and 3: 1 | default; `--pipeline` keeps 1 |
 | `ecall` **reads `a7` and `a0`** as source operands: they go through the hazard unit and forwarding (and count as forwards), and the handler uses the values read; with no hazard unit they can be stale | (not said) | `slot_sources()`, `exec_commit_ecall()` |
-| lab 3 has **no predictor** (and no BTB: `jal` costs 2 too) | sheet 4's "Lab 2" column | `--hazard X` alone picks lab 3 (`static-nt`) |
-| one **statistics block per lab**: lab 2 `5-stage, no hazard handling` (retired, CPI, redirects, squashed); lab 3 adds the hazard unit, stalls, forwards; labs 4/5 add the predictor, branches, mispredicts, accuracy (`100.0%` with no branches), jal, jalr | sheet 4's block with comments | `pipeline_print_stats()`; `--stats` adds our details |
-| the dump puts the f registers **before** `pc`/`status`, header `------------------------- fp registers ----------------------------`, and `fcsr =0x00000001  (frm=0  flags: NX)` with two spaces | sheet 5's PDF showed single spaces | `run_batch()`, `print_f_registers()` |
+| lab 3 has **no predictor** (and no BTB: `jal` costs 2 too) | sheet 4's "Lab 2" column | `--lab 3` (`static-nt`) |
+| one **statistics block per lab**: lab 2 `5-stage, no hazard handling` (retired, CPI, redirects, squashed); lab 3 adds the hazard unit, stalls, forwards; labs 4/5 add the predictor, branches, mispredicts, accuracy (`100.0%` with no branches), jal, jalr | sheet 4's block with comments | `pipeline_format_stats()`; `--stats` adds our details |
+| the lab 5 goldens put the f registers **before** `pc`/`status`, header `------------------------- fp registers ----------------------------`, and `fcsr =0x00000001  (frm=0  flags: NX)` with two spaces; the evaluator's reference `ui/` prints no f registers at all | sheet 5's PDF showed single spaces | `--fregs` prints that block, after the dump |
 | `la` is `lui` + `addi` (absolute) | (RARS: `auipc`) | visible only to a program that reads its own code, as `--hazard none` runs do |
 | `squashed` counts only what redirects throw away | (not said) | a fault's drain is not counted |
 | a misaligned pc after a wild `jalr` is fetched, not faulted | (not said) | already so |
 
-**One simulator, five labs.** The same command means different things in
-different labs (plain `--batch` is single-cycle in lab 1 but lab 2's
-pipeline; `--hazard forward` has no predictor in lab 3 but the 2-bit one in
-lab 5), so the options pick the lab (`pick_lab()` in `main.c`):
+**Each lab's own simulator.** Labs 2 and 3's reference simulators gave the
+same options other meanings than the finished one (lab 2's pipeline has no
+hazard handling, lab 3's no predictor), so their sample tests run here with
+`--lab N` added. Without `--lab`, the simulator is the finished one, which
+is what the final evaluation runs:
 
-| Options | Lab | Pipeline |
+| `--lab` | Lab | Pipeline |
 |---|---|---|
-| `--predictor X`, or a program with FP instructions | 5 (4) | `forward` unless `--hazard`, `2bit` unless `--predictor`; full block |
-| `--hazard X` alone | 3 | that unit, `static-nt`; lab 3's block |
-| neither | 2 | `none`, `static-nt`; lab 2's block, but see below |
-| `--single-cycle` | 1 | the single-cycle model |
-| `--lab N` | N | lab N, whatever the program |
+| (none), 4, 5 | the finished simulator | `--hazard` (default `forward`) and `--predictor` (default `2bit`), independent; full block |
+| 3 | hazards and forwarding | `--hazard` as given, `static-nt`; lab 3's block |
+| 2 | the pipeline | `none`, `static-nt`; lab 2's block |
+| 1 | simulator basics | the single-cycle model |
 
-Lab 1 runs its programs with plain `--batch` too, on the single-cycle
-handout, and they are not written for a pipeline without hazard handling.
-So plain `--batch` first runs the lab 2 pipeline with its output held back
-and the input it reads recorded (nothing is read ahead, so it never waits
-for input the program does not ask for): if an instruction that commits
-ever computed with a stale operand (one a forwarding unit would have
-changed), the program needs hazard handling, and the single-cycle run is
-shown instead. Lab 2's programs are hazard-free by the course's own rule,
-so they get lab 2's output; anything else gets correct registers.
+## The course's evaluation
+
+The final evaluation (`tests/evaluator/`, the student package as handed
+out; the zip and how to make it are in `RUNNING.md`):
+
+1. copies the submission, deletes build outputs, **replaces `ui/` with the
+   course's reference `ui/`** and runs `make`;
+2. runs `./rvsim prog.s --batch <options>` with the options of the program's
+   `# RUN:` line (any `--hazard`/`--predictor` combination, or
+   `--single-cycle`), stdin closed, 10 seconds at most;
+3. grades `x1`-`x31` and `pc`, and the counters `cycles, retired, stalls,
+   branches, mispredicts, jal, jalr, redirects, squashed` (not `forwards`,
+   `CPI`, `accuracy`; with `--single-cycle` only `cycles`).
+
+What that required here:
+
+| The evaluator expects | Here |
+|---|---|
+| the reference `ui/` builds against `core/sim_engine.h`: a `SimEngine` (`name`, `cpu`, `mem`, `step()`, `stage_views()`, `format_stats()`) with `PipelineStageView` and `SIM_MAX_STAGES` | `core/sim_engine.h`; `machine_engine()` in `machine.c` builds one for either model |
+| the reference `run_batch()` prints the dump, the engine's `format_stats()` the statistics | `ui/` is the reference `ui/` byte for byte; `pipeline_format_stats()` writes the block exactly; our own output (debugger, `--stats`, `--fregs`, `--diagram`, `--dump-mem`) lives in `app/console.c` |
+| `--max-cycles N` stops after N clock cycles | as in the handout; the reference `run_batch()` compares `cycle_count` |
+| the defaults `--hazard forward --predictor 2bit`, independent options | the finished simulator; `--lab N` only for the per-lab samples |
+
+`tests/check_evaluator.py` (in `make check`) builds the repository with the
+evaluator's own `prepare_and_build()` and grades the sample and all 42
+gradable sample-test runs with its own `parse_dump()`: full marks on every
+one.
 
 ## Differences from the sheets, and why
 
@@ -575,8 +601,8 @@ so they get lab 2's output; anything else gets correct registers.
 * **The file layout.** The sheets ask for `control.h/.c`, `hazard.h/.c`,
   `pipeline_state.h` and `pipeline.c`, and no changes outside `pipeline/`,
   `main.c` and the Makefile. This project is the finished simulator, so it extends `core/`,
-  `isa/`, `assembler/` and `ui/` as well, while keeping the handout's
-  output format (`--batch --single-cycle`).
+  `isa/` and `assembler/` as well, adds `app/`, and keeps `ui/` exactly the
+  course's reference `ui/` (the evaluator replaces it anyway).
 * **Wider instruction set.** The sheets need RV32I only; this pipeline runs
   RV32M, RV32F and the CSR instructions too, so its hazard unit also knows
   FP registers, multi-cycle units (structural and WAW hazards) and CSR
