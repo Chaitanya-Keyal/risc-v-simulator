@@ -137,11 +137,12 @@ first 13 instructions in fetch order, cycles 1-15
 10 instructions in 15 cycles: 4 to fill the pipeline, 10 commits, and 1 bubble
 for the load-use hazard (`addi t4` sits in ID twice, cycles 9 and 10):
 15 = 10 + 1 stall + 0 flushes + 4. (`la s0, x` is `lui` + `addi`, the
-absolute address, as the reference assembles it; `li a7, 10` is one `addi`:
-a constant that fits in 12 bits needs no `lui`.) The `add` in cycle 7 gets
-`t1` from EX/MEM and `t0` from MEM/WB, and the `ecall` in cycle 12 gets `a7`
-from EX/MEM (it reads `a7` and `a0` like any source operand): 6 forwards in
-all. The last rows are the words after the program: zero
+absolute address, as the reference assembles it. The small constants are
+written `addi rd, zero, N`, one instruction each, as the course's programs
+do: `li` would always be `lui` + `addi`, as in the handout.) The `add` in
+cycle 7 gets `t1` from EX/MEM and `t0` from MEM/WB, and the `ecall` in
+cycle 12 gets `a7` from EX/MEM (it reads `a7` and `a0` like any source
+operand): 6 forwards in all. The last rows are the words after the program: zero
 words, decoded as illegal, that flow on behind the exit `ecall` (as in the
 lab sheet) and never commit, because the run ends when the `ecall` reaches
 WB (see "Precise faults" below). A stall shows as a repeated stage, a

@@ -19,5 +19,5 @@ main:
     sw   t2, 0(s0)
     lw   t3, 0(s0)
     addi t4, t3, 1        # needs the load's value: one load-use stall
-    li   a7, 10
+    addi a7, zero, 10
     ecall

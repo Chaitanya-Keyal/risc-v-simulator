@@ -9,14 +9,14 @@
 # @args --latency hp
 .text
 main:
-    li   t0, 10
+    addi t0, zero, 10
     fcvt.s.w ft0, t0      # 10.0
-    li   t0, 4
+    addi t0, zero, 4
     fcvt.s.w ft1, t0      # 4.0
     fdiv.s ft2, ft0, ft1  # 2.5, div unit (25 cycles with hp, not pipelined)
     fadd.s ft2, ft0, ft1  # WAW: must not finish before the fdiv above
     fdiv.s ft3, ft0, ft0  # structural: the divider is still busy
     fmul.s ft4, ft0, ft1  # mul unit (7 cycles with hp, pipelined) ...
     fmul.s ft5, ft1, ft1  # ... accepts a new multiply every cycle
-    li   a7, 10
+    addi a7, zero, 10
     ecall

@@ -38,7 +38,7 @@ address space.
 ```
 
 RARS-style syscalls (hex, binary, unsigned), then a fault: `status =
-ILLEGAL_INSTRUCTION`, "unknown instruction 0xffffffff at pc=0x00000004".
+ILLEGAL_INSTRUCTION`, "unknown instruction 0xffffffff at pc=0x00000008".
 
 Open `core/isa_registry.h` (the entry struct), one table in
 `isa/rv32i_base.c`, and `execute_cycle()` in `core/executor.c`.
@@ -158,10 +158,10 @@ next to the `fdiv.s` in the divider).
 for h in stall forward; do ./rvsim tests/programs/algorithms/matmul_int.s --batch --hazard $h | grep '^CPI'; done
 ```
 
-`--hazard` alone keeps the `2bit` predictor: CPI 2.496 without
-forwarding, 1.115 with it. Lab 3's pipeline (`--lab 3`, no prediction:
-every taken branch and jump costs 2 cycles) gives 2.583 and 1.202, and
-`--latency hp` 2.820 and 1.438, where `mul` takes 7 cycles.
+`--hazard` alone keeps the `2bit` predictor: CPI 2.519 without
+forwarding, 1.109 with it. Lab 3's pipeline (`--lab 3`, no prediction:
+every taken branch and jump costs 2 cycles) gives 2.603 and 1.193, and
+`--latency hp` 2.828 and 1.418, where `mul` takes 7 cycles.
 
 Open `forwarding_forward()` and `forwarding_check()` in
 `pipeline/hazard_forwarding.c` (the textbook conditions), and
@@ -198,7 +198,7 @@ redirect (only ID squashed), as does `--mispredict-penalty 1`.
 for bp in not-taken btfn 1bit 2bit gshare; do printf '%-10s' $bp; ./rvsim tests/programs/branches/patterns.s --batch --predictor $bp | grep -o 'accuracy .*'; done
 ```
 
-28.6%, 48.2%, 43.2%, 60.4%, 75.6%: gshare learns the periodic patterns from
+28.6%, 48.2%, 43.2%, 60.4%, 79.2%: gshare learns the periodic patterns from
 history.
 
 ```bash
@@ -256,8 +256,8 @@ Then floats printed exactly as RARS prints them (`1.0E7`, `3.1415927`).
 ```
 
 `fcsr` lives in EX: `fsflags`/`frflags` around FP operations cost no stall
-(33 cycles, `serialize 0`, `flags: DZ UF`; when CSR instructions were
-serializing this took 57 cycles with 24 `serialize` stalls). Then a load faults with an
+(35 cycles, `serialize 0`, `flags: DZ UF`; when CSR instructions were
+serializing this took 24 cycles more, all `serialize` stalls). Then a load faults with an
 `fdiv.s` by zero behind it that already raised DZ in EX: the fault puts
 `fcsr` back, so it ends `flags: none`, as in the single-cycle model. The
 exit `ecall` does the same for an `fdiv.s` by zero right behind it.
@@ -268,8 +268,8 @@ for o in "" "--latency hp" "--latency hp --latency div=5"; do ./rvsim tests/prog
 ```
 
 The extension beyond the sheet: Hennessy & Patterson's FP units in the chart
-(`EX` repeated 4, 7 or 25 times), and CPI 1.095 with the sheet's 1-cycle
-units, 7.143 with H&P's, 2.452 with a 5-cycle divider.
+(`EX` repeated 4, 7 or 25 times), and CPI 1.085 with the sheet's 1-cycle
+units, 6.426 with H&P's, 2.277 with a 5-cycle divider.
 
 Open `fp_arith()` and `round_ties_away()` in `isa/rv32f.c`, `exec_execute()`
 in `core/exec.c` and `rollback_fcsr()` in `pipeline/pipeline_stages.c`, then

@@ -345,7 +345,7 @@ suite also runs every program with `--latency hp` and with
 ./rvsim tests/programs/errors/fcsr_rollback.s --batch --fregs | grep -E 'status|fcsr'   # DZ undone by the fault
 ./rvsim tests/programs/fp/flags_after_exit.s --batch --fregs | grep -E 'status|fcsr'  # DZ behind the exit undone
 ./rvsim docs/examples/waw_structural.s --batch --latency hp --diagram   # the H&P FP units at work
-./rvsim tests/programs/hazards/long_latency.s --batch --latency hp | grep CPI   # 7.143; 1.095 by default
+./rvsim tests/programs/hazards/long_latency.s --batch --latency hp | grep CPI   # 6.426; 1.085 by default
 ```
 
 ## Likely viva questions

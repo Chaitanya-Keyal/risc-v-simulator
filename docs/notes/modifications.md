@@ -26,7 +26,7 @@ expectations updated too.
 | Change | Where |
 |--------|-------|
 | add a pseudo-instruction | a `p_...` function and a row in `pseudos[]`, `assembler/asm_instr.c`. Its size may depend on the operand text, never on a value that can change between passes. |
-| make `li` always two instructions again (the handout's 8 bytes) | `p_li()`: drop the `addi rd, x0, imm` branch for 12-bit constants (lab sheet 4's instruction counts then no longer match); the size only depends on values pass 1 has settled, so both passes agree |
+| make `li` one instruction for a small constant (RARS's `addi rd, x0, imm`) | `p_li()` in `asm_instr.c`: evaluate the operand with `asm_eval()` (an `ExprValue`) and, when it is not a label (`!uses_label`), already known (`!unresolved`) and within -2048..2047, emit only `addi rd, x0, value`; otherwise keep `lui` + `addi`. The size then depends only on values pass 1 has settled, so both passes agree. Cycle counts and code addresses after a small `li` change, and with them the notes' figures for `tests/programs/` |
 | add a directive | a `d_...` function and a row in `directives[]`, `assembler/assembler.c` |
 | make `.align n` mean 2^n | `d_align()` |
 | auto-align `.word` like RARS | `d_integer()`: call `align_to()` first |

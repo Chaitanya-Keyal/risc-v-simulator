@@ -19,7 +19,7 @@
 # 109 instructions. Forward: 113 cycles, 0 stalls, 47 forwards (CPI 1.037);
 # stall: 167 cycles, 54 stalls (CPI 1.532); single-cycle 109.
 # Where they come from (forwards / interlock stalls): la and the first loads
-# 6 / 8, the five dynamic blocks 30 / 30, li -> fsrm 1 / 3, the closing or
+# 6 / 8, the five dynamic blocks 30 / 30, addi -> fsrm 1 / 3, the closing or
 # 1 / 2, the fadd.s tie 1 / 2, integer -> float 2 / 2, saturation 6 / 7.
 # There is no load-use pair, so nothing stalls under forwarding, and no
 # branch at all.
@@ -120,7 +120,7 @@ main:
     or       s0, s0, t1
     or       s11, s11, t2
 
-    li       t3, 4
+    addi t3, zero, 4
     fsrm     t3                     # frm = rmm, set from a register this time
     fcvt.w.s t1, fs0
     fcvt.w.s t4, fs2
@@ -147,7 +147,7 @@ main:
 
     # --- 4. integer -> float: 2^24 + 1 and 2^32 - 1 do not fit -----------
     lw       t2, 16(t0)             # 16777217
-    li       t3, -1                 # 0xffffffff
+    addi t3, zero, -1               # 0xffffffff
     fcvt.s.w fa0, t2, rne           # 16777216 (tie: to even)
     fcvt.s.wu ft4, t3, rne          # 4294967296 = 2^32
     fcvt.s.w fa1, t2, rtz           # 16777216
@@ -173,5 +173,5 @@ main:
     fcvt.wu.s t0, ft3               # NaN -> 0xffffffff, NV
     frflags  s11                    # NV | NX
 
-    li       a7, 10
+    addi a7, zero, 10
     ecall

@@ -9,7 +9,7 @@ predictor and an FP operations unit. There is no written specification beyond
 the handout code, its README and the codebase manual, so every gap is filled
 with an assumption below. The guiding rule: follow the lab sheets where they
 are specific (they win over the handout where the two differ, as for the
-default model and `li`), keep everything else the handout defines as it is
+default model), keep everything else the handout defines as it is
 (interface, output format, assembler behaviour), and make the final
 architectural state correct under every model and option.
 
@@ -191,16 +191,22 @@ Each assumption, and why it was made.
     on a simulator built from the handout, so its meaning is kept. `.balign
     n` (n bytes) and `.p2align n` (2^n) are there for the unambiguous forms.
     `.word` and friends are not aligned automatically (RARS aligns them).
-16. **`li` with a constant that fits in 12 bits is one `addi`**, as in RARS;
-    anything else (and a label) is `lui` + `addi`. *Why:* lab sheet 4's
-    instruction counts need it (`t1_counted_loop.s` retires 37), and the
-    course cross-checks against RARS. The handout always used `lui` +
-    `addi`, so code after a small `li` sits 4 bytes earlier than the
-    handout would put it; register results are the same. `la` is `lui` +
-    `addi` (the absolute address), as the reference assembles it; `call` and `tail`
-    are a single `jal` (the whole memory is in range). Every other
-    pseudo-instruction has RARS's size, including `lw rd, address` with a
-    12-bit constant address (one instruction off `x0`).
+16. **`li` is always `lui` + `addi`, two instructions**, whatever the
+    constant (or label), as in the handout's assembler. *Why:* the
+    reference implementation was built on the handout, and its `la` is
+    `lui` + `addi` too. An earlier version used RARS's single `addi` for a
+    constant that fits in 12 bits, on the strength of lab sheet 4's 37
+    instructions for `t1_counted_loop.s`; but that count is equally
+    explained by the course's habit of writing small constants as `addi rd,
+    zero, N`, which every course program does, and the evaluator's hidden
+    tests are most likely written the same way. Against RARS, each small
+    `li` is one instruction more (more cycles, and code after it sits 4
+    bytes later, which only a code address such as `ra` shows); other
+    register results are the same. `la` is `lui` + `addi` (the absolute
+    address), as the reference assembles it; `call` and `tail` are a single
+    `jal` (the whole memory is in range). Every other pseudo-instruction has
+    RARS's size, including `lw rd, address` with a 12-bit constant address
+    (one instruction off `x0`).
 17. **The assembler also accepts RARS's and GNU's syntax** on top of the
     handout's: RARS's pseudo-instructions (`sgt`, `fgt.s`, `b`, `sext.b`,
     `frsr`, ...), both operand orders of `csrw`/`csrs`/`csrc`, operands

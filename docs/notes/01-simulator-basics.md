@@ -156,7 +156,7 @@ expression (`end - start`), and a register always ends one (`t0 -1`).
 | registers | `asm_parse_register` | by register class: `x5`/`t0`/`fp` for integer, `f5`/`ft5` for FP |
 | memory operands | `asm_parse_mem_operand` | `imm(reg)` or `(reg)`; a bad name where only a base register fits (`0(s12)`) is an error; anything else is a label or address form |
 | real instructions | `asm_instr.c`, `real_instruction` | a switch on the format, with the syntax variants (`jal label`, `jalr rs`, `lw rd, label`, `lw rd, address`, `fence pred, succ`, optional rounding mode) |
-| pseudo-instructions | `asm_instr.c`, `pseudos[]` | each expands to fixed real instructions through `emit_named`, the same ones RARS uses: `li` is one `addi rd, x0, imm` for a 12-bit constant, else (or for a label) `lui` + `addi`; except `la`, which is `lui` + `addi` with the absolute address as in the course's reference implementation (RARS uses `auipc`) |
+| pseudo-instructions | `asm_instr.c`, `pseudos[]` | each expands to fixed real instructions through `emit_named`, mostly the same ones RARS uses; except `li`, always `lui` + `addi` (two instructions, even for a small constant) as in the handout's assembler (RARS: one `addi rd, x0, imm` for a 12-bit constant), and `la`, `lui` + `addi` with the absolute address as in the course's reference implementation (RARS uses `auipc`) |
 | directives | `assembler.c`, `directives[]` | data (`.word`, `.float`, `.asciz`, ..., with RARS's `value : count`), `.space`, `.align`, `.equ`/`.set`, `.end`, sections; `.eqv` is handled before the line is split (`d_eqv`) |
 | encoding | `asm_instr.c`, `encode` | the decoder in reverse, driven by the format and the entry's fields |
 
@@ -251,12 +251,15 @@ Point at `core/isa_registry.h` (the struct) and one table in
   (`slot_writes`).
 * **What happens on `addi sp, sp, -16` at the start?** `sp` is 0, so it
   becomes `0xFFFFFFF0`, which is inside the stack segment.
-* **Why is `li` sometimes one instruction and sometimes two?** RARS
-  assembles a constant that fits in 12 bits as one `addi rd, x0, imm`, and
-  lab sheet 4's instruction counts assume it (`t1_counted_loop.s` retires
-  37). A larger constant needs `lui` + `addi`, and so does a label, as in
-  the handout. The size only depends on values pass 1 has settled (a label
-  or a constant not known yet always takes two), so both passes agree.
+* **Why is `li` always two instructions, even for `li a7, 10`?** The
+  handout's assembler always emits `lui` + `addi`, and the reference
+  implementation was built on the handout (its `la` is `lui` + `addi`
+  too). RARS uses one `addi rd, x0, imm` for a constant that fits in 12
+  bits, but the course's programs write small constants as `addi rd, zero,
+  N` anyway (lab sheet 4's `t1_counted_loop.s` does, and with its elided
+  ending written the same way it retires the sheet's 37). A fixed size also
+  means pass 1 never needs the value, so a label or a constant defined
+  later is no special case.
 * **How does the assembler handle a forward reference?** Pass 1 uses 0 for
   the unknown label but still knows the instruction's size; pass 2 encodes
   with the real address. A constant defined later can even be used in an

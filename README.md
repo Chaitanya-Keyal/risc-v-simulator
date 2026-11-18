@@ -227,12 +227,13 @@ assembler accept:
   MARS and RARS. Labels may have spaces before the colon (`main :`).
 * Layout as in the handout: one flat image in source order from address 0,
   code right after the data. An instruction only needs an even address, so
-  after odd-sized data one byte of padding comes first. `li` with a constant
-  that fits in 12 bits is one `addi` (as in RARS), otherwise (or with a
-  label) `lui` + `addi`. `la` (and `lla`) is `lui` + `addi` with the
-  absolute address, as the reference implementation assembles it (RARS uses
-  `auipc`). Execution starts at `main`, else `_start`, else the first
-  instruction in `.text`.
+  after odd-sized data one byte of padding comes first. `li` is always
+  `lui` + `addi`, two instructions, whatever the constant (or label), as
+  the handout's assembler does it (RARS uses one `addi` for a 12-bit
+  constant, so write `addi rd, zero, N` for that). `la` (and `lla`) is
+  `lui` + `addi` with the absolute address, as the reference implementation
+  assembles it (RARS uses `auipc`). Execution starts at `main`, else
+  `_start`, else the first instruction in `.text`.
 * Errors give the line and stop; out-of-range immediates are truncated with
   a warning on stderr, as the handout truncated them.
 
@@ -392,11 +393,11 @@ explained in `docs/notes/assignment.md`):
   `run_batch()`, so a stopped program's state depends on the model.
 * Registers start at 0 as in the handout, including `sp`; a stack segment at
   the top of the address space makes pushes from `sp = 0` work.
-* Layout and `.align n` (n bytes) follow the handout, `li` follows RARS (4
-  bytes for a 12-bit constant, else 8), `la` is `lui` + `addi` (an absolute
-  address) as in the reference; code starts at an even address (one
-  padding byte after odd-sized data), and without `main` execution starts at
-  `_start` or the first `.text` instruction.
+* Layout, `.align n` (n bytes) and `li` (always `lui` + `addi`, 8 bytes)
+  follow the handout, `la` is `lui` + `addi` (an absolute address) as in
+  the reference; code starts at an even address (one padding byte after
+  odd-sized data), and without `main` execution starts at `_start` or the
+  first `.text` instruction.
 * The assembler also takes RARS and GNU syntax; syscall numbers, input
   reading and float printing follow RARS; FP results follow the RISC-V spec
   even where RARS 1.6 does not.

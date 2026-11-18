@@ -8,15 +8,15 @@
 .text
 .globl main
 main:
-    li   s0, 4              # outer loop: 4 passes
-    li   s1, 0              # sum
+    addi s0, zero, 4        # outer loop: 4 passes
+    addi s1, zero, 0        # sum
 outer:
-    li   t0, 3              # inner loop: 3 iterations per pass
+    addi t0, zero, 3        # inner loop: 3 iterations per pass
 inner:
     add  s1, s1, t0
     addi t0, t0, -1
     bne  t0, zero, inner    # inner branch: T T N, four times over
     addi s0, s0, -1
     bne  s0, zero, outer    # outer branch: T T T N
-    li   a7, 10
+    addi a7, zero, 10
     ecall

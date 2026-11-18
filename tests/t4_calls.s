@@ -13,17 +13,17 @@ bonus:
 .text
 .globl main
 main:
-    li   a0, 14
+    addi a0, zero, 14
     jal  ra, sum            # sum(14) recurses down to sum(0)
     mv   s0, a0
     blt  s0, zero, fail     # never taken
-    li   a0, 1
+    addi a0, zero, 1
     jal  ra, pick           # pick(1): its branch is not taken
     add  s0, s0, a0
-    li   a0, 0
+    addi a0, zero, 0
     jal  ra, pick           # pick(0): taken
     add  s0, s0, a0
-    li   a0, 1
+    addi a0, zero, 1
     jal  ra, pick           # pick(1): not taken
     add  s0, s0, a0
     la   t1, bonus
@@ -32,12 +32,12 @@ main:
     blt  s0, zero, fail     # never taken
     j    finish
 fail:
-    li   s0, -1
+    addi s0, zero, -1
 finish:
     mv   a0, s0
-    li   a7, 1
+    addi a7, zero, 1
     ecall
-    li   a7, 10
+    addi a7, zero, 10
     ecall
 
 # sum(n) = n + (n-1) + ... + 0, recursively
@@ -55,15 +55,15 @@ sum:
     addi sp, sp, 8
     j    sum_end
 sum_base:
-    li   a0, 0
+    addi a0, zero, 0
 sum_end:
     ret
 
 # pick(x) = x ? 10 : 20
 pick:
     beq  a0, zero, pick_zero
-    li   a0, 10
+    addi a0, zero, 10
     ret
 pick_zero:
-    li   a0, 20
+    addi a0, zero, 20
     ret

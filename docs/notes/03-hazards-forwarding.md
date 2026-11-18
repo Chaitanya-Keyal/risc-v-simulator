@@ -208,7 +208,7 @@ in IF and ID while a bubble (`----------`) enters EX. The reason is in
 The `add` waits while the `addi` is in EX and MEM (cycles 8-9) and reads
 `t1` in cycle 10, while the `addi` writes it. The program takes 24 cycles
 with 10 stalls, 2 each for `la`'s `addi` (on its `lui`), the `add`, the
-`sw` (on `t2`), the `addi t4` (on the load) and the `ecall` (on `li a7`).
+`sw` (on `t2`), the `addi t4` (on the load) and the `ecall` (on `addi a7`).
 
 Lab sheet 2's "naive 3-latch stalling" also waits while the producer is in
 WB (the MEM/WB latch), so the same dependence costs 3 cycles there; the
@@ -391,33 +391,33 @@ units, as in labs 4 and 5), only the hazard unit changed (`./rvsim prog
 | program | instructions | stall: cycles (CPI) | forward: cycles (CPI) | stall: RAW stalls | forward: RAW + load-use stalls |
 |---|---|---|---|---|---|
 | `sample1_sum_loop.s` | 53 | 89 (1.68) | 59 (1.11) | 30 | 0 + 0 |
-| `raw_chain.s` | 34 | 90 (2.65) | 38 (1.12) | 52 | 0 + 0 |
-| `load_use.s` | 64 | 133 (2.08) | 86 (1.34) | 61 | 0 + 14 |
-| `fp_chain.s` | 25 | 62 (2.48) | 33 (1.32) | 31 | 0 + 2 |
-| `long_latency.s` | 42 | 82 (1.95) | 46 (1.10) | 36 | 0 + 0 |
-| `bubble_sort.s` | 526 | 914 (1.74) | 652 (1.24) | 316 | 0 + 54 |
-| `matmul_int.s` | 1186 | 2960 (2.50) | 1322 (1.11) | 1718 | 0 + 80 |
-| `matmul_float.s` | 551 | 1366 (2.48) | 627 (1.14) | 775 | 0 + 36 |
-| `sieve.s` | 1045 | 2185 (2.09) | 1229 (1.18) | 1062 | 0 + 106 |
-| `fibonacci.s` | 31172 | 66646 (2.14) | 41922 (1.34) | 29022 | 0 + 4298 |
+| `raw_chain.s` | 38 | 102 (2.68) | 42 (1.11) | 60 | 0 + 0 |
+| `load_use.s` | 69 | 147 (2.13) | 91 (1.32) | 70 | 0 + 14 |
+| `fp_chain.s` | 27 | 67 (2.48) | 35 (1.30) | 34 | 0 + 2 |
+| `long_latency.s` | 47 | 97 (2.06) | 51 (1.09) | 46 | 0 + 0 |
+| `bubble_sort.s` | 551 | 988 (1.79) | 677 (1.23) | 365 | 0 + 54 |
+| `matmul_int.s` | 1243 | 3131 (2.52) | 1379 (1.11) | 1832 | 0 + 80 |
+| `matmul_float.s` | 603 | 1522 (2.52) | 679 (1.13) | 879 | 0 + 36 |
+| `sieve.s` | 1056 | 2218 (2.10) | 1240 (1.17) | 1084 | 0 + 106 |
+| `fibonacci.s` | 33325 | 73105 (2.19) | 44075 (1.32) | 33328 | 0 + 4298 |
 
 With `--lab 3` added it is lab 3's pipeline, with no prediction: every
 taken branch and every `jal` costs 2 cycles. `sample1_sum_loop.s` then takes
-109 / 79 cycles, `matmul_int.s` 3064 / 1426.
+109 / 79 cycles, `matmul_int.s` 3235 / 1483.
 
 What it shows:
 
 * Forwarding removes every RAW stall, integer and FP alike: with 1-cycle
   units every result is in EX/MEM the cycle after it is computed.
-  `raw_chain.s` goes from CPI 2.65 to 1.12, `fp_chain.s` from 2.48 to 1.32.
+  `raw_chain.s` goes from CPI 2.68 to 1.11, `fp_chain.s` from 2.48 to 1.30.
 * Load-use stalls remain, one per dependent load (`fibonacci.s` restores
   `ra` and saved registers and uses them at once; `flw` then an FP use is
   the same thing).
 * With `--latency hp` the FP and M programs stay slow either way:
-  `fp_chain.s` 140 / 110 cycles, `long_latency.s` 327 / 300,
-  `matmul_int.s` 3344 / 1706 (`mul` takes 7 cycles). A 25-cycle divide
+  `fp_chain.s` 143 / 112 cycles, `long_latency.s` 333 / 302,
+  `matmul_int.s` 3515 / 1763 (`mul` takes 7 cycles). A 25-cycle divide
   cannot be forwarded around, only waited for, and structural and WAW
-  stalls appear (`long_latency.s`: 122 structural, 43 WAW with forwarding).
+  stalls appear (`long_latency.s`: 120 structural, 43 WAW with forwarding).
 
 ## Demo
 

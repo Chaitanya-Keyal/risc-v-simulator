@@ -9,7 +9,7 @@
 .text
 .globl main
 main:
-    li   t0, 8              # 8 iterations, counting down
+    addi t0, zero, 8        # 8 iterations, counting down
 loop:
     andi t2, t0, 1
     beq  t2, zero, even     # forward branch: T N T N T N T N
@@ -21,7 +21,7 @@ join:
     addi t0, t0, -1
     bne  t0, zero, loop     # loop branch: 7 x T, then N
     add  a0, s1, s2
-    li   a7, 1
+    addi a7, zero, 1
     ecall
-    li   a7, 10
+    addi a7, zero, 10
     ecall

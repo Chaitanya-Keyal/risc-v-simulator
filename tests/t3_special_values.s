@@ -151,5 +151,5 @@ main:
 
     fclass.s t4, fa3        # still a signalling NaN: bit 8 (0x100)
 
-    li     a7, 10
+    addi a7, zero, 10
     ecall

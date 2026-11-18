@@ -19,7 +19,7 @@ main:
     lw   t1, 0(t0)        # load ...
     add  t2, t1, t1       # ... used at once: load-use stall
     addi t3, t2, 1        # RAW on t2: forwarded from EX/MEM
-    li   t4, 3
+    addi t4, zero, 3
 loop:
     addi t4, t4, -1
     bnez t4, loop         # control hazard: mispredicted on entry and exit
@@ -27,5 +27,5 @@ loop:
     fcvt.s.w ft1, t3
     fdiv.s ft2, ft0, ft1  # needs both conversions; div unit (25 with hp)
     fadd.s ft3, ft2, ft2  # RAW on the divide: forwarded, or waits with hp
-    li   a7, 10
+    addi a7, zero, 10
     ecall                 # waits until the older units are empty (hp)

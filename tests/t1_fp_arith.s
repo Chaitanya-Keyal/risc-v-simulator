@@ -63,5 +63,5 @@ main:
     fmv.w.x  ft4, a1            # and 2.5 back into an f register
     fadd.s   fs11, fs10, fs8    # -1.75 + 1.75 = +0
 
-    li       a7, 10
+    addi a7, zero, 10
     ecall

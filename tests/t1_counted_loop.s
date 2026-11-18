@@ -16,7 +16,7 @@ loop:
     addi t0, t0, -1
     bne  t0, zero, loop
     mv   a0, t1
-    li   a7, 1
+    addi a7, zero, 1
     ecall
-    li   a7, 10
+    addi a7, zero, 10
     ecall

@@ -16,11 +16,11 @@
 # @args --latency hp
 .text
 main:
-    li   t0, 9
+    addi t0, zero, 9
     fcvt.s.w ft0, t0
     fsqrt.s ft1, ft0      # div unit, 25 cycles with --latency hp
     li   t1, 0x80000000   # not mapped
     lw   t2, 0(t1)        # MEM_FAULT
     addi t3, zero, 1      # younger: squashed
-    li   a7, 10
+    addi a7, zero, 10
     ecall

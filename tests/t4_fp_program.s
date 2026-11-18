@@ -36,13 +36,13 @@ poly:
 .globl main
 main:
     la   s0, newton_consts
-    li   t3, 1000
+    addi t3, zero, 1000
     fcvt.s.w fs11, t3       # 1000.0, the output scale
 
 # ---- kernel 1: dot product, two elements per trip -----------------------
     la   t0, vec_a
     la   t1, vec_b
-    li   t2, 7              # 14 elements, 2 per trip
+    addi t2, zero, 7        # 14 elements, 2 per trip
     fmv.w.x fs0, zero       # sum = 0.0
 dot:
     addi t2, t2, -1         # count first: bnez finds it long finished
@@ -56,7 +56,7 @@ dot:
     addi t1, t1, 8
     bnez t2, dot
 
-    li   a7, 1              # print int
+    addi a7, zero, 1        # print int
     fmul.s ft6, fs0, fs11
     fcvt.w.s a0, ft6        # 120000
     ecall
@@ -82,7 +82,7 @@ dot:
     fdiv.s  ft7, ft7, ft8
     fsub.s  fs1, fs1, ft7           # x = 1.4142135
 
-    li   a7, 1
+    addi a7, zero, 1
     fmul.s ft6, fs1, fs11
     fcvt.w.s a0, ft6        # 1414.2135 -> 1414 (NX)
     ecall
@@ -97,11 +97,11 @@ horner:
     fmadd.s fs4, fs4, fs2, ft8      # p = p*x + c
     bne  s1, t5, horner
 
-    li   a7, 1
+    addi a7, zero, 1
     fmul.s ft6, fs4, fs11
     fcvt.w.s a0, ft6        # 1000
     ecall
 
     frflags s2              # the accrued flags: NX
-    li   a7, 10
+    addi a7, zero, 10
     ecall
