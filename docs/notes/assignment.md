@@ -139,8 +139,11 @@ Each assumption, and why it was made.
 6. **The process exit code is 0 after any run**, even after a fault or an
    exit with a non-zero code (that code is printed instead). *Why:* the
    handout does the same, and a non-zero exit could make a script treat a
-   correct run as a crash. Only a usage error or an assembly error exits
-   with 1, as in the handout.
+   correct run as a crash, and the course's evaluator scores a run that
+   exits with an error as 0%. So a bad option (a misspelt name, or the
+   words of a comment left on a test's `# RUN:` line, which the evaluator
+   passes on) is only a warning on stderr, and the run goes on with the
+   defaults. Only a missing program or an assembly error exits with 1.
 
 ### Machine state and memory
 

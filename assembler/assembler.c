@@ -145,7 +145,7 @@ static int define_label(Assembler* as, const char* name) {
         int st = asm_bind_labels(as);
         if (st != ASM_OK) return st;
     }
-    Symbol* s;
+    Symbol* s = NULL;
     int st = symbol_to_define(as, name, false, &s);
     if (st == ASM_OK) as->pending[as->npending++] = (int)(s - as->symbols);
     return st;
@@ -155,7 +155,7 @@ static int define_label(Assembler* as, const char* name) {
  * lines before the definition used the value it gives now. */
 static int define_constant(Assembler* as, const char* name,
                            const ExprValue* v) {
-    Symbol* s;
+    Symbol* s = NULL;
     int st = symbol_to_define(as, name, true, &s);
     if (st != ASM_OK) return st;
     if (as->pass == 2 && v->unresolved) {

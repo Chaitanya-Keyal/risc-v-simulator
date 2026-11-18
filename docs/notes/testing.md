@@ -149,8 +149,9 @@ programs, rebuilt from the sheet, must keep the `2bit` predictor under
 since the reference implementation's goldens are the timing authority and
 give different figures (05-floating-point.md). It also checks the CPI in
 both models (cycles / instructions, also after a fault), any number of
-`--dump-mem` ranges, that an unknown `--hazard` or `--predictor` name is a
-usage error, and (`check_max_cycles`) that `--max-cycles 242` stops
+`--dump-mem` ranges, that a bad option (a misspelt `--hazard` or
+`--predictor` name, the words of a comment on a `# RUN:` line) is only a
+warning on stderr and the run goes on, and (`check_max_cycles`) that `--max-cycles 242` stops
 `tests/cli/endless_loop.s` after exactly 242 clock cycles in either model,
 with `status = RUNNING` and the reference's `-> stopped: reached max cycle
 limit (242)` line. That program is not in `tests/programs/`: the models stop

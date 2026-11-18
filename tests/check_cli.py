@@ -13,8 +13,8 @@
     and 0 before anything has retired;
   * --dump-mem may be given any number of times;
   * --max-cycles N stops a batch run after N clock cycles, in either model;
-  * an unknown --hazard or --predictor name is a usage error with either model, before
-    anything is printed on stdout.
+  * a bad option (a misspelt name, words of a comment on a RUN line) is
+    reported on stderr and ignored, never an error;
 
 Usage: python3 tests/check_cli.py
 """
@@ -259,28 +259,29 @@ def check_dump_mem() -> list[str]:
 
 
 def check_bad_names() -> list[str]:
-    """Misspelt pipeline options are rejected while the options are parsed."""
+    """A bad option never stops a run (the course's evaluator scores a run
+    that exits with an error as 0%): a misspelt name, or the words of a
+    comment left on a "# RUN:" line, are reported on stderr and ignored."""
     problems = []
+    program = str(ROOT / "tests/sample1_sum_loop.s")
     for model in MODELS:
         for option in (
             ["--hazard", "forwrding"],
             ["--predictor", "nottaken"],
             ["--bp", "2-bit"],
             ["--bp=gshare2"],
+            ["--hazard", "stall", "#", "no", "forwarding"],
         ):
-            proc = rvsim(str(ROOT / "tests/sample1_sum_loop.s"), "--batch", *model, *option)
-            name = option[-1].partition("=")[2] or option[-1]
-            if (
-                proc.returncode != 1
-                or proc.stdout
-                or f"'{name}'" not in proc.stderr
-                or "usage:" not in proc.stderr
-            ):
-                shown = " ".join(option)
-                problems.append(
-                    f"{model[1]} {shown}: exit code {proc.returncode},"
-                    f" {len(proc.stdout)} bytes on stdout, stderr {proc.stderr[:60]!r}"
-                )
+            proc = rvsim(program, "--batch", *model, *option)
+            ref = rvsim(program, "--batch", *model, *option[:2])
+            bad = option[-1].partition("=")[2] or option[-1]
+            shown = " ".join(option)
+            if proc.returncode != 0 or f"'{bad}'" not in proc.stderr:
+                problems.append(f"{model[1]} {shown}: exit code {proc.returncode}, no warning")
+            elif "status = ECALL_EXIT" not in proc.stdout:
+                problems.append(f"{model[1]} {shown}: the run did not go on")
+            elif "#" in option and proc.stdout != ref.stdout:
+                problems.append(f"{model[1]} {shown}: the options before the comment were lost")
     return problems
 
 

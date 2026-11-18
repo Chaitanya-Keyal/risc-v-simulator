@@ -774,7 +774,7 @@ static int csr_insn(Assembler* as, const char* real, uint32_t rd, int32_t csr,
 static int p_csrr(Assembler* as, char** op, int n) {
     TRY(expect_count(as, n, 2, "csrr rd, csr"));
     uint32_t rd;
-    int32_t csr;
+    int32_t csr = 0;
     TRY(asm_parse_register(as, op[0], REG_INT, &rd));
     TRY(csr_operand(as, op[1], &csr));
     return csr_insn(as, "csrrs", rd, csr, 0);
@@ -786,7 +786,7 @@ static int p_csrr(Assembler* as, char** op, int n) {
 static int csr_write_form(Assembler* as, char** op, int n, const char* real,
                           bool immediate) {
     TRY(expect_count(as, n, 2, immediate ? "csr, uimm" : "csr, rs"));
-    int32_t csr;
+    int32_t csr = 0;
     uint32_t src;
     bool rars_order = !immediate && asm_is_register(op[0], REG_INT) &&
                       !asm_is_register(op[1], REG_INT);

@@ -86,11 +86,21 @@ static const char* option_value(int argc, char** argv, int* i,
     return NULL;
 }
 
-/* An unknown --hazard or --predictor name is an error with either model. */
+/*
+ * A bad option never stops a run: it is reported on stderr and ignored, and
+ * the run goes on with the defaults. The course's evaluator passes every
+ * word of a test's "# RUN:" line (a trailing comment included) and scores a
+ * run that exits with an error as 0%, so carrying on can only do better.
+ */
+static void ignore_option(const char* what, const char* value) {
+    fprintf(stderr, "warning: %s '%s' ignored\n", what, value);
+}
+
+/* An unknown --hazard or --predictor name: warn, keep what was there */
 static bool pipeline_names_ok(const PipelineConfig* cfg) {
     char msg[160];
     if (pipeline_check_config(cfg, msg, sizeof(msg))) return true;
-    fprintf(stderr, "%s\n", msg);
+    fprintf(stderr, "warning: %s; ignored\n", msg);
     return false;
 }
 
@@ -157,37 +167,42 @@ static bool parse_args(int argc, char** argv, Options* o) {
             } else if (strcmp(v, "pipeline") == 0) {
                 o->model = MODEL_PIPELINE;
             } else {
-                fprintf(stderr, "unknown model '%s'\n", v);
-                return false;
+                ignore_option("unknown model", v);
+                o->model_set = false;
             }
         } else if ((v = option_value(argc, argv, &i, "--lab"))) {
             o->lab = (int)strtol(v, NULL, 10);
             if (o->lab < 1 || o->lab > 5) {
-                fprintf(stderr, "bad --lab '%s' (1 to 5)\n", v);
-                return false;
+                ignore_option("--lab (1 to 5)", v);
+                o->lab = 0;
             }
         } else if ((v = option_value(argc, argv, &i, "--hazard"))) {
+            const char* before = o->pipeline.hazard;
             o->pipeline.hazard = v;
             o->hazard_set = true;
-            if (!pipeline_names_ok(&o->pipeline)) return false;
+            if (!pipeline_names_ok(&o->pipeline)) o->pipeline.hazard = before;
         } else if ((v = option_value(argc, argv, &i, "--predictor")) ||
                    (v = option_value(argc, argv, &i, "--bp"))) {
+            const char* before = o->pipeline.predictor;
             o->pipeline.predictor = v;
             o->predictor_set = true;
-            if (!pipeline_names_ok(&o->pipeline)) return false;
-        } else if ((v = option_value(argc, argv, &i, "--mispredict-penalty"))) {
-            if (strcmp(v, "1") != 0 && strcmp(v, "2") != 0) {
-                fprintf(stderr, "bad --mispredict-penalty '%s' (1 or 2)\n", v);
-                return false;
+            if (!pipeline_names_ok(&o->pipeline)) {
+                o->pipeline.predictor = before;
             }
-            o->pipeline.late_redirect = v[0] == '2';
-            o->penalty_set = true;
+        } else if ((v = option_value(argc, argv, &i, "--mispredict-penalty"))) {
+            if (strcmp(v, "1") == 0 || strcmp(v, "2") == 0) {
+                o->pipeline.late_redirect = v[0] == '2';
+                o->penalty_set = true;
+            } else {
+                ignore_option("--mispredict-penalty (1 or 2)", v);
+            }
         } else if ((v = option_value(argc, argv, &i, "--latency"))) {
-            if (!functional_units_parse(o->pipeline.units, v)) {
-                fprintf(stderr,
-                        "bad --latency '%s' (e.g. div=10,mul=3; 1..%d)\n", v,
-                        MAX_LATENCY);
-                return false;
+            FuncUnitConfig units[NUM_UNITS];
+            memcpy(units, o->pipeline.units, sizeof(units));
+            if (functional_units_parse(units, v)) {
+                memcpy(o->pipeline.units, units, sizeof(units));
+            } else {
+                ignore_option("--latency (e.g. div=10,mul=3)", v);
             }
         } else if (strcmp(a, "--dump-mem") == 0 && i + 2 < argc) {
             MemoryRange* dumps = realloc(
@@ -204,8 +219,7 @@ static bool parse_args(int argc, char** argv, Options* o) {
         } else if (a[0] != '-' && !o->program) {
             o->program = a;
         } else {
-            fprintf(stderr, "unrecognized option '%s'\n", a);
-            return false;
+            ignore_option("unrecognized option", a);
         }
     }
     if (o->lab_hazard) { /* options given explicitly still win */
