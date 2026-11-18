@@ -113,7 +113,8 @@ format-check:
 # The submission, as the course asks for it: FA_<ID1>_<ID2>.zip holding one
 # folder FA_<ID1>_<ID2>/ with this Makefile at its top. It is built from the
 # last commit (git archive HEAD, so nothing uncommitted and no build output
-# goes in), without the course's evaluator package, and then checked with
+# goes in), without the course's evaluator package and its handout copies
+# (the slides are 14 MB), and then checked with
 # that evaluator, exactly as the final evaluation will run it:
 #   make submission ID1=2023A7PS0001H ID2=2023A7PS0002H
 SUBMISSION = FA_$(ID1)_$(ID2)
@@ -124,7 +125,7 @@ submission:
 	fi
 	rm -f $(SUBMISSION).zip
 	git archive --format=zip --prefix=$(SUBMISSION)/ -o $(SUBMISSION).zip \
-	    HEAD -- . ':(exclude)tests/evaluator'
+	    HEAD -- . ':(exclude)tests/evaluator' ':(exclude)docs/handout'
 	cd tests/evaluator && python3 evaluate.py ../../$(SUBMISSION).zip \
 	    sample.s sample.txt --verbose
 	@echo "$(SUBMISSION).zip is ready to submit"

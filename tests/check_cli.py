@@ -298,6 +298,15 @@ def check_max_cycles() -> list[str]:
     return problems
 
 
+def check_print_ecall_no_stall() -> list[str]:
+    """A read of a0 right after a print ecall does not stall (only an ecall
+    that returns a value in a0 or fa0 makes its readers wait)."""
+    out = rvsim(str(ROOT / "tests/cli/print_then_use.s"), "--batch").stdout
+    if not re.search(r"^stalls += 0$", out, re.M) or "x10/a0  =0x00000006" not in out:
+        return ["a print ecall stalls the next reader of a0, or a0 is wrong"]
+    return []
+
+
 CHECKS = [
     check_lab_sheet,
     check_lab_sheet_4,
@@ -306,6 +315,7 @@ CHECKS = [
     check_dump_mem,
     check_bad_names,
     check_max_cycles,
+    check_print_ecall_no_stall,
 ]
 
 

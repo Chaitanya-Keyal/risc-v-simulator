@@ -291,8 +291,12 @@ Each assumption, and why it was made.
     forwards, and can stall), and its handler runs in WB with those
     values, as in the reference. `ecall` and `ebreak` start only when
     nothing older is still in a functional unit, and younger instructions
-    keep moving behind them; an instruction that reads `a0` or `fa0`, which
-    an `ecall` may write, waits for it.
+    keep moving behind them. An instruction that reads `a0` or `fa0` waits
+    for an older `ecall` that writes it (read int, read float, sbrk, read
+    char, read, write: the service is the `a7` the `ecall` read); a print
+    or exit `ecall` writes nothing, so nothing waits for it. The sample
+    tests never read `a0` right after an `ecall`, so this is the one timing
+    rule they do not confirm; it is the natural one.
 33. **Statistics count committed instructions only.** Stalls, redirects,
     branches, jumps and forwards are added when an instruction commits, so
     instructions fetched behind the exit `ecall` count nothing and `cycles

@@ -66,13 +66,38 @@ static bool reads_ecall_result(const PipeSlot* id) {
     return false;
 }
 
-/* An older ecall that has not reached WB (its handler runs there) */
+/* Does the ecall in `s` write a0 or fa0? Its service is the a7 it read in
+ * ID (forwarded in EX): read int, read float, sbrk, read char, read and
+ * write return a value; the print services and exit do not. Under lab
+ * sheets 2 and 3's rules an ecall reads nothing early, so it may. */
+static bool ecall_writes_result(const Pipeline* p, const PipeSlot* s) {
+    if (p->lab_sheets_2_3) return true;
+    switch (s->x.src1) {
+        case 5:  /* read int */
+        case 6:  /* read float */
+        case 9:  /* sbrk */
+        case 12: /* read char */
+        case 63: /* read */
+        case 64: /* write */
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* An older ecall that has not reached WB (its handler runs there) and
+ * writes a0 or fa0 there */
 static bool ecall_pending(const Pipeline* p) {
-    if (is_ecall_slot(&p->next.ex_mem) || is_ecall_slot(&p->next.mem_wb)) {
-        return true;
+    const PipeSlot* latches[] = {&p->next.ex_mem, &p->next.mem_wb};
+    for (int i = 0; i < 2; i++) {
+        if (is_ecall_slot(latches[i]) && ecall_writes_result(p, latches[i])) {
+            return true;
+        }
     }
     for (int i = 0; i < p->nfu; i++) {
-        if (is_ecall_slot(&p->fu[i])) return true;
+        if (is_ecall_slot(&p->fu[i]) && ecall_writes_result(p, &p->fu[i])) {
+            return true;
+        }
     }
     return false;
 }

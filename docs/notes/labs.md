@@ -610,5 +610,6 @@ one.
 * **An `ecall`'s result.** The sheets' `ecall` writes no register as far as
   the hazard unit knows (`reg_write = 0`), so an instruction reading `a0`
   right after a read-int `ecall` would read the old value there. Here it
-  waits for the `ecall` to commit. The sheets' programs never do this, so
+  waits for an `ecall` that writes `a0` or `fa0` (the read services, sbrk)
+  to commit; a print `ecall` makes nothing wait. The sheets' programs never do this, so
   the figures are unaffected.
