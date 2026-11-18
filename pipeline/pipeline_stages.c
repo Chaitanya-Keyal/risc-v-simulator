@@ -95,16 +95,6 @@ static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
     PipeSlot* s = &p->cur.mem_wb;
     set_view(p, ST_WB, s, NULL);
     if (!s->valid) return;
-    if (s->stale) { /* it would commit (or fault) */
-        p->hazard_seen = true;
-        if (p->stop_on_stale) {
-            /* a trial run (see main.c): the result is wrong from here on,
-             * and everything that committed so far was right, so the
-             * input read so far is what the correct run reads too */
-            cpu->status = CPU_HALTED;
-            return;
-        }
-    }
 
     if (s->fault.status != CPU_RUNNING) {
         /* The fault becomes architectural only now that the instruction is
@@ -137,7 +127,12 @@ static void stage_wb(Pipeline* p, CPUState* cpu, Memory* mem) {
         } else {
             exec_commit_serializing(cpu, mem, s->h, &s->d);
         }
-        if (cpu->status != CPU_RUNNING) return; /* exit, ebreak or fault */
+        if (cpu->status != CPU_RUNNING) { /* exit, ebreak or fault */
+            /* the instructions behind it never run, but may have been
+             * through EX already: take back what they did to fcsr */
+            rollback_fcsr(p, cpu, s->seq);
+            return;
+        }
         if (cpu->next_pc != s->predicted_next) {
             p->redirect = true;
             p->redirect_pc = cpu->next_pc;
@@ -230,37 +225,6 @@ static uint64_t older_in_flight(const Pipeline* p, uint64_t seq) {
     return n;
 }
 
-/* With no hazard unit, does `e` compute with a stale operand: a value other
- * than the one a forwarding unit would have given it, or a0/fa0 that an
- * older ecall still in MEM may write? Then its result may differ from the
- * single-cycle model's. (A stale read of a value that has not changed, as
- * in "auipc s0, 0; addi s0, s0, 256" at address 0, does no harm.) */
-static bool reads_stale_operand(const Pipeline* p, const PipeSlot* e,
-                                const RegClass cls[3], const uint32_t reg[3]) {
-    const uint32_t value[3] = {e->x.src1, e->x.src2, e->x.src3};
-    bool ecall_in_mem =
-        slot_is_ecall(&p->cur.ex_mem) && p->cur.ex_mem.seq < e->seq;
-    for (int i = 0; i < 3; i++) {
-        for (int k = 0; k < p->nfu; k++) { /* not computed yet */
-            if (slot_writes(&p->fu[k], cls[i], reg[i])) return true;
-        }
-        switch (hazard_forwarding.forward(p, e, cls[i], reg[i])) {
-            case FWD_EX_MEM:
-                /* MEM has run this cycle: next.mem_wb holds that
-                 * instruction with its final value (a load's included) */
-                if (p->next.mem_wb.x.result != value[i]) return true;
-                break;
-            case FWD_MEM_WB:
-                if (p->cur.mem_wb.x.result != value[i]) return true;
-                break;
-            case FWD_NONE:
-                break;
-        }
-        if (ecall_in_mem && cls[i] != REG_NONE && reg[i] == 10) return true;
-    }
-    return false;
-}
-
 static void stage_ex(Pipeline* p, CPUState* cpu) {
     PipeSlot* s = &p->cur.id_ex;
     set_view(p, ST_EX, s, NULL);
@@ -270,9 +234,6 @@ static void stage_ex(Pipeline* p, CPUState* cpu) {
             RegClass cls[3];
             uint32_t reg[3];
             slot_sources(p, &e, cls, reg);
-            if (p->hazard == &hazard_none) {
-                e.stale = reads_stale_operand(p, &e, cls, reg);
-            }
             e.x.src1 = forward(p, &e, cls[0], reg[0], e.x.src1);
             e.x.src2 = forward(p, &e, cls[1], reg[1], e.x.src2);
             e.x.src3 = forward(p, &e, cls[2], reg[2], e.x.src3);

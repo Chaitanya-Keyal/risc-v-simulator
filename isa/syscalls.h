@@ -19,13 +19,4 @@
  * Anything else prints a warning on stderr and is ignored. */
 void syscall_ecall(CPUState* cpu, Memory* mem, DecodedInstr* instr);
 
-/* A run whose result may be thrown away (plain --batch, see main.c) can
- * have its input given to a second run: syscalls_record_input() keeps every
- * character the program reads from now on, and syscalls_replay_input()
- * makes the next reads return those characters again before reading on
- * from stdin. Nothing is read ahead, so a program that reads no input never
- * touches stdin. */
-void syscalls_record_input(void);
-void syscalls_replay_input(void);
-
 #endif /* SYSCALLS_H */

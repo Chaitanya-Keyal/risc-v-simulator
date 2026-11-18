@@ -1,5 +1,6 @@
 #include "pipeline_state.h"
 
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,7 +15,6 @@ void pipeline_default_config(PipelineConfig* cfg) {
     cfg->late_redirect = true;
     cfg->lab_sheets_2_3 = false;
     cfg->stats_style = STATS_FULL;
-    cfg->stats_details = false;
     functional_units_default(cfg->units);
 }
 
@@ -52,7 +52,6 @@ Pipeline* pipeline_create(const PipelineConfig* cfg, uint32_t entry_pc,
     p->late_redirect = cfg->late_redirect;
     p->lab_sheets_2_3 = cfg->lab_sheets_2_3;
     p->stats_style = cfg->stats_style;
-    p->stats_details = cfg->stats_details;
     memcpy(p->units, cfg->units, sizeof(p->units));
     p->fetch_pc = entry_pc;
     p->next_seq = 1; /* seq 0 means "no instruction" in stage views */
@@ -136,52 +135,70 @@ void pipeline_print_state(const Pipeline* p, FILE* out) {
     }
 }
 
-/* Lab sheet 4's trace line, "[cycle 7] IF 0x00000018 | ID 0x00000014 |
- * ... | WB 0x00000008" with ---------- for a bubble, then what the stages
- * noted (stalls, squashes) and the instructions inside EX units. */
-void pipeline_print_trace_line(const Pipeline* p, FILE* out) {
-    fprintf(out, "[cycle %llu]", (unsigned long long)p->cycle);
-    for (int s = 0; s < NUM_STAGES; s++) {
-        const StageView* v = &p->view[s];
-        fprintf(out, "%s %s ", s == 0 ? "" : " |", stage_names[s]);
-        if (v->valid) {
-            fprintf(out, "0x%08x", v->pc);
+/* What each stage holds in the coming cycle, from the latches (the
+ * reference ui/ prints this before each step, as its trace) */
+int pipeline_stage_views(const Pipeline* p, PipelineStageView* v, int max) {
+    const PipeSlot* ex = &p->cur.id_ex;
+    if (!ex->valid && p->nfu > 0) ex = &p->fu[0]; /* in a multi-cycle unit */
+    const PipeSlot* slots[NUM_STAGES] = {NULL, &p->cur.if_id, ex,
+                                         &p->cur.ex_mem, &p->cur.mem_wb};
+    int n = 0;
+    for (int s = 0; s < NUM_STAGES && n < max; s++, n++) {
+        if (s == ST_IF) {
+            v[n] = (PipelineStageView){stage_names[s], p->fetch_pc,
+                                       p->fetch_blocked};
         } else {
-            fprintf(out, "----------");
+            v[n] = (PipelineStageView){stage_names[s], slots[s]->pc,
+                                       !slots[s]->valid};
         }
     }
-    const char* sep = "   ";
-    for (int s = 0; s < NUM_STAGES; s++) {
-        if (p->view[s].note[0]) {
-            fprintf(out, "%s%s %s", sep, stage_names[s], p->view[s].note);
-            sep = ", ";
-        }
-    }
-    for (int i = 0; i < p->nfu; i++) {
-        fprintf(out, "%s%s", i == 0 ? "   units: " : ", ",
-                p->fu[i].h->mnemonic);
-    }
-    fputc('\n', out);
+    return n;
+}
+
+/* A growing piece of text in a fixed buffer (always NUL terminated) */
+typedef struct {
+    char* buf;
+    size_t size, len;
+} Text;
+
+static void text_add(Text* t, const char* fmt, ...) {
+    if (t->len + 1 >= t->size) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(t->buf + t->len, t->size - t->len, fmt, ap);
+    va_end(ap);
+    if (n > 0)
+        t->len =
+            t->len + (size_t)n < t->size ? t->len + (size_t)n : t->size - 1;
 }
 
 /* One "name            = value" line of the statistics block */
-static void stat_line(FILE* out, const char* name, const char* value) {
-    fprintf(out, "%-16s= %s\n", name, value);
+static void stat_line(Text* t, const char* name, const char* value) {
+    text_add(t, "%-16s= %s\n", name, value);
 }
 
-static void stat_count(FILE* out, const char* name, uint64_t n) {
-    char value[24];
-    snprintf(value, sizeof(value), "%llu", (unsigned long long)n);
-    stat_line(out, name, value);
+static void stat_count(Text* t, const char* name, uint64_t n) {
+    text_add(t, "%-16s= %llu\n", name, (unsigned long long)n);
+}
+
+static uint64_t total_stalls(const PipelineStats* s) {
+    uint64_t stalls = 0;
+    for (int k = STALL_RAW; k < NUM_STALL_KINDS; k++) stalls += s->stalls[k];
+    return stalls;
+}
+
+static double cpi_of(const CPUState* cpu) {
+    return cpu->instret ? (double)cpu->cycle_count / cpu->instret : 0;
 }
 
 /* The block the reference implementation prints at the end of a pipeline
- * run, in the form of the lab it belongs to (p->stats_style; the sample
- * tests' goldens), then with --stats the details behind it and lab sheet
- * 3's one-line summary. */
-void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out) {
+ * run, in the form of the lab it belongs to (p->stats_style): exactly its
+ * lines, which the course's evaluator reads. */
+void pipeline_format_stats(const Pipeline* p, const CPUState* cpu, char* buf,
+                           size_t size) {
     const PipelineStats* s = &p->stats;
-    const unsigned penalty = p->late_redirect ? 2 : 1;
+    Text t = {buf, size, 0};
+    if (size > 0) buf[0] = '\0';
     char text[160];
 
     if (p->stats_style == STATS_LAB2) {
@@ -194,61 +211,58 @@ void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out) {
                  "5-stage, hazard unit '%s', predictor '%s'", p->hazard->name,
                  p->predictor->name);
     }
-    stat_line(out, "pipeline", text);
-    stat_count(out, "retired", cpu->instret);
-    double cpi = cpu->instret ? (double)cpu->cycle_count / cpu->instret : 0;
-    snprintf(text, sizeof(text), "%.3f", cpi);
-    stat_line(out, "CPI", text);
-    uint64_t stalls = 0;
-    for (int k = STALL_RAW; k < NUM_STALL_KINDS; k++) stalls += s->stalls[k];
+    stat_line(&t, "pipeline", text);
+    stat_count(&t, "retired", cpu->instret);
+    snprintf(text, sizeof(text), "%.3f", cpi_of(cpu));
+    stat_line(&t, "CPI", text);
     if (p->stats_style != STATS_LAB2) {
-        stat_count(out, "stalls", stalls);
-        stat_count(out, "forwards", s->fwd_ex + s->fwd_mem);
+        stat_count(&t, "stalls", total_stalls(s));
+        stat_count(&t, "forwards", s->fwd_ex + s->fwd_mem);
     }
     if (p->stats_style == STATS_FULL) {
-        stat_count(out, "branches", s->branches);
-        stat_count(out, "mispredicts", s->branch_mispredicts);
+        stat_count(&t, "branches", s->branches);
+        stat_count(&t, "mispredicts", s->branch_mispredicts);
         double accuracy =
             s->branches
                 ? 100.0 * (double)(s->branches - s->branch_mispredicts) /
                       (double)s->branches
                 : 100.0;
         snprintf(text, sizeof(text), "%.1f%%", accuracy);
-        stat_line(out, "accuracy", text);
-        stat_count(out, "jal", s->jal);
-        stat_count(out, "jalr", s->jalr);
+        stat_line(&t, "accuracy", text);
+        stat_count(&t, "jal", s->jal);
+        stat_count(&t, "jalr", s->jalr);
     }
-    stat_count(out, "redirects", s->redirects);
-    stat_count(out, "squashed", s->squashed);
-    if (!p->stats_details) return;
+    stat_count(&t, "redirects", s->redirects);
+    stat_count(&t, "squashed", s->squashed);
+}
 
-    /* the details: where the cycles went */
-    snprintf(text, sizeof(text), "%llu = retired + 4 + %u x redirects + stalls",
-             (unsigned long long)cpu->cycle_count, penalty);
-    stat_line(out, "cycles", text);
-    text[0] = '\0';
+/* --stats: where the cycles went, then lab sheet 3's one-line summary. No
+ * line has the evaluator's "name = number" form, so these lines cannot be
+ * mistaken for the block's. */
+void pipeline_print_details(const Pipeline* p, const CPUState* cpu, FILE* out) {
+    const PipelineStats* s = &p->stats;
+    const unsigned penalty = p->late_redirect ? 2 : 1;
+    uint64_t stalls = total_stalls(s);
+    fprintf(out, "%-16s= %llu = retired + 4 + %u x redirects + stalls\n",
+            "cycles", (unsigned long long)cpu->cycle_count, penalty);
+    fprintf(out, "%-16s=", "stall kinds");
     for (int k = STALL_RAW; k < NUM_STALL_KINDS; k++) {
-        size_t len = strlen(text);
-        snprintf(text + len, sizeof(text) - len, "%s%s %llu",
-                 k == STALL_RAW ? "" : ", ", stall_kind_name((StallKind)k),
-                 (unsigned long long)s->stalls[k]);
+        fprintf(out, "%s %s %llu", k == STALL_RAW ? "" : ",",
+                stall_kind_name((StallKind)k),
+                (unsigned long long)s->stalls[k]);
     }
-    stat_line(out, "stall kinds", text);
-    snprintf(text, sizeof(text), "EX/MEM %llu, MEM/WB %llu",
-             (unsigned long long)s->fwd_ex, (unsigned long long)s->fwd_mem);
-    stat_line(out, "forwarded from", text);
+    fprintf(out, "\n%-16s= EX/MEM %llu, MEM/WB %llu\n", "forwarded from",
+            (unsigned long long)s->fwd_ex, (unsigned long long)s->fwd_mem);
     if (p->stats_style != STATS_FULL) {
-        snprintf(text, sizeof(text), "%s", p->predictor->name);
-        stat_line(out, "predictor", text);
+        fprintf(out, "%-16s= '%s'\n", "predictor", p->predictor->name);
     }
-    text[0] = '\0';
+    fprintf(out, "%-16s=", "EX units");
     for (int u = 0; u < NUM_UNITS; u++) {
-        size_t len = strlen(text);
-        snprintf(text + len, sizeof(text) - len, "%s%s %u%s",
-                 u == 0 ? "" : ", ", p->units[u].name, p->units[u].latency,
-                 p->units[u].pipelined ? "" : " (not pipelined)");
+        fprintf(out, "%s %s %u%s", u == 0 ? "" : ",", p->units[u].name,
+                p->units[u].latency,
+                p->units[u].pipelined ? "" : " (not pipelined)");
     }
-    stat_line(out, "EX units", text);
+    fprintf(out, "\n");
 
     /* Lab sheet 3's summary line: mode is the hazard unit ("stall" for
      * --pipeline, "forward" for --pipeline-forward), and flushes counts
@@ -259,7 +273,14 @@ void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out) {
             "flushes=%llu CPI=%.3f fwd_ex=%llu fwd_mem=%llu load_use=%llu\n",
             p->hazard->name, (unsigned long long)cpu->cycle_count,
             (unsigned long long)cpu->instret, (unsigned long long)stalls,
-            (unsigned long long)(penalty * s->redirects), cpi,
+            (unsigned long long)(penalty * s->redirects), cpi_of(cpu),
             (unsigned long long)s->fwd_ex, (unsigned long long)s->fwd_mem,
             (unsigned long long)s->stalls[STALL_LOAD_USE]);
+}
+
+void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out) {
+    char block[1024];
+    pipeline_format_stats(p, cpu, block, sizeof(block));
+    fputs(block, out);
+    pipeline_print_details(p, cpu, out);
 }

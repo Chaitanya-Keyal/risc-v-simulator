@@ -9,6 +9,7 @@
 #include "cpu_state.h"
 #include "memory.h"
 #include "pipeline_state.h"
+#include "sim_engine.h"
 
 typedef enum { MODEL_SINGLE_CYCLE, MODEL_PIPELINE } SimModel;
 
@@ -17,10 +18,15 @@ typedef struct {
     CPUState* cpu;
     Memory* mem;
     Pipeline* pipeline; /* MODEL_PIPELINE only */
+    char name[96];      /* the engine's name (machine_engine) */
 } Machine;
 
 /* Simulates one clock cycle (one whole instruction for the single-cycle
  * model). Returns the CPU status afterwards. */
 CPUStatus machine_step(Machine* m);
+
+/* The SimEngine (core/sim_engine.h) through which the reference ui/ runs
+ * this machine. `m` must outlive `e`. */
+void machine_engine(Machine* m, SimEngine* e);
 
 #endif /* MACHINE_H */

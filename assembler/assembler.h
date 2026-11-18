@@ -1,7 +1,6 @@
 #ifndef ASSEMBLER_H
 #define ASSEMBLER_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #include "memory.h"
@@ -26,7 +25,6 @@ typedef struct {
 typedef struct {
     uint32_t entry_point; /* main, else _start, else first .text insn, else 0 */
     uint32_t end;         /* one past the last byte the program occupies */
-    bool uses_fp;         /* it contains floating-point instructions */
 } AsmResult;
 
 /* Two-pass assembler. Reads RISC-V assembly from `filename` and writes the

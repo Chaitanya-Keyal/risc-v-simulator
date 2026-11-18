@@ -3,6 +3,7 @@ rvsim
 *.o
 *.d
 *.tar.gz
+FA_*.zip
 
 # Test and fuzzer scratch output
 tests/fuzz_failures/

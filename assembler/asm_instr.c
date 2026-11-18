@@ -113,9 +113,6 @@ static int emit(Assembler* as, const InstructionHandler* h, Fields f) {
         as->text_start = as->addr;
     }
     if (as->pass == 2) {
-        if (isa_uses_fp(h) || (h->csr && csr_is_fp((uint32_t)f.imm & 0xFFF))) {
-            as->uses_fp = true;
-        }
         check_immediate(as, h, f.imm);
         if (memory_write_word(as->mem, as->addr, encode(h, &f)) != MEM_OK) {
             return asm_error(as, ASM_ERR_MEMORY,

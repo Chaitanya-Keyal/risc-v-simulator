@@ -36,6 +36,7 @@
 #include "hazard_interface.h"
 #include "isa_registry.h"
 #include "memory.h"
+#include "sim_engine.h"
 
 typedef struct PipeSlot {
     bool valid;   /* false = bubble */
@@ -61,8 +62,6 @@ typedef struct PipeSlot {
      * instruction restores what the oldest younger one found there */
     bool executed;
     uint32_t fcsr_before;
-    /* with no hazard unit: it computed with a stale operand value */
-    bool stale;
     uint32_t squashed;
     uint32_t fwd_ex, fwd_mem;
 } PipeSlot;
@@ -138,8 +137,6 @@ typedef struct Pipeline {
     uint64_t redirect_seq; /* the branch/jump that redirected (0: WB) */
     bool late_redirect;    /* a mispredict costs 2 cycles, not 1 */
     bool lab_sheets_2_3;   /* see PipelineConfig */
-    bool hazard_seen;      /* "none" unit: a hazard went unhandled */
-    bool stop_on_stale;    /* ... then stop before it commits (main.c) */
 
     const HazardDetector* hazard;
     BranchPredictor* predictor;
@@ -166,7 +163,6 @@ typedef struct Pipeline {
     uint64_t last_commit_cycle; /* for the deadlock watchdog */
     PipelineDiagram* diagram;   /* NULL unless --diagram was given */
     StatsStyle stats_style;
-    bool stats_details; /* also the breakdowns and lab sheet 3's line */
 } Pipeline;
 
 typedef struct {
@@ -179,7 +175,6 @@ typedef struct {
      * instead of through the hazard unit (--pipeline, --pipeline-forward). */
     bool lab_sheets_2_3;
     StatsStyle stats_style;
-    bool stats_details;
     FuncUnitConfig units[NUM_UNITS];
 } PipelineConfig;
 
@@ -236,7 +231,14 @@ void pipeline_print_diagram(const Pipeline* p, FILE* out);
 
 /* Pretty-printing (pipeline_state.c) */
 void pipeline_print_state(const Pipeline* p, FILE* out);
-void pipeline_print_trace_line(const Pipeline* p, FILE* out);
+/* What each stage holds in the coming cycle (the SimEngine's stage_views) */
+int pipeline_stage_views(const Pipeline* p, PipelineStageView* views, int max);
+/* The statistics block, exactly as the reference prints it, into buf */
+void pipeline_format_stats(const Pipeline* p, const CPUState* cpu, char* buf,
+                           size_t size);
+/* --stats: where the cycles went, and lab sheet 3's summary line */
+void pipeline_print_details(const Pipeline* p, const CPUState* cpu, FILE* out);
+/* Both (the debugger's stats command) */
 void pipeline_print_stats(const Pipeline* p, const CPUState* cpu, FILE* out);
 
 #endif /* PIPELINE_STATE_H */

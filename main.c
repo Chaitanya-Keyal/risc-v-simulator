@@ -1,13 +1,10 @@
-/* dup, dup2, fileno: holding back output in plain --batch */
-#define _POSIX_C_SOURCE 200809L
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "assembler.h"
 #include "cli_display.h"
+#include "console.h"
 #include "cpu_state.h"
 #include "isa_registry.h"
 #include "machine.h"
@@ -16,7 +13,6 @@
 #include "rv32f.h"
 #include "rv32i_base.h"
 #include "rv32m.h"
-#include "syscalls.h"
 #include "zicsr.h"
 
 #define DEFAULT_MEM_SIZE (1u << 20) /* 1 MB */
@@ -28,23 +24,20 @@ static void usage(const char* prog) {
         "usage: %s <program.s> [options]\n"
         "  --batch              run to completion with no interaction, then "
         "dump state\n"
-        "  --max-cycles N       stop --batch mode after N instructions "
-        "(default %llu)\n"
+        "  --max-cycles N       cycle limit for --batch mode (default %llu)\n"
         "  --mem-size N         memory size in bytes (default %u)\n"
         "  --single-cycle       the single-cycle model (the reference)\n"
-        "  --hazard H           pipeline hazard unit: none, stall or forward\n"
+        "  --hazard H           hazard unit: none, stall or forward "
+        "(default forward)\n"
         "  --predictor P        branch predictor: " BRANCH_PREDICTOR_NAMES
         "\n"
-        "                       (--bp P is the same)\n"
-        "  --lab N              behave as lab N's reference simulator (1-5); "
-        "without it\n"
-        "                       the options pick the lab (see RUNNING.md):\n"
-        "                       --predictor or an FP program: lab 5 "
-        "(forward, 2bit)\n"
-        "                       --hazard: lab 3 (no prediction)\n"
-        "                       neither: lab 2 (no hazard handling), or the "
-        "single-cycle\n"
-        "                       model for a program that is not hazard-free\n"
+        "                       (default 2bit; --bp P is the same)\n"
+        "  --lab N              behave as lab N's reference simulator (1-5), "
+        "for the\n"
+        "                       course's per-lab sample tests: 1 single-cycle, "
+        "2 no hazard\n"
+        "                       handling, 3 no prediction, 4 and 5 the "
+        "defaults\n"
         "  --model M            execution model: pipeline or single\n"
         "  --pipeline           batch run of lab sheet 2's pipeline: 3-latch "
         "stalling,\n"
@@ -57,13 +50,14 @@ static void usage(const char* prog) {
         "  --latency U=N,...    EX latency of a unit: int, fpadd, mul, div "
         "(default 1 each);\n"
         "                       --latency hp is fpadd=4,mul=7,div=25\n"
-        "  --trace              print every cycle (batch mode)\n"
-        "  --stats              print statistics (the pipeline always prints "
-        "its block;\n"
-        "                       --stats adds the details)\n"
-        "  --diagram            print the pipeline diagram of the first 32 "
-        "instructions\n"
-        "  --dump-mem ADDR LEN  print a memory range after a batch run\n",
+        "  --trace              print what each stage holds, every cycle "
+        "(batch mode)\n"
+        "  --stats              after the dump: where the cycles went\n"
+        "  --fregs              after the dump: the f registers and fcsr\n"
+        "  --diagram            after the dump: the pipeline diagram of the "
+        "first 32\n"
+        "                       instructions\n"
+        "  --dump-mem ADDR LEN  after the dump: a memory range\n",
         prog, (unsigned long long)DEFAULT_MAX_CYCLES, DEFAULT_MEM_SIZE);
 }
 
@@ -74,6 +68,8 @@ typedef struct {
     uint32_t mem_size;
     PipelineConfig pipeline;
     BatchOptions opts;
+    uint64_t max_cycles; /* --max-cycles: clock cycles, as in the handout */
+    bool trace;
     /* given on the command line, so a lab's defaults keep them */
     bool hazard_set, predictor_set, penalty_set, model_set;
     const char* lab_hazard; /* set by --pipeline / --pipeline-forward */
@@ -98,11 +94,32 @@ static bool pipeline_names_ok(const PipelineConfig* cfg) {
     return false;
 }
 
+/*
+ * --lab N: the course's reference is a different program in each lab, and
+ * its per-lab sample tests (tests/reference/) run the same options with
+ * different meanings: in lab 2 the pipeline has no hazard handling, in lab
+ * 3 no predictor, and each lab prints its own statistics block. Without
+ * --lab the simulator is the finished one (labs 4 and 5, what the final
+ * evaluation runs): every option is independent, with the defaults
+ * --hazard forward --predictor 2bit. Options given explicitly still win.
+ */
+static void apply_lab(Options* o) {
+    PipelineConfig* c = &o->pipeline;
+    if (!o->model_set) {
+        o->model = o->lab == 1 ? MODEL_SINGLE_CYCLE : MODEL_PIPELINE;
+    }
+    if (!o->hazard_set && o->lab == 2) c->hazard = "none";
+    if (!o->predictor_set && o->lab <= 3) c->predictor = "static-nt";
+    c->stats_style = o->lab == 2   ? STATS_LAB2
+                     : o->lab == 3 ? STATS_LAB3
+                                   : STATS_FULL;
+}
+
 static bool parse_args(int argc, char** argv, Options* o) {
     memset(o, 0, sizeof(*o));
     o->model = MODEL_PIPELINE; /* --single-cycle is the oracle */
     o->mem_size = DEFAULT_MEM_SIZE;
-    o->opts.max_cycles = DEFAULT_MAX_CYCLES;
+    o->max_cycles = DEFAULT_MAX_CYCLES;
     pipeline_default_config(&o->pipeline);
 
     for (int i = 1; i < argc; i++) {
@@ -110,9 +127,11 @@ static bool parse_args(int argc, char** argv, Options* o) {
         if (strcmp(a, "--batch") == 0) {
             o->batch = true;
         } else if (strcmp(a, "--trace") == 0) {
-            o->opts.trace = true;
+            o->trace = true;
         } else if (strcmp(a, "--stats") == 0) {
-            o->opts.stats = true;
+            o->opts.details = true;
+        } else if (strcmp(a, "--fregs") == 0) {
+            o->opts.fregs = true;
         } else if (strcmp(a, "--diagram") == 0) {
             o->opts.diagram = true;
         } else if (strcmp(a, "--single-cycle") == 0) {
@@ -128,7 +147,7 @@ static bool parse_args(int argc, char** argv, Options* o) {
             o->lab_hazard =
                 strcmp(a, "--pipeline-forward") == 0 ? "forward" : "stall";
         } else if ((v = option_value(argc, argv, &i, "--max-cycles"))) {
-            o->opts.max_cycles = strtoull(v, NULL, 0);
+            o->max_cycles = strtoull(v, NULL, 0);
         } else if ((v = option_value(argc, argv, &i, "--mem-size"))) {
             o->mem_size = (uint32_t)strtoul(v, NULL, 0);
         } else if ((v = option_value(argc, argv, &i, "--model"))) {
@@ -189,154 +208,15 @@ static bool parse_args(int argc, char** argv, Options* o) {
             return false;
         }
     }
-    o->pipeline.stats_details = o->opts.stats;
     if (o->lab_hazard) { /* options given explicitly still win */
         if (!o->hazard_set) o->pipeline.hazard = o->lab_hazard;
         if (!o->predictor_set) o->pipeline.predictor = "static-nt";
         if (!o->penalty_set) o->pipeline.late_redirect = false;
         o->pipeline.lab_sheets_2_3 = true;
-        o->pipeline.stats_details = true;
+        o->opts.details = true; /* the sheets' summary line */
     }
+    if (o->lab) apply_lab(o);
     return o->program != NULL;
-}
-
-/*
- * One simulator, five labs. The reference implementation is a different
- * program in each lab, and the same command line means different things in
- * them: plain --batch runs the single-cycle model in lab 1 and a pipeline
- * with no hazard handling in lab 2; --hazard X runs a pipeline without
- * prediction in lab 3 and with the 2-bit predictor in lab 5. The options
- * (and whether the program uses floating point, which only lab 5 can run)
- * pick the lab, unless --lab N says it. Options given explicitly still win.
- * Returns the lab, or 0 when the options select nothing lab-specific.
- */
-static int pick_lab(const Options* o, bool uses_fp) {
-    if (o->lab) return o->lab;
-    if (o->lab_hazard || (o->model_set && o->model == MODEL_SINGLE_CYCLE)) {
-        return 0;
-    }
-    if (o->predictor_set || uses_fp) return 5;
-    if (o->hazard_set) return 3;
-    if (o->batch && !o->model_set) return 2;
-    return 5; /* the debugger, or --model pipeline: the finished pipeline */
-}
-
-static void apply_lab(Options* o, int lab) {
-    PipelineConfig* c = &o->pipeline;
-    if (lab == 0) return;
-    if (!o->model_set)
-        o->model = lab == 1 ? MODEL_SINGLE_CYCLE : MODEL_PIPELINE;
-    if (!o->hazard_set) c->hazard = lab == 2 ? "none" : "forward";
-    if (!o->predictor_set && lab <= 3) c->predictor = "static-nt";
-    c->stats_style = lab == 2 ? STATS_LAB2 : lab == 3 ? STATS_LAB3 : STATS_FULL;
-}
-
-/* Where stdout and stderr go while a run's output is held back */
-typedef struct {
-    int saved[2];
-    FILE* held[2];
-} HeldOutput;
-
-static bool hold_output(HeldOutput* h) {
-    fflush(stdout);
-    fflush(stderr);
-    for (int i = 0; i < 2; i++) {
-        int fd = i == 0 ? STDOUT_FILENO : STDERR_FILENO;
-        h->held[i] = tmpfile();
-        h->saved[i] = dup(fd);
-        if (!h->held[i] || h->saved[i] < 0 ||
-            dup2(fileno(h->held[i]), fd) < 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
-/* Puts stdout and stderr back; `show` copies what was held to them. */
-static void release_output(HeldOutput* h, bool show) {
-    fflush(stdout);
-    fflush(stderr);
-    for (int i = 0; i < 2; i++) {
-        int fd = i == 0 ? STDOUT_FILENO : STDERR_FILENO;
-        if (h->saved[i] >= 0) {
-            dup2(h->saved[i], fd);
-            close(h->saved[i]);
-        }
-        if (!h->held[i]) continue;
-        if (show) {
-            rewind(h->held[i]);
-            char buf[4096];
-            size_t n;
-            while ((n = fread(buf, 1, sizeof(buf), h->held[i])) > 0) {
-                fwrite(buf, 1, n, i == 0 ? stdout : stderr);
-            }
-        }
-        fclose(h->held[i]);
-    }
-    fflush(stdout);
-}
-
-/* A copy of memory, to run a program a second time from the start */
-typedef struct {
-    uint8_t *data, *stack;
-    uint32_t heap_break;
-} MemorySnapshot;
-
-static bool snapshot_memory(const Memory* mem, MemorySnapshot* s) {
-    s->data = malloc(mem->size);
-    s->stack = mem->stack_size ? malloc(mem->stack_size) : NULL;
-    if (!s->data || (mem->stack_size && !s->stack)) return false;
-    memcpy(s->data, mem->data, mem->size);
-    if (s->stack) memcpy(s->stack, mem->stack, mem->stack_size);
-    s->heap_break = mem->heap_break;
-    return true;
-}
-
-static void restore_memory(Memory* mem, const MemorySnapshot* s) {
-    memcpy(mem->data, s->data, mem->size);
-    if (s->stack) memcpy(mem->stack, s->stack, mem->stack_size);
-    mem->heap_break = s->heap_break;
-}
-
-/*
- * Plain --batch is lab 2's command, but lab 1 runs the same command on the
- * single-cycle handout, and lab 1's programs are not written for a
- * pipeline without hazard handling. So the lab 2 pipeline runs first with
- * its output held back and the input it reads recorded: if no instruction
- * that committed computed with a stale operand, its result is the right
- * one and its output is shown; otherwise the program needs hazard handling
- * (it is a lab 1 program) and it runs again on the single-cycle model, from
- * the same memory image and with the same input. Nothing is read ahead
- * from stdin, so this never waits for input the program does not ask for.
- */
-static void run_lab2_or_single_cycle(Machine* m, const BatchOptions* opts) {
-    HeldOutput held;
-    MemorySnapshot image = {0};
-    CPUState start = *m->cpu;
-    if (!snapshot_memory(m->mem, &image) || !hold_output(&held)) {
-        free(image.data);
-        free(image.stack);
-        run_batch(m, opts); /* cannot check: trust the command line */
-        return;
-    }
-    syscalls_record_input();
-    m->pipeline->stop_on_stale = true;
-    batch_run(m, opts);
-    bool hazard_free = !m->pipeline->hazard_seen;
-    release_output(&held, hazard_free);
-    if (hazard_free) {
-        batch_report(m, opts);
-    } else {
-        restore_memory(m->mem, &image);
-        *m->cpu = start;
-        pipeline_destroy(m->pipeline);
-        m->pipeline = NULL;
-        m->model = MODEL_SINGLE_CYCLE;
-        syscalls_replay_input();
-        run_batch(m, opts);
-    }
-    free(image.data);
-    free(image.stack);
 }
 
 int main(int argc, char** argv) {
@@ -382,14 +262,13 @@ int main(int argc, char** argv) {
     printf("assembled '%s' ok. entry point = 0x%08x\n", o.program,
            program.entry_point);
 
-    /* 3. Pick the lab, reset the CPU at the program's entry point and run
-     *    the program. */
-    int lab = pick_lab(&o, program.uses_fp);
-    apply_lab(&o, lab);
+    /* 3. Reset the CPU at the program's entry point and run the program:
+     *    in batch mode through the course's reference ui/ (ui/cli_display.c,
+     *    which prints the dump), then whatever extras were asked for. */
     CPUState cpu;
     cpu_reset(&cpu, program.entry_point);
 
-    Machine m = {o.model, &cpu, &mem, NULL};
+    Machine m = {o.model, &cpu, &mem, NULL, ""};
     if (o.model == MODEL_PIPELINE) {
         char msg[160];
         m.pipeline =
@@ -406,12 +285,13 @@ int main(int argc, char** argv) {
     if (o.opts.diagram && o.model != MODEL_PIPELINE) {
         fprintf(stderr, "warning: --diagram needs the pipeline model\n");
     }
-    if (o.batch && lab == 2 && !o.lab) {
-        run_lab2_or_single_cycle(&m, &o.opts);
-    } else if (o.batch) {
-        run_batch(&m, &o.opts);
+    if (o.batch) {
+        SimEngine engine;
+        machine_engine(&m, &engine);
+        run_batch(&engine, o.max_cycles, o.trace);
+        console_batch_extras(&m, &o.opts);
     } else {
-        run_repl(&m);
+        console_repl(&m);
     }
 
     pipeline_destroy(m.pipeline);

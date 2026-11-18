@@ -1,5 +1,7 @@
 # Python is only used for the test tooling under tests/.
 line-length = 100
+# the course's evaluator, kept exactly as handed out
+extend-exclude = ["tests/evaluator"]
 
 [lint]
 # pycodestyle, pyflakes, import order, modern syntax, likely bugs,
