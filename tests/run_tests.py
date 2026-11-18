@@ -10,8 +10,7 @@ in batch mode under every execution model:
     predictor (not-taken, btfn, 1bit, 2bit, static-nt, static-t, gshare),
   * the pipeline with multi-cycle functional units (Hennessy & Patterson's
     latencies, and an unusual setting),
-  * the labs' own command lines: plain --batch (lab 2) and --hazard alone
-    (lab 3), and
+  * the defaults (no options), lab 3's pipeline (--lab 3), and
     with lab sheets 2 and 3's 1-cycle mispredict penalty.
 
 Each run is checked against the expectations written in the program's
@@ -66,12 +65,11 @@ CONFIGS += [
     ("pipe/odd-units", [*FORWARD_2BIT, "--latency", "fpadd=2,mul=3,div=5"]),
     # lab sheets 2 and 3: a redirect from EX costs 1 cycle, not 2
     ("pipe/stall/static-nt/1", [*STALL_STATIC_NT, "--mispredict-penalty", "1"]),
-    # the labs' own command lines (see pick_lab() in main.c): plain --batch
-    # is lab 2's pipeline with no hazard handling, or the single-cycle model
-    # when the program needs hazard handling; --hazard alone is lab 3's
-    ("lab2/plain", []),
-    ("lab3/forward", ["--hazard", "forward"]),
-    ("lab3/stall", ["--hazard", "stall"]),
+    # the defaults (what a test without options runs), and lab 3's pipeline
+    # (no predictor, lab 3's statistics block; see --lab in main.c)
+    ("default", []),
+    ("lab3/forward", ["--lab", "3", "--hazard", "forward"]),
+    ("lab3/stall", ["--lab", "3", "--hazard", "stall"]),
     ("pipe/forward/gshare/1", [*FORWARD_2BIT[:-1], "gshare", "--mispredict-penalty", "1"]),
 ]
 QUICK = {"single", "pipe/forward/2bit", "pipe/stall/static-nt/1"}
@@ -158,7 +156,7 @@ def parse_output(text: str) -> RunResult:
 
 
 def run(program: Path, config_args: list[str], exp: dict) -> RunResult:
-    cmd = [str(RVSIM), str(program), "--batch", "--stats", *config_args, *exp["args"]]
+    cmd = [str(RVSIM), str(program), "--batch", "--stats", "--fregs", *config_args, *exp["args"]]
     for addr in exp["mem"]:
         cmd += ["--dump-mem", hex(addr), "4"]
     feed = {"stdin": subprocess.DEVNULL} if exp["stdin"] is None else {"input": exp["stdin"]}

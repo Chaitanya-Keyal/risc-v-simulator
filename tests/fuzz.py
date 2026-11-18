@@ -992,7 +992,7 @@ def parse_rvsim(out: str, state: State) -> State:
 
 
 def run_rvsim(rvsim: Path, prog: Path, args: list[str]) -> State:
-    cmd = [str(rvsim), str(prog), "--batch", "--stats", *args]
+    cmd = [str(rvsim), str(prog), "--batch", "--stats", "--fregs", *args]
     try:
         proc = subprocess.run(
             cmd,

@@ -8,14 +8,18 @@ expected/<program>.<name>.out. Every run must print exactly that, byte for
 byte. Programs run from a scratch directory as tests/<program>.s, the path
 the goldens were made with.
 
-The lab 1 (skeleton) programs have no goldens: the handout runs them with
-plain --batch on the single-cycle model. Their cycle counts and output are
-the ones the course published ("Cycles references", the oracle column), and
-plain --batch must give exactly the --single-cycle output for them, since
-they are not written for a pipeline without hazard handling.
+Each lab's reference was its own program, and labs 2 and 3 gave the same
+options other meanings (no hazard handling, no predictor), so their runs
+add --lab 2 or --lab 3. Labs 4 and 5 are the finished simulator: their runs
+must match as given, and with --lab 4/5 too. The lab 5 goldens come from an
+older ui/ that printed the f registers before pc; the reference ui/ the
+evaluator uses prints none, so they are compared without that block, and
+the block itself against --fregs, which prints it after the dump.
 
-Every run is also repeated with --lab N for its lab, which must not change
-anything.
+The lab 1 (skeleton) programs have no goldens: the handout ran them on the
+single-cycle model. Their cycle counts and output are the ones the course
+published ("Cycles references", the oracle column), and --lab 1 must give
+exactly the --single-cycle output.
 
 --dir DIR checks the programs in DIR the same way, with their goldens in
 DIR/expected/: the course's install recipe copies a lab's sample programs
@@ -62,6 +66,21 @@ def difference(want: str, got: str) -> str:
     return "\n".join(f"       {line}" for line in list(diff)[2:12])
 
 
+FP_HEADER = "------------------------- fp registers ----------------------------"
+
+
+def split_fp_block(text: str) -> tuple[str, list[str]]:
+    """The output without its f-register block (header to fcsr line), and that block."""
+    lines = text.splitlines(keepends=True)
+    if FP_HEADER + "\n" not in lines:
+        return text, []
+    start = lines.index(FP_HEADER + "\n")
+    end = next(i for i in range(start, len(lines)) if lines[i].startswith("fcsr ="))
+    return "".join(lines[:start] + lines[end + 1 :]), [
+        ln.rstrip("\n") for ln in lines[start : end + 1]
+    ]
+
+
 def check_program(workdir: Path, program: Path, verbose: bool) -> tuple[int, list[str]]:
     shutil.copy(program, workdir / "tests" / program.name)
     lab = LAB_OF.get(program.parent.name)  # None for a --dir program
@@ -72,30 +91,37 @@ def check_program(workdir: Path, program: Path, verbose: bool) -> tuple[int, lis
         m = CYCLES.search(ref)
         if not m or int(m.group(1)) != cycles or ref.splitlines()[1] != printed:
             problems.append(f"{program.stem} --single-cycle: want {cycles} cycles, '{printed}'")
-        for args in ([], ["--lab", "1"]):
-            runs += 1
-            got = rvsim(workdir, program.name, args)
-            if got != ref:
-                shown = " ".join(args) or "plain --batch"
-                problems.append(f"{program.stem} {shown}: differs from --single-cycle")
-                if verbose:
-                    problems.append(difference(ref, got))
+        runs += 1
+        got = rvsim(workdir, program.name, ["--lab", "1"])
+        if got != ref:
+            problems.append(f"{program.stem} --lab 1: differs from --single-cycle")
+            if verbose:
+                problems.append(difference(ref, got))
         return runs, problems
     for name, options in RUN.findall(program.read_text()):
         golden = program.parent / "expected" / f"{program.stem}.{name}.out"
         if not golden.exists():
             continue
-        want = golden.read_text()
-        variants = [options.split()]
-        if lab:
-            variants.append([*options.split(), "--lab", str(lab)])
+        want, want_fp = split_fp_block(golden.read_text())
+        if lab in (2, 3):
+            variants = [[*options.split(), "--lab", str(lab)]]
+        elif lab:
+            variants = [options.split(), [*options.split(), "--lab", str(lab)]]
+        else:
+            variants = [options.split()]
         for args in variants:
             runs += 1
             got = rvsim(workdir, program.name, args)
+            shown = f"{program.parent.name}/{program.stem} [{' '.join(args) or name}]"
             if got != want:
-                problems.append(f"{program.parent.name}/{program.stem} [{' '.join(args) or name}]")
+                problems.append(shown)
                 if verbose:
                     problems.append(difference(want, got))
+            elif want_fp:
+                with_fp = rvsim(workdir, program.name, [*args, "--fregs"]).splitlines()
+                start = with_fp.index(FP_HEADER) if FP_HEADER in with_fp else len(with_fp)
+                if with_fp[start : start + len(want_fp)] != want_fp:
+                    problems.append(f"{shown} --fregs: f registers differ")
     return runs, problems
 
 

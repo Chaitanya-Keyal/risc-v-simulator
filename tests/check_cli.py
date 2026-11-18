@@ -12,6 +12,7 @@
     after a fault (a faulting instruction uses a cycle but does not retire),
     and 0 before anything has retired;
   * --dump-mem may be given any number of times;
+  * --max-cycles N stops a batch run after N clock cycles, in either model;
   * an unknown --hazard or --predictor name is a usage error with either model, before
     anything is printed on stdout.
 
@@ -213,7 +214,7 @@ def check_lab_sheet_5() -> list[str]:
     problems = []
     for program, (retired, fcsr) in LAB5_PROGRAMS.items():
         path = str(ROOT / program)
-        ref = rvsim(path, "--batch", "--single-cycle").stdout
+        ref = rvsim(path, "--batch", "--single-cycle", "--fregs").stdout
         m = STATUS_LINE.search(ref)
         if not m or int(m.group(1)) != retired:
             problems.append(f"{program} --single-cycle: not {retired} cycles")
@@ -221,7 +222,7 @@ def check_lab_sheet_5() -> list[str]:
         if fcsr and fcsr not in ref.splitlines():
             problems.append(f"{program} --single-cycle: no line {fcsr!r}")
         for hazard in ("forward", "stall"):
-            out = rvsim(path, "--batch", "--hazard", hazard).stdout
+            out = rvsim(path, "--batch", "--hazard", hazard, "--fregs").stdout
             if STATE_LINE.findall(out) != state:
                 problems.append(f"{program} {hazard}: registers or fcsr differ from the oracle")
             if f"hazard unit '{hazard}', predictor '2bit'" not in out:
@@ -283,6 +284,20 @@ def check_bad_names() -> list[str]:
     return problems
 
 
+def check_max_cycles() -> list[str]:
+    """--max-cycles N stops a batch run after N clock cycles in either model
+    (the reference ui/'s run_batch), status RUNNING, and says so."""
+    problems = []
+    for model in MODELS:
+        loop = str(ROOT / "tests/cli/endless_loop.s")
+        out = rvsim(loop, "--batch", "--max-cycles", "242", *model)
+        if "status = RUNNING   cycles = 242" not in out.stdout or (
+            "  -> stopped: reached max cycle limit (242)" not in out.stdout
+        ):
+            problems.append(f"{model[1]}: did not stop at cycle 242")
+    return problems
+
+
 CHECKS = [
     check_lab_sheet,
     check_lab_sheet_4,
@@ -290,6 +305,7 @@ CHECKS = [
     check_cpi,
     check_dump_mem,
     check_bad_names,
+    check_max_cycles,
 ]
 
 

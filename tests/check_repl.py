@@ -65,7 +65,8 @@ CASES = [
     Case("docs/examples/precise_fault.s", EVERY),
 ]
 
-TRACE_PC = re.compile(r"^\[ *\d+\] 0x([0-9a-f]{8})", re.MULTILINE)
+# the reference ui/'s trace line for the single-cycle model: "[cycle     1] PC 0x00000000"
+TRACE_PC = re.compile(r"^\[cycle +\d+\] PC 0x([0-9a-f]{8})", re.MULTILINE)
 RETIRED = re.compile(r"^(?:instructions )?retired += (\d+)", re.M)
 CYCLES = re.compile(r"cycles = \d+")
 
