@@ -8,7 +8,7 @@ exercises, and `@` annotations give the expected final state.
 | `@expect a0=55 t1=0x37 s2=-1` | integer registers (ABI or `xN` names), decimal or hex |
 | `@expect-freg fa0=1.5 ft1=0x7fc00000` | FP registers: hex bits, or a float literal (`nan` = canonical `0x7fc00000`) |
 | `@expect-fflags 0x10` | fcsr bits 4:0 at the end |
-| `@expect-status ECALL_EXIT` | final status (default `ECALL_EXIT`; also `ILLEGAL_INSTRUCTION`, `MEM_FAULT`, `HALTED`, and `RUNNING` for a program stopped by `--max-cycles`) |
+| `@expect-status ECALL_EXIT` | final status (default `ECALL_EXIT`; also `ILLEGAL_INSTRUCTION`, `MEM_FAULT`, `HALTED`, and `RUNNING` for a program stopped by `--max-cycles`, which only the single-cycle model would reach in the same state) |
 | `@expect-output "55\n"` | program output (C escapes; several lines concatenate) |
 | `@expect-error "(line 7): ... is too large"` | the assembler must reject the program, with this text in its message (status `ASSEMBLY_ERROR`) |
 | `@stdin "42\n"` | program input (C escapes; several lines concatenate); without it stdin is empty |
@@ -49,7 +49,7 @@ spec:
 |-----------|----------------|
 | `basic/` | every RV32I ALU instruction, shifts, lui/auipc/li, x0, ALU pseudos |
 | `memory/` | loads/stores of every width, sign/zero extension, little-endian, arrays, stack locals, misaligned access |
-| `control/` | signed/unsigned branches, branch pseudos, loop shapes, jal/jalr/call/tail/jr, an endless loop stopped by `--max-cycles` |
+| `control/` | signed/unsigned branches, branch pseudos, loop shapes, jal/jalr/call/tail/jr |
 | `calls/` | recursion (factorial, Fibonacci), callee-saved registers, nested calls |
 | `rv32m/` | mul/mulh/mulhsu/mulhu, div/divu/rem/remu, divide by zero, overflow |
 | `fp/` | RV32F arithmetic, rounding modes, NaN/infinity/zero rules, conversions, fused ops, flags, subnormals |

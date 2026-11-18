@@ -55,7 +55,6 @@ Pipeline* pipeline_create(const PipelineConfig* cfg, uint32_t entry_pc,
     memcpy(p->units, cfg->units, sizeof(p->units));
     p->fetch_pc = entry_pc;
     p->next_seq = 1; /* seq 0 means "no instruction" in stage views */
-    p->issue_limit = UINT64_MAX;
     return p;
 }
 

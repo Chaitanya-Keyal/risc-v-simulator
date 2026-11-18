@@ -149,10 +149,7 @@ typedef struct Pipeline {
     PipeSlot halting;
 
     /* Stopping points (see pipeline_stopped): ID holds an instruction
-     * instead of issuing it once issue_limit instructions have issued, or
-     * when its pc is one of the breakpoints. */
-    uint64_t issue_limit; /* UINT64_MAX: no limit */
-    uint64_t issued;      /* instructions that left ID and were not squashed */
+     * whose pc is one of the breakpoints. */
     const uint32_t* breakpoints; /* see pipeline_set_breakpoints */
     int nbreak;
     bool release; /* the next instruction to issue passes the breakpoints */
@@ -200,10 +197,9 @@ CPUStatus pipeline_cycle(Pipeline* p, CPUState* cpu, Memory* mem);
  * flight, that is the first one to issue after this call. */
 void pipeline_set_breakpoints(Pipeline* p, const uint32_t* pcs, int n);
 
-/* True when ID holds the next instruction (issue limit or breakpoint) and
- * everything older has committed. cpu->pc is then that instruction's
- * address, and the state is exactly the single-cycle model's before it
- * runs: with issue_limit = N, after N instructions. */
+/* True when ID holds the next instruction (at a breakpoint) and everything
+ * older has committed. cpu->pc is then that instruction's address, and the
+ * state is exactly the single-cycle model's before it runs. */
 bool pipeline_stopped(const Pipeline* p);
 
 /* True if `s` holds an instruction (not a bubble) that did not fault. */

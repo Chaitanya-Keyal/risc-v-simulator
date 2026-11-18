@@ -28,14 +28,12 @@ static void squash_younger(Pipeline* p, uint64_t seq) {
     for (int i = 0; i < 3; i++) {
         if (latches[i]->valid && latches[i]->seq > seq) {
             latches[i]->valid = false;
-            if (latches[i] != &p->cur.if_id) p->issued--; /* had left ID */
             diagram_squash(p, latches[i]->seq);
         }
     }
     int kept = 0;
     for (int i = 0; i < p->nfu; i++) {
         if (p->fu[i].seq > seq) {
-            p->issued--;
             diagram_squash(p, p->fu[i].seq);
         } else {
             p->fu[kept++] = p->fu[i];
@@ -278,7 +276,6 @@ static void stage_ex(Pipeline* p, CPUState* cpu) {
 
 /* Why ID holds `s` instead of issuing it (see pipeline_stopped), or NULL */
 static const char* hold_reason(const Pipeline* p, const PipeSlot* s) {
-    if (p->issued >= p->issue_limit) return "hold: limit";
     if (p->release) return NULL;
     for (int i = 0; i < p->nbreak; i++) {
         if (p->breakpoints[i] == s->pc) return "hold: breakpoint";
@@ -339,7 +336,6 @@ static void stage_id(Pipeline* p, const CPUState* cpu) {
     memcpy(out.stalls, p->pending_stalls, sizeof(out.stalls));
     memset(p->pending_stalls, 0, sizeof(p->pending_stalls));
     p->next.id_ex = out;
-    p->issued++;
     p->release = false;
 }
 
@@ -456,7 +452,6 @@ static bool in_flight(const Pipeline* p) {
 
 bool pipeline_stopped(const Pipeline* p) {
     if (in_flight(p)) return false;
-    if (p->issued >= p->issue_limit) return true; /* even if IF/ID is empty */
     return p->cur.if_id.valid && hold_reason(p, &p->cur.if_id) != NULL;
 }
 

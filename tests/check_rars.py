@@ -14,9 +14,9 @@ RARS lays memory out differently (text at 0x00400000, data at 0x10010000), so
 annotations only ever name registers whose values do not depend on addresses,
 and memory checks (@expect-mem) are not verified here.
 
-A program's --max-cycles N (from @args) becomes the RARS step limit: both
-count instructions, so a program the limit stops (@expect-status RUNNING) is
-compared at the same point.
+A program's --max-cycles N (from @args) becomes the RARS step limit (rvsim
+counts clock cycles and RARS instructions, which are the same thing only in
+the single-cycle model, so a test's limit should let the program finish).
 
 Set RARS_JAR to use a different jar (default ~/opt/rars/rars1_6.jar).
 """
