@@ -1,468 +1,270 @@
 #include "rv32f.h"
+#include "isa_registry.h"
 
 #include <fenv.h>
 #include <math.h>
-#include <stdint.h>
+#include <stdio.h>
 #include <string.h>
-
-#include "isa_registry.h"
-
-#define OP_LOAD_FP 0x07
-#define OP_STORE_FP 0x27
-#define OP_FMADD 0x43
-#define OP_FMSUB 0x47
-#define OP_FNMSUB 0x4B
-#define OP_FNMADD 0x4F
-#define OP_FP 0x53
-
-#define SIGN_BIT 0x80000000u
-#define CANONICAL_NAN 0x7FC00000u /* the only NaN arithmetic may produce */
+#include <stdint.h>
 
 /*
- * FP registers hold raw bit patterns (uint32_t). Arithmetic converts them to
- * host floats with memcpy (not pointer casts, which would break C's aliasing
- * rules) and runs on the host FPU, which is IEEE 754 compliant: every basic
- * operation is correctly rounded in the current rounding mode and raises
- * the five exception flags. So each operation is:
+ * RV32F on top of the host's IEEE 754 hardware.
  *
- *   1. set the host rounding mode to the instruction's rm, clear host flags
- *   2. do the operation in float (sqrtf/fmaf for square root and FMA)
- *   3. read the host flags back as fflags, restore round-to-nearest
- *   4. replace any NaN result with the canonical NaN 0x7fc00000
+ * The register file holds raw bit patterns (uint32_t). A value only
+ * becomes a C `float` for the duration of an arithmetic operation, via
+ * memcpy (never a pointer cast: that would break strict aliasing).
  *
- * The one rounding mode C cannot select is RMM (round to nearest, ties to
- * max magnitude); see round_ties_away() for how it is derived.
+ * Arithmetic (add/sub/mul/div/sqrt/fma, int->float) runs on the host FPU
+ * with the rounding mode set through <fenv.h>, and the host's exception
+ * flags are translated into fcsr.fflags. That gives correctly rounded
+ * results and exact flags, including subnormals and underflow (x86 SSE,
+ * like RISC-V, detects tininess after rounding).
+ *
+ * Everything where RISC-V's rules differ from what C/the host does is
+ * done by hand on the bits:
+ *   - NaN results are always the canonical NaN 0x7fc00000 (x86 would
+ *     produce 0xffc00000; C makes no promise at all).
+ *   - fmin/fmax: a NaN operand is ignored if the other is a number;
+ *     -0 < +0; signalling NaNs raise NV.
+ *   - feq is quiet (NV only for signalling NaNs); flt/fle signal NV for
+ *     any NaN.
+ *   - float->int conversions saturate and raise NV when out of range or
+ *     NaN (C's cast is undefined behaviour there).
+ *   - fsgnj*, fmv, fclass, flw/fsw never touch a float at all.
+ *   - Round-to-nearest-max-magnitude (RMM) has no <fenv.h> equivalent.
+ *     It only differs from round-to-nearest-even when the exact result
+ *     lies exactly halfway between two floats; see d2f() and fp_arith().
+ *   - inf * 0 in a fused multiply-add raises NV even when the addend is a
+ *     quiet NaN (IEEE leaves that case to the implementation; RISC-V
+ *     requires it).
+ *
+ * Rounding mode: the instruction's rm field (funct3), or fcsr.frm when
+ * rm = 7 (dyn). rm values 5 and 6, or dyn with an invalid frm, make the
+ * instruction illegal.
  */
 
-static float as_float(uint32_t bits) {
-    float f;
-    memcpy(&f, &bits, sizeof(f));
-    return f;
-}
+#define OP_LOAD_FP  0x07
+#define OP_STORE_FP 0x27
+#define OP_FP       0x53
+#define OP_FMADD    0x43
+#define OP_FMSUB    0x47
+#define OP_FNMSUB   0x4B
+#define OP_FNMADD   0x4F
 
-static uint32_t as_bits(float f) {
-    uint32_t bits;
-    memcpy(&bits, &f, sizeof(bits));
-    return bits;
-}
-
-static bool is_nan(uint32_t b) {
-    return (b & 0x7F800000) == 0x7F800000 && (b & 0x007FFFFF) != 0;
-}
-
-/* A signalling NaN has the top fraction bit clear. */
-static bool is_snan(uint32_t b) { return is_nan(b) && !(b & 0x00400000); }
+#define CANONICAL_NAN 0x7fc00000u
+#define SIGN_BIT      0x80000000u
 
 /* ------------------------------------------------------------------ */
-/* Host FPU control                                                   */
+/* Helpers you may use (static inline: no warning while unused)        */
 /* ------------------------------------------------------------------ */
 
-static int host_rounding(uint32_t rm) {
-    switch (rm) {
-        case RM_RTZ:
-            return FE_TOWARDZERO;
-        case RM_RDN:
-            return FE_DOWNWARD;
-        case RM_RUP:
-            return FE_UPWARD;
-        default: /* RNE, and RMM before its tie fix-up */
-            return FE_TONEAREST;
-    }
-}
+static inline float f_of(uint32_t bits) { float f; memcpy(&f, &bits, sizeof f); return f; }
+static inline uint32_t bits_of(float f) { uint32_t b; memcpy(&b, &f, sizeof b); return b; }
 
-static uint32_t host_flags(void) {
-    int e = fetestexcept(FE_ALL_EXCEPT);
-    uint32_t flags = 0;
-    if (e & FE_INEXACT) flags |= FFLAGS_NX;
-    if (e & FE_UNDERFLOW) flags |= FFLAGS_UF;
-    if (e & FE_OVERFLOW) flags |= FFLAGS_OF;
-    if (e & FE_DIVBYZERO) flags |= FFLAGS_DZ;
-    if (e & FE_INVALID) flags |= FFLAGS_NV;
-    return flags;
-}
+static inline int is_nan_bits(uint32_t b)  { return (b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0; }
+static inline int is_snan_bits(uint32_t b) { return is_nan_bits(b) && (b & 0x00400000u) == 0; }
 
-typedef enum { FOP_ADD, FOP_SUB, FOP_MUL, FOP_DIV, FOP_SQRT, FOP_FMA } FpOp;
-
-/* volatile stops the compiler from folding the operation at compile time or
- * moving it across the fesetround()/fetestexcept() calls around it. */
-static float host_float_op(FpOp op, float a, float b, float c) {
-    volatile float va = a, vb = b, vc = c, r;
-    switch (op) {
-        case FOP_ADD:
-            r = va + vb;
-            break;
-        case FOP_SUB:
-            r = va - vb;
-            break;
-        case FOP_MUL:
-            r = va * vb;
-            break;
-        case FOP_DIV:
-            r = va / vb;
-            break;
-        case FOP_SQRT:
-            r = sqrtf(va);
-            break;
-        default:
-            r = fmaf(va, vb, vc);
-            break;
-    }
-    return r;
-}
-
-/* The same operation in double precision, and whether that is exact. */
-static double host_double_op(FpOp op, float a, float b, float c, bool* exact) {
-    feclearexcept(FE_ALL_EXCEPT);
-    volatile double va = a, vb = b, vc = c, r;
-    switch (op) {
-        case FOP_ADD:
-            r = va + vb;
-            break;
-        case FOP_SUB:
-            r = va - vb;
-            break;
-        case FOP_MUL:
-            r = va * vb;
-            break;
-        case FOP_DIV:
-            r = va / vb;
-            break;
-        case FOP_SQRT:
-            r = sqrt(va);
-            break;
-        default:
-            r = fma(va, vb, vc);
-            break;
-    }
-    *exact = !fetestexcept(FE_INEXACT);
-    return r;
-}
-
-/* RMM differs from RNE only when the exact result lies exactly halfway
- * between two floats: RNE then picks the one with an even last bit, RMM the
- * one further from zero. A halfway value needs just 25 significant bits, so
- * whenever the exact result is a tie it is also exactly representable as a
- * double -- if the double computation was inexact, it cannot be a tie and
- * RNE's answer stands. */
-static float round_ties_away(float rne, double exact, bool exact_known) {
-    if (!exact_known || !isfinite(rne) || (double)rne == exact) return rne;
-    float other = nextafterf(rne, exact > (double)rne ? INFINITY : -INFINITY);
-    double midpoint = ((double)rne + (double)other) / 2;
-    if (!isfinite(other) || exact != midpoint) return rne;
-    return fabsf(other) > fabsf(rne) ? other : rne;
-}
-
-/* add/sub/mul/div/sqrt/fma on raw bit patterns, rounding with rm. */
-static uint32_t fp_arith(FpOp op, uint32_t a_bits, uint32_t b_bits,
-                         uint32_t c_bits, uint32_t rm, uint32_t* fflags) {
-    float a = as_float(a_bits), b = as_float(b_bits), c = as_float(c_bits);
-
-    feclearexcept(FE_ALL_EXCEPT);
-    fesetround(host_rounding(rm));
-    float r = host_float_op(op, a, b, c);
-    uint32_t flags = host_flags();
-    fesetround(FE_TONEAREST);
-
-    if (rm == RM_RMM && (flags & FFLAGS_NX)) {
-        bool exact_known;
-        double exact = host_double_op(op, a, b, c, &exact_known);
-        r = round_ties_away(r, exact, exact_known);
-    }
-    /* RISC-V requires invalid for inf * 0 even when the addend is a quiet
-     * NaN (IEEE leaves that case to the implementation). */
-    if (op == FOP_FMA && ((isinf(a) && b == 0) || (a == 0 && isinf(b)))) {
-        flags |= FFLAGS_NV;
-    }
-
-    *fflags |= flags;
-    uint32_t bits = as_bits(r);
-    return is_nan(bits) ? CANONICAL_NAN : bits;
-}
+/*
+ * TODO(lab5): suggested helpers (write your own, names are up to you):
+ *   - resolve the rounding mode: rm field (i->funct3), or cpu_frm(c) when
+ *     rm == RM_DYN; rm 5/6 (or dyn with an invalid frm) is an illegal
+ *     instruction.
+ *   - map rm to a <fenv.h> mode and run the host operation between
+ *     fesetround() / feclearexcept() / fetestexcept(); translate FE_* into
+ *     FFLAG_* and accrue with cpu_raise_fflags().
+ *   - RMM has no <fenv.h> mode: compute exactly in double and fix up ties.
+ *   - any NaN result -> CANONICAL_NAN.
+ *   - float -> int: saturate + NV on overflow / NaN, NX when inexact.
+ */
 
 /* ------------------------------------------------------------------ */
-/* Arithmetic and fused multiply-add                                  */
+/* Handlers                                                           */
 /* ------------------------------------------------------------------ */
 
-static void exec_fadd(ExecCtx* x) {
-    x->result = fp_arith(FOP_ADD, x->src1, x->src2, 0, x->rm, &x->fflags);
-}
-static void exec_fsub(ExecCtx* x) {
-    x->result = fp_arith(FOP_SUB, x->src1, x->src2, 0, x->rm, &x->fflags);
-}
-static void exec_fmul(ExecCtx* x) {
-    x->result = fp_arith(FOP_MUL, x->src1, x->src2, 0, x->rm, &x->fflags);
-}
-static void exec_fdiv(ExecCtx* x) {
-    x->result = fp_arith(FOP_DIV, x->src1, x->src2, 0, x->rm, &x->fflags);
-}
-static void exec_fsqrt(ExecCtx* x) {
-    x->result = fp_arith(FOP_SQRT, x->src1, 0, 0, x->rm, &x->fflags);
+/* Read an f register inside a handler: FREG(i->rs1). */
+#define FREG(i)  cpu_read_freg(c, (int)(i))
+
+/* ---- loads / stores: raw 32-bit moves ---- */
+
+static void exec_flw(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
 
-/* One rounding for the whole a*b+c. The negated forms flip sign bits of the
- * inputs, which (like IEEE negation) never raises a flag:
- *   fmadd  =  a*b + c      fmsub  =  a*b - c
- *   fnmsub = -a*b + c      fnmadd = -a*b - c */
-static void exec_fmadd(ExecCtx* x) {
-    x->result = fp_arith(FOP_FMA, x->src1, x->src2, x->src3, x->rm, &x->fflags);
-}
-static void exec_fmsub(ExecCtx* x) {
-    x->result = fp_arith(FOP_FMA, x->src1, x->src2, x->src3 ^ SIGN_BIT, x->rm,
-                         &x->fflags);
-}
-static void exec_fnmsub(ExecCtx* x) {
-    x->result = fp_arith(FOP_FMA, x->src1 ^ SIGN_BIT, x->src2, x->src3, x->rm,
-                         &x->fflags);
-}
-static void exec_fnmadd(ExecCtx* x) {
-    x->result = fp_arith(FOP_FMA, x->src1 ^ SIGN_BIT, x->src2,
-                         x->src3 ^ SIGN_BIT, x->rm, &x->fflags);
+static void exec_fsw(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
 
-/* ------------------------------------------------------------------ */
-/* Sign injection, min/max, comparisons, classification               */
-/* ------------------------------------------------------------------ */
+/* ---- arithmetic ---- */
 
-/* Bit manipulation only: no flags, NaN payloads pass through unchanged. */
-static void exec_fsgnj(ExecCtx* x) {
-    x->result = (x->src1 & ~SIGN_BIT) | (x->src2 & SIGN_BIT);
+static void exec_fadd(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
-static void exec_fsgnjn(ExecCtx* x) {
-    x->result = (x->src1 & ~SIGN_BIT) | (~x->src2 & SIGN_BIT);
+static void exec_fsub(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
-static void exec_fsgnjx(ExecCtx* x) {
-    x->result = x->src1 ^ (x->src2 & SIGN_BIT);
+static void exec_fmul(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
-
-/* IEEE 754-2019 minimumNumber/maximumNumber: a NaN operand is ignored
- * (canonical NaN only if both are NaN), -0.0 counts as less than +0.0, and
- * a signalling NaN input raises invalid. */
-static uint32_t fp_minmax(uint32_t a, uint32_t b, bool want_max,
-                          uint32_t* fflags) {
-    if (is_snan(a) || is_snan(b)) *fflags |= FFLAGS_NV;
-    if (is_nan(a) && is_nan(b)) return CANONICAL_NAN;
-    if (is_nan(a)) return b;
-    if (is_nan(b)) return a;
-    float fa = as_float(a), fb = as_float(b);
-    if (fa == fb) {
-        /* equal values, but +0.0 and -0.0 still differ: min prefers the
-         * negative one, max the positive one */
-        bool a_negative = (a & SIGN_BIT) != 0;
-        return (a_negative != want_max) ? a : b;
-    }
-    return ((fa < fb) != want_max) ? a : b;
+static void exec_fdiv(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
+}
+static void exec_fsqrt(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
 
-static void exec_fmin(ExecCtx* x) {
-    x->result = fp_minmax(x->src1, x->src2, false, &x->fflags);
+/* Fused multiply-add family: one rounding of (+-rs1 * rs2) +- rs3.
+ * Negating = flipping the sign bit, which never signals. */
+static void exec_fmadd(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
-static void exec_fmax(ExecCtx* x) {
-    x->result = fp_minmax(x->src1, x->src2, true, &x->fflags);
+static void exec_fmsub(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
-
-/* feq is a quiet comparison (invalid only for signalling NaNs); flt and fle
- * signal invalid for any NaN. Comparisons with a NaN are false. */
-static void exec_feq(ExecCtx* x) {
-    if (is_snan(x->src1) || is_snan(x->src2)) x->fflags |= FFLAGS_NV;
-    x->result = !is_nan(x->src1) && !is_nan(x->src2) &&
-                as_float(x->src1) == as_float(x->src2);
+static void exec_fnmsub(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
-static void exec_flt(ExecCtx* x) {
-    if (is_nan(x->src1) || is_nan(x->src2)) {
-        x->fflags |= FFLAGS_NV;
-        x->result = 0;
-        return;
-    }
-    x->result = as_float(x->src1) < as_float(x->src2);
-}
-static void exec_fle(ExecCtx* x) {
-    if (is_nan(x->src1) || is_nan(x->src2)) {
-        x->fflags |= FFLAGS_NV;
-        x->result = 0;
-        return;
-    }
-    x->result = as_float(x->src1) <= as_float(x->src2);
+static void exec_fnmadd(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
 
-/* fclass sets exactly one of ten bits:
- *   0 -inf  1 -normal  2 -subnormal  3 -0  4 +0  5 +subnormal  6 +normal
- *   7 +inf  8 signalling NaN  9 quiet NaN */
-static void exec_fclass(ExecCtx* x) {
-    uint32_t b = x->src1;
-    bool negative = (b & SIGN_BIT) != 0;
-    uint32_t exponent = (b >> 23) & 0xFF, fraction = b & 0x7FFFFF;
-    int bit;
-    if (exponent == 0xFF) {
-        if (fraction == 0) {
-            bit = negative ? 0 : 7;
-        } else {
-            bit = (fraction & 0x400000) ? 9 : 8;
-        }
-    } else if (exponent == 0) {
-        if (fraction == 0) {
-            bit = negative ? 3 : 4;
-        } else {
-            bit = negative ? 2 : 5;
-        }
-    } else {
-        bit = negative ? 1 : 6;
-    }
-    x->result = 1u << bit;
+/* ---- min / max ---- */
+
+static void exec_fmin(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
+}
+static void exec_fmax(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
 
-/* ------------------------------------------------------------------ */
-/* Conversions and moves                                              */
-/* ------------------------------------------------------------------ */
+/* ---- sign injection (pure bit operations, no flags, no NaN rules) ---- */
 
-/* float -> int32/uint32. Rounds to an integer with rm (exact in double),
- * then saturates: out-of-range values and infinities clamp to the nearest
- * limit and NaN gives the maximum, all raising invalid. Otherwise inexact
- * is raised if rounding changed the value. */
-static uint32_t fp_to_int(uint32_t bits, bool to_unsigned, uint32_t rm,
-                          uint32_t* fflags) {
-    if (is_nan(bits)) {
-        *fflags |= FFLAGS_NV;
-        return to_unsigned ? UINT32_MAX : (uint32_t)INT32_MAX;
-    }
-    double v = as_float(bits); /* every float is exactly a double */
-    double r;
-    switch (rm) {
-        case RM_RTZ:
-            r = trunc(v);
-            break;
-        case RM_RDN:
-            r = floor(v);
-            break;
-        case RM_RUP:
-            r = ceil(v);
-            break;
-        case RM_RMM:
-            r = round(v); /* C's round() breaks ties away from zero */
-            break;
-        default:
-            r = nearbyint(v); /* current host mode: nearest, ties to even */
-            break;
-    }
-    double lowest = to_unsigned ? 0.0 : -2147483648.0;
-    double highest = to_unsigned ? 4294967295.0 : 2147483647.0;
-    if (r < lowest) {
-        *fflags |= FFLAGS_NV;
-        return to_unsigned ? 0 : (uint32_t)INT32_MIN;
-    }
-    if (r > highest) {
-        *fflags |= FFLAGS_NV;
-        return to_unsigned ? UINT32_MAX : (uint32_t)INT32_MAX;
-    }
-    if (r != v) *fflags |= FFLAGS_NX;
-    return to_unsigned ? (uint32_t)r : (uint32_t)(int32_t)r;
+static void exec_fsgnj(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
+}
+static void exec_fsgnjn(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
+}
+static void exec_fsgnjx(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
 
-/* int32/uint32 -> float. The integer is exact as a double; converting that
- * double to float under rm is then a single correct rounding. */
-static uint32_t int_to_fp(uint32_t value, bool from_unsigned, uint32_t rm,
-                          uint32_t* fflags) {
-    double exact = from_unsigned ? (double)value : (double)(int32_t)value;
-    feclearexcept(FE_ALL_EXCEPT);
-    fesetround(host_rounding(rm));
-    volatile double v = exact;
-    volatile float r = (float)v;
-    uint32_t flags = host_flags();
-    fesetround(FE_TONEAREST);
-    float result = r;
-    if (rm == RM_RMM && (flags & FFLAGS_NX)) {
-        result = round_ties_away(result, exact, true);
-    }
-    *fflags |= flags;
-    return as_bits(result);
+/* ---- comparisons (result in an x register) ---- */
+
+static void exec_feq(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
+}
+static void exec_flt(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
+}
+static void exec_fle(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
 
-static void exec_fcvt_w_s(ExecCtx* x) {
-    x->result = fp_to_int(x->src1, false, x->rm, &x->fflags);
+/* ---- conversions ---- */
+
+static void exec_fcvt_w_s(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
-static void exec_fcvt_wu_s(ExecCtx* x) {
-    x->result = fp_to_int(x->src1, true, x->rm, &x->fflags);
-}
-static void exec_fcvt_s_w(ExecCtx* x) {
-    x->result = int_to_fp(x->src1, false, x->rm, &x->fflags);
-}
-static void exec_fcvt_s_wu(ExecCtx* x) {
-    x->result = int_to_fp(x->src1, true, x->rm, &x->fflags);
+static void exec_fcvt_wu_s(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
 
-/* fmv.x.w / fmv.w.x copy the 32 bits unchanged between register files; the
- * operand classes in the table make the engine read/write the right file. */
-static void exec_fmv(ExecCtx* x) { x->result = x->src1; }
+static void exec_fcvt_s_w(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
+}
+static void exec_fcvt_s_wu(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
+}
 
-/* flw/fsw: same address arithmetic as lw/sw */
-static void exec_fp_load(ExecCtx* x) { x->addr = x->src1 + (uint32_t)x->imm; }
-static void exec_fp_store(ExecCtx* x) {
-    x->addr = x->src1 + (uint32_t)x->imm;
-    x->store_value = x->src2;
+/* ---- moves between register files (bits unchanged) ---- */
+
+static void exec_fmv_x_w(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
+}
+static void exec_fmv_w_x(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
+}
+
+/* ---- classify: exactly one bit set ---- */
+
+static void exec_fclass(CPUState *c, Memory *m, DecodedInstr *i) {
+    (void)c; (void)m; (void)i;
+    /* TODO(lab5) */
 }
 
 /* ------------------------------------------------------------------ */
 /* Registration                                                       */
 /* ------------------------------------------------------------------ */
 
-/* Operand register files, as {rd, rs1, rs2, rs3} */
-#define FFF .rd_class = REG_FP, .rs1_class = REG_FP, .rs2_class = REG_FP
-#define FFFF FFF, .rs3_class = REG_FP
-#define FF_ .rd_class = REG_FP, .rs1_class = REG_FP
-#define XFF .rd_class = REG_INT, .rs1_class = REG_FP, .rs2_class = REG_FP
-#define XF_ .rd_class = REG_INT, .rs1_class = REG_FP
-#define FX_ .rd_class = REG_FP, .rs1_class = REG_INT
+#define FFF (IF_RD_FP | IF_RS1_FP | IF_RS2_FP)   /* fd, fs1, fs2 */
 
-// clang-format off
-static const InstructionHandler rv32f[] = {
-    /* mnemonic, opcode, funct3, funct7, format, execute, compute, ... */
-    {"flw", OP_LOAD_FP,  0x2, ANY, FMT_I_LOAD, NULL, exec_fp_load,
-     .rd_class = REG_FP, .rs1_class = REG_INT, .mem = MEM_LOAD, .mem_bytes = 4},
-    {"fsw", OP_STORE_FP, 0x2, ANY, FMT_S, NULL, exec_fp_store,
-     .rs1_class = REG_INT, .rs2_class = REG_FP, .mem = MEM_STORE, .mem_bytes = 4},
-
-    {"fadd.s",  OP_FP, ANY, 0x00, FMT_R,  NULL, exec_fadd,  FFF, .has_rm = true, .unit = UNIT_FP_ADD},
-    {"fsub.s",  OP_FP, ANY, 0x04, FMT_R,  NULL, exec_fsub,  FFF, .has_rm = true, .unit = UNIT_FP_ADD},
-    {"fmul.s",  OP_FP, ANY, 0x08, FMT_R,  NULL, exec_fmul,  FFF, .has_rm = true, .unit = UNIT_MUL},
-    {"fdiv.s",  OP_FP, ANY, 0x0C, FMT_R,  NULL, exec_fdiv,  FFF, .has_rm = true, .unit = UNIT_DIV},
-    {"fsqrt.s", OP_FP, ANY, 0x2C, FMT_R2, NULL, exec_fsqrt, FF_, .has_rm = true, .unit = UNIT_DIV,
-     .match_rs2 = true, .rs2 = 0},
-
-    {"fmadd.s",  OP_FMADD,  ANY, ANY, FMT_R4, NULL, exec_fmadd,  FFFF, .has_rm = true, .unit = UNIT_MUL},
-    {"fmsub.s",  OP_FMSUB,  ANY, ANY, FMT_R4, NULL, exec_fmsub,  FFFF, .has_rm = true, .unit = UNIT_MUL},
-    {"fnmsub.s", OP_FNMSUB, ANY, ANY, FMT_R4, NULL, exec_fnmsub, FFFF, .has_rm = true, .unit = UNIT_MUL},
-    {"fnmadd.s", OP_FNMADD, ANY, ANY, FMT_R4, NULL, exec_fnmadd, FFFF, .has_rm = true, .unit = UNIT_MUL},
-
-    {"fsgnj.s",  OP_FP, 0x0, 0x10, FMT_R, NULL, exec_fsgnj,  FFF},
-    {"fsgnjn.s", OP_FP, 0x1, 0x10, FMT_R, NULL, exec_fsgnjn, FFF},
-    {"fsgnjx.s", OP_FP, 0x2, 0x10, FMT_R, NULL, exec_fsgnjx, FFF},
-    {"fmin.s",   OP_FP, 0x0, 0x14, FMT_R, NULL, exec_fmin,   FFF, .unit = UNIT_FP_ADD},
-    {"fmax.s",   OP_FP, 0x1, 0x14, FMT_R, NULL, exec_fmax,   FFF, .unit = UNIT_FP_ADD},
-
-    {"feq.s", OP_FP, 0x2, 0x50, FMT_R, NULL, exec_feq, XFF, .unit = UNIT_FP_ADD},
-    {"flt.s", OP_FP, 0x1, 0x50, FMT_R, NULL, exec_flt, XFF, .unit = UNIT_FP_ADD},
-    {"fle.s", OP_FP, 0x0, 0x50, FMT_R, NULL, exec_fle, XFF, .unit = UNIT_FP_ADD},
-    {"fclass.s", OP_FP, 0x1, 0x70, FMT_R2, NULL, exec_fclass, XF_,
-     .match_rs2 = true, .rs2 = 0},
-
-    {"fcvt.w.s",  OP_FP, ANY, 0x60, FMT_R2, NULL, exec_fcvt_w_s,  XF_, .has_rm = true,
-     .unit = UNIT_FP_ADD, .match_rs2 = true, .rs2 = 0},
-    {"fcvt.wu.s", OP_FP, ANY, 0x60, FMT_R2, NULL, exec_fcvt_wu_s, XF_, .has_rm = true,
-     .unit = UNIT_FP_ADD, .match_rs2 = true, .rs2 = 1},
-    {"fcvt.s.w",  OP_FP, ANY, 0x68, FMT_R2, NULL, exec_fcvt_s_w,  FX_, .has_rm = true,
-     .unit = UNIT_FP_ADD, .match_rs2 = true, .rs2 = 0},
-    {"fcvt.s.wu", OP_FP, ANY, 0x68, FMT_R2, NULL, exec_fcvt_s_wu, FX_, .has_rm = true,
-     .unit = UNIT_FP_ADD, .match_rs2 = true, .rs2 = 1},
-
-    {"fmv.x.w", OP_FP, 0x0, 0x70, FMT_R2, NULL, exec_fmv, XF_, .match_rs2 = true, .rs2 = 0},
-    {"fmv.w.x", OP_FP, 0x0, 0x78, FMT_R2, NULL, exec_fmv, FX_, .match_rs2 = true, .rs2 = 0},
-    /* older names for the same two encodings, still accepted by RARS/GNU */
-    {"fmv.x.s", OP_FP, 0x0, 0x70, FMT_R2, NULL, exec_fmv, XF_, .match_rs2 = true, .rs2 = 0},
-    {"fmv.s.x", OP_FP, 0x0, 0x78, FMT_R2, NULL, exec_fmv, FX_, .match_rs2 = true, .rs2 = 0},
-};
-// clang-format on
+static void reg(const char *mn, uint32_t opcode, int32_t f3, int32_t f7, InstrFormat fmt,
+                ExecuteFn fn, uint32_t flags, uint32_t rs2_sel) {
+    register_instruction_ex((InstructionHandler){mn, opcode, f3, f7, fmt, fn}, flags, rs2_sel);
+}
 
 void register_rv32f(void) {
-    for (unsigned i = 0; i < sizeof(rv32f) / sizeof(rv32f[0]); i++) {
-        register_instruction(rv32f[i]);
-    }
+    reg("flw",       OP_LOAD_FP,  0x2, -1,   FMT_I_LOAD, exec_flw,  IF_RD_FP,  0);
+    reg("fsw",       OP_STORE_FP, 0x2, -1,   FMT_S,      exec_fsw,  IF_RS2_FP, 0);
+
+    reg("fadd.s",    OP_FP, -1, 0x00, FMT_R,  exec_fadd,  FFF | IF_HAS_RM, 0);
+    reg("fsub.s",    OP_FP, -1, 0x04, FMT_R,  exec_fsub,  FFF | IF_HAS_RM, 0);
+    reg("fmul.s",    OP_FP, -1, 0x08, FMT_R,  exec_fmul,  FFF | IF_HAS_RM, 0);
+    reg("fdiv.s",    OP_FP, -1, 0x0C, FMT_R,  exec_fdiv,  FFF | IF_HAS_RM, 0);
+    reg("fsqrt.s",   OP_FP, -1, 0x2C, FMT_R2, exec_fsqrt, IF_RD_FP | IF_RS1_FP | IF_HAS_RM | IF_RS2_FIXED, 0);
+
+    reg("fsgnj.s",   OP_FP, 0x0, 0x10, FMT_R, exec_fsgnj,  FFF, 0);
+    reg("fsgnjn.s",  OP_FP, 0x1, 0x10, FMT_R, exec_fsgnjn, FFF, 0);
+    reg("fsgnjx.s",  OP_FP, 0x2, 0x10, FMT_R, exec_fsgnjx, FFF, 0);
+    reg("fmin.s",    OP_FP, 0x0, 0x14, FMT_R, exec_fmin,   FFF, 0);
+    reg("fmax.s",    OP_FP, 0x1, 0x14, FMT_R, exec_fmax,   FFF, 0);
+
+    reg("feq.s",     OP_FP, 0x2, 0x50, FMT_R, exec_feq, IF_RS1_FP | IF_RS2_FP, 0);
+    reg("flt.s",     OP_FP, 0x1, 0x50, FMT_R, exec_flt, IF_RS1_FP | IF_RS2_FP, 0);
+    reg("fle.s",     OP_FP, 0x0, 0x50, FMT_R, exec_fle, IF_RS1_FP | IF_RS2_FP, 0);
+
+    reg("fcvt.w.s",  OP_FP, -1, 0x60, FMT_R2, exec_fcvt_w_s,  IF_RS1_FP | IF_HAS_RM | IF_RS2_FIXED, 0);
+    reg("fcvt.wu.s", OP_FP, -1, 0x60, FMT_R2, exec_fcvt_wu_s, IF_RS1_FP | IF_HAS_RM | IF_RS2_FIXED, 1);
+    reg("fcvt.s.w",  OP_FP, -1, 0x68, FMT_R2, exec_fcvt_s_w,  IF_RD_FP  | IF_HAS_RM | IF_RS2_FIXED, 0);
+    reg("fcvt.s.wu", OP_FP, -1, 0x68, FMT_R2, exec_fcvt_s_wu, IF_RD_FP  | IF_HAS_RM | IF_RS2_FIXED, 1);
+
+    reg("fmv.x.w",   OP_FP, 0x0, 0x70, FMT_R2, exec_fmv_x_w, IF_RS1_FP | IF_RS2_FIXED, 0);
+    reg("fclass.s",  OP_FP, 0x1, 0x70, FMT_R2, exec_fclass,  IF_RS1_FP | IF_RS2_FIXED, 0);
+    reg("fmv.w.x",   OP_FP, 0x0, 0x78, FMT_R2, exec_fmv_w_x, IF_RD_FP  | IF_RS2_FIXED, 0);
+    /* Older spellings of the two moves (accepted by RARS too). Registered
+     * after the official names, so decoding finds those first. */
+    reg("fmv.x.s",   OP_FP, 0x0, 0x70, FMT_R2, exec_fmv_x_w, IF_RS1_FP | IF_RS2_FIXED, 0);
+    reg("fmv.s.x",   OP_FP, 0x0, 0x78, FMT_R2, exec_fmv_w_x, IF_RD_FP  | IF_RS2_FIXED, 0);
+
+    /* R4: funct7 holds rs3 and the 2-bit format field (00 = single), so
+     * it is "don't care" for the registry. */
+    reg("fmadd.s",   OP_FMADD,  -1, -1, FMT_R4, exec_fmadd,  FFF | IF_RS3_FP | IF_HAS_RM, 0);
+    reg("fmsub.s",   OP_FMSUB,  -1, -1, FMT_R4, exec_fmsub,  FFF | IF_RS3_FP | IF_HAS_RM, 0);
+    reg("fnmsub.s",  OP_FNMSUB, -1, -1, FMT_R4, exec_fnmsub, FFF | IF_RS3_FP | IF_HAS_RM, 0);
+    reg("fnmadd.s",  OP_FNMADD, -1, -1, FMT_R4, exec_fnmadd, FFF | IF_RS3_FP | IF_HAS_RM, 0);
 }

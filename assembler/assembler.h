@@ -2,7 +2,6 @@
 #define ASSEMBLER_H
 
 #include <stdint.h>
-
 #include "memory.h"
 
 typedef enum {
@@ -19,27 +18,17 @@ typedef enum {
 
 typedef struct {
     char message[256];
-    int line_number; /* 1-based; 0 if not applicable */
+    int line_number;   /* 1-based; 0 if not applicable */
 } AsmError;
 
-typedef struct {
-    uint32_t entry_point; /* main, else _start, else first .text insn, else 0 */
-    uint32_t end;         /* one past the last byte the program occupies */
-} AsmResult;
-
-/* Two-pass assembler. Reads RISC-V assembly from `filename` and writes the
- * encoded program (instructions and data, in source order) into `mem`
- * starting at address 0. Pass 1 lays the program out and records every
- * label's address (it is repeated until constants used before their
- * definition have settled); pass 2 encodes, now that forward references
- * resolve.
+/* Two-pass assembler. Reads RISC-V assembly from `filename`, writes the
+ * encoded program (and any .word/.half/.byte data) directly into `mem`
+ * starting at address 0, and reports the address of the "main" label as
+ * the entry point via *out_entry_point (0 if "main" is not defined).
  *
- * It uses the SAME instruction registry (core/isa_registry.h) as the
- * simulator's decoder, so any registered instruction -- base or extension
- * -- is assemblable without touching this code. On top of the registered
- * instructions it understands the usual pseudo-instructions and directives
- * (see asm_instr.c and assembler.c). */
-AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,
-                        AsmError* err);
+ * Uses the SAME instruction registry (core/isa_registry.h) that the
+ * simulator's decoder uses, so any instruction a lab registers -- base or
+ * extension -- is automatically assemblable without touching this file. */
+AsmStatus assemble_file(const char *filename, Memory *mem, uint32_t *out_entry_point, AsmError *err);
 
 #endif /* ASSEMBLER_H */

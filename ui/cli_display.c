@@ -13,6 +13,18 @@ void print_registers(const CPUState *cpu) {
         }
         printf("\n");
     }
+    printf("------------------------- fp registers ----------------------------\n");
+    for (int row = 0; row < 8; row++) {
+        for (int col = 0; col < 4; col++) {
+            int idx = row + col * 8;
+            printf("f%-2d/%-4s=0x%08x  ", idx, cpu_freg_abi_name(idx), cpu_read_freg(cpu, idx));
+        }
+        printf("\n");
+    }
+    printf("fcsr =0x%08x  (frm=%u  flags:%s%s%s%s%s)\n", cpu->fcsr, cpu_frm(cpu),
+           (cpu->fcsr & FFLAG_NV) ? " NV" : "", (cpu->fcsr & FFLAG_DZ) ? " DZ" : "",
+           (cpu->fcsr & FFLAG_OF) ? " OF" : "", (cpu->fcsr & FFLAG_UF) ? " UF" : "",
+           (cpu->fcsr & FFLAG_NX) ? " NX" : "");
     printf("pc = 0x%08x\n", cpu->pc);
 }
 

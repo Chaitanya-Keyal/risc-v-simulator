@@ -2,49 +2,53 @@
 #define SIM_ENGINE_H
 
 /*
- * The interface through which the course's reference ui/ (cli_display.c)
- * drives an execution engine: run_batch() and run_repl() step it one clock
- * cycle at a time, print what each pipeline stage holds, and print the
- * engine's statistics. Both execution models provide one (machine.c), so
- * the reference ui/ runs either of them without knowing which it is.
+ * A SimEngine is "a machine the UI can clock". Lab 0 had exactly one
+ * machine (the single-cycle executor), and the UI called execute_cycle()
+ * directly. From Lab 1 on there are two -- the original single-cycle core
+ * (kept as a correctness oracle, selected with --single-cycle) and the
+ * 5-stage pipeline -- so the UI talks to whichever one main.c hands it
+ * through this small function-pointer interface instead.
+ *
+ * Nothing in ui/ knows how a step is implemented; nothing in the machine
+ * knows how it is displayed.
  */
 
-#include <stdbool.h>
 #include <stddef.h>
-#include <stdint.h>
-
 #include "cpu_state.h"
 #include "memory.h"
 
-/* At most this many stages are shown on a trace line */
-#define SIM_MAX_STAGES 8
-
-/* What one stage holds in the coming cycle */
+/* One row of "what's active right now" for the REPL "pipe" command / --trace.
+ * The single-cycle machine reports a single "EXEC" entry; the pipeline
+ * reports five (IF, ID, EX, MEM, WB). is_bubble = 1 means the stage holds
+ * no real instruction this cycle (empty at start-up, squashed by a flush,
+ * or -- from Lab 2 on -- a stall bubble). */
 typedef struct {
-    const char* label; /* "IF", "ID", "EX", "MEM", "WB" */
-    uint32_t pc;       /* the instruction's address, unless a bubble */
-    bool is_bubble;
+    const char *label;
+    uint32_t    pc;
+    int         is_bubble;
 } PipelineStageView;
 
-typedef struct SimEngine SimEngine;
+#define SIM_MAX_STAGES 8
 
-struct SimEngine {
-    const char* name; /* shown by the debugger */
-    CPUState* cpu;
-    Memory* mem;
+typedef struct SimEngine {
+    const char *name;      /* shown in banners, e.g. "5-stage pipeline" */
+    CPUState   *cpu;
+    Memory     *mem;
+    void       *ctx;       /* engine-private state (e.g. PipelineState*) */
 
-    /* Simulates one clock cycle. */
-    void (*step)(SimEngine* e);
+    /* Advance the machine by exactly one clock cycle. */
+    CPUStatus (*step)(struct SimEngine *e);
 
-    /* Fills views[0..n) with what each stage holds in the coming cycle and
-     * returns n (at most max). */
-    int (*stage_views)(const SimEngine* e, PipelineStageView* views, int max);
+    /* Fill `out` with what each stage will work on in the NEXT cycle.
+     * Returns the number of entries written (<= max). */
+    int (*stage_views)(const struct SimEngine *e, PipelineStageView *out, int max);
 
-    /* Writes the statistics, one "name = value" line each, into buf (NUL
-     * terminated, at most size bytes). NULL if the engine has none. */
-    void (*format_stats)(const SimEngine* e, char* buf, size_t size);
+    /* Optional (may be NULL): human-readable statistics, one item per
+     * line, written into buf. Used by --batch and the REPL "stats" command. */
+    void (*format_stats)(const struct SimEngine *e, char *buf, size_t buf_size);
+} SimEngine;
 
-    void* impl; /* the engine's own state (a Machine) */
-};
+/* Wraps the original Lab 0 single-cycle executor as a SimEngine. */
+void sim_engine_single_cycle(SimEngine *e, CPUState *cpu, Memory *mem);
 
 #endif /* SIM_ENGINE_H */

@@ -1,789 +1,751 @@
 #include "assembler.h"
+#include "isa_registry.h"
+#include "cpu_state.h"
 
-#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 
-#include "asm_internal.h"
-
-#define MAX_LINE_LEN 4096
-
-/* Pass 1 walks the source again while a walk changes a symbol, at most
- * this many times (each walk settles one more link of a chain of symbols
- * used before their definition). */
-#define MAX_PASS1_WALKS 32
-
-/*
- * Layout: everything is placed in source order in one flat address space
- * starting at 0, exactly like the original assembler. Section directives
- * (.text/.data/...) are accepted but do not move anything; the only thing
- * they decide is the entry point when there is no "main" label: execution
- * then starts at the first instruction written inside a .text section (so
- * a program that puts .data first and has no main still runs its code).
- */
+#define MAX_LINES     8192
+#define MAX_LINE_LEN  512
+#define MAX_SYMBOLS   4096
 
 typedef struct {
-    char* text;
-    int lineno;
+    char text[MAX_LINE_LEN];
+    int  lineno;
 } SrcLine;
 
-/* ------------------------------------------------------------------ */
-/* Source and symbols                                                 */
-/* ------------------------------------------------------------------ */
+typedef struct {
+    char name[64];
+    uint32_t address;
+} Symbol;
 
-static AsmStatus read_source(const char* filename, SrcLine** out, int* count,
-                             AsmError* err) {
-    FILE* f = fopen(filename, "r");
-    if (!f) {
-        err->line_number = 0;
-        snprintf(err->message, sizeof(err->message), "could not open '%s'",
-                 filename);
-        return ASM_ERR_IO;
-    }
-    SrcLine* lines = NULL;
-    int n = 0, capacity = 0, lineno = 0;
-    char raw[MAX_LINE_LEN];
-    while (fgets(raw, sizeof(raw), f)) {
-        lineno++;
-        size_t len = strlen(raw);
-        if (len == sizeof(raw) - 1 && raw[len - 1] != '\n' && !feof(f)) {
-            fclose(f);
-            free(lines);
-            err->line_number = lineno;
-            snprintf(err->message, sizeof(err->message),
-                     "line longer than %d characters", MAX_LINE_LEN - 2);
-            return ASM_ERR_TOO_MANY_LINES;
-        }
-        if (n == capacity) {
-            capacity = capacity ? capacity * 2 : 256;
-            lines = realloc(lines, (size_t)capacity * sizeof(*lines));
-        }
-        lines[n].text = malloc(len + 1);
-        memcpy(lines[n].text, raw, len + 1);
-        lines[n].lineno = lineno;
-        n++;
-    }
-    fclose(f);
-    *out = lines;
-    *count = n;
-    return ASM_OK;
+typedef struct {
+    Symbol items[MAX_SYMBOLS];
+    int count;
+} SymbolTable;
+
+static int symtab_find(SymbolTable *st, const char *name) {
+    for (int i = 0; i < st->count; i++)
+        if (strcmp(st->items[i].name, name) == 0) return i;
+    return -1;
 }
 
-int asm_bind_labels(Assembler* as) {
-    for (int i = 0; i < as->npending; i++) {
-        Symbol* s = &as->symbols[as->pending[i]];
-        if (as->pass == 1) {
-            s->value = as->addr;
-        } else if (s->value != as->addr) {
-            /* the layout depended on a value that pass 1 did not know */
-            as->npending = 0;
-            return asm_error(as, ASM_ERR_SYNTAX,
-                             "label '%s' moved between passes (a size or "
-                             "alignment uses a symbol defined later)",
-                             s->name);
-        }
-    }
-    as->npending = 0;
-    return ASM_OK;
-}
-
-/* Instructions start at an even address, not a multiple of 4: after data
- * of size 2 mod 4 the handout runs code at 2 mod 4, and so lays it out
- * there, but code at an odd address breaks jalr (it clears bit 0). */
-int asm_align_code(Assembler* as) {
-    while (as->addr % 2 != 0) {
-        if (as->pass == 2 &&
-            memory_write_byte(as->mem, as->addr, 0) != MEM_OK) {
-            return asm_error(as, ASM_ERR_MEMORY,
-                             "program too large for memory");
-        }
-        as->addr++;
-    }
-    if (as->addr > as->end) as->end = as->addr;
-    return asm_bind_labels(as);
-}
-
-/* The symbol `name`, about to be defined by the current walk (created if
- * new). The table outlives the walks, so a label is a duplicate only if
- * this walk has defined it already; .set may redefine a constant. */
-static int symbol_to_define(Assembler* as, const char* name, bool constant,
-                            Symbol** out) {
-    if (strlen(name) >= sizeof(as->symbols[0].name)) {
-        return asm_error(as, ASM_ERR_SYNTAX, "symbol name too long: '%s'",
-                         name);
-    }
-    Symbol* s = asm_find_symbol(as, name);
-    if (s && (s->is_constant != constant ||
-              (!constant && s->defined_in == as->walk))) {
-        return asm_error(as, ASM_ERR_DUPLICATE_SYMBOL, "duplicate label '%s'",
-                         name);
-    }
-    if (!s) {
-        if (as->nsymbols == as->symbol_capacity) {
-            as->symbol_capacity =
-                as->symbol_capacity ? as->symbol_capacity * 2 : 128;
-            as->symbols = realloc(as->symbols, (size_t)as->symbol_capacity *
-                                                   sizeof(*as->symbols));
-        }
-        s = &as->symbols[as->nsymbols++];
-        memset(s, 0, sizeof(*s));
-        snprintf(s->name, sizeof(s->name), "%s", name);
-        s->value = as->addr; /* a new label's, until it is bound */
-        s->is_constant = constant;
-        s->is_address = !constant;
-    }
-    s->defined_in = as->walk;
-    *out = s;
-    return ASM_OK;
-}
-
-/* Labels wait in `pending` until the next byte is emitted; pass 1 then
- * records their address and pass 2 checks they land in the same place. */
-static int define_label(Assembler* as, const char* name) {
-    if (as->npending == (int)(sizeof(as->pending) / sizeof(as->pending[0]))) {
-        int st = asm_bind_labels(as);
-        if (st != ASM_OK) return st;
-    }
-    Symbol* s = NULL;
-    int st = symbol_to_define(as, name, false, &s);
-    if (st == ASM_OK) as->pending[as->npending++] = (int)(s - as->symbols);
-    return st;
-}
-
-/* Constants are evaluated again in every walk. Pass 2 makes sure that the
- * lines before the definition used the value it gives now. */
-static int define_constant(Assembler* as, const char* name,
-                           const ExprValue* v) {
-    Symbol* s = NULL;
-    int st = symbol_to_define(as, name, true, &s);
-    if (st != ASM_OK) return st;
-    if (as->pass == 2 && v->unresolved) {
-        return asm_error(as, ASM_ERR_SYNTAX,
-                         "'%s' depends on a circular definition", name);
-    }
-    if (s->used_early &&
-        (s->value != v->value || s->is_address != v->uses_label)) {
-        return asm_error(as, ASM_ERR_SYNTAX,
-                         "'%s' is used before this definition with a "
-                         "different value",
-                         name);
-    }
-    s->used_early = false; /* .set may redefine it from here on */
-    s->value = v->value;
-    s->is_address = v->uses_label;
-    s->unresolved = v->unresolved;
-    return ASM_OK;
+static int symtab_add(SymbolTable *st, const char *name, uint32_t addr) {
+    if (symtab_find(st, name) != -1) return -1; /* duplicate */
+    if (st->count >= MAX_SYMBOLS) return -2;
+    strncpy(st->items[st->count].name, name, sizeof(st->items[st->count].name) - 1);
+    st->items[st->count].name[sizeof(st->items[st->count].name) - 1] = '\0';
+    st->items[st->count].address = addr;
+    st->count++;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
-/* Emitting data                                                      */
+/* Small string helpers                                               */
 /* ------------------------------------------------------------------ */
 
-static int emit_byte(Assembler* as, uint8_t b) {
-    if (as->npending) {
-        int st = asm_bind_labels(as);
-        if (st != ASM_OK) return st;
-    }
-    if (as->pass == 2 && memory_write_byte(as->mem, as->addr, b) != MEM_OK) {
-        return asm_error(as, ASM_ERR_MEMORY,
-                         "data directive writes past end of memory");
-    }
-    as->addr++;
-    if (as->addr > as->end) as->end = as->addr;
-    return ASM_OK;
+static char *trim(char *s) {
+    while (isspace((unsigned char)*s)) s++;
+    if (*s == '\0') return s;
+    char *end = s + strlen(s) - 1;
+    while (end > s && isspace((unsigned char)*end)) { *end = '\0'; end--; }
+    return s;
 }
 
-/* little-endian, like every multi-byte value in the simulated memory */
-static int emit_value(Assembler* as, uint64_t v, int bytes) {
-    for (int i = 0; i < bytes; i++) {
-        int st = emit_byte(as, (uint8_t)(v >> (8 * i)));
-        if (st != ASM_OK) return st;
+static void strip_comment(char *s) {
+    for (char *p = s; *p; p++) {
+        if (*p == '#') { *p = '\0'; break; }
+        if (*p == '/' && *(p + 1) == '/') { *p = '\0'; break; }
     }
-    return ASM_OK;
 }
 
-/* A count/size operand: must be a constant known when it is reached. */
-static int constant_operand(Assembler* as, const char* text, int64_t* out) {
-    ExprValue v;
-    as->strict = true;
-    int st = asm_eval(as, text, &v);
-    as->strict = false;
-    if (st != ASM_OK) return st;
-    *out = v.value;
-    return ASM_OK;
+static void to_lower_inplace(char *s) {
+    for (; *s; s++) *s = (char)tolower((unsigned char)*s);
 }
 
-/* Fails at once if `count` items of `size` bytes do not fit in memory, so
- * that a huge count is an error instead of a very long loop in pass 1 (the
- * only pass that does not write memory). */
-static int check_room(Assembler* as, uint64_t count, int size) {
-    uint64_t room = as->addr < as->mem->size ? as->mem->size - as->addr : 0;
-    if (count > room / (uint64_t)size) {
-        return asm_error(as, ASM_ERR_MEMORY,
-                         "data directive writes past end of memory");
+/* Splits "a, b, c" into up to max_tokens trimmed tokens. Commas are never
+ * expected to appear inside our operand syntax (offsets use "imm(reg)"
+ * with no comma), so a plain split is sufficient. Returns token count. */
+static int split_commas(char *s, char *tokens[], int max_tokens) {
+    int n = 0;
+    char *tok = strtok(s, ",");
+    while (tok && n < max_tokens) {
+        tokens[n++] = trim(tok);
+        tok = strtok(NULL, ",");
     }
-    return ASM_OK;
+    return n;
 }
 
-/* Pads with `fill` up to the next multiple of `boundary`. */
-static int align_to(Assembler* as, uint32_t boundary, uint8_t fill) {
-    uint32_t padding = (boundary - as->addr % boundary) % boundary;
-    int st = check_room(as, padding, 1);
-    for (uint32_t i = 0; st == ASM_OK && i < padding; i++) {
-        st = emit_byte(as, fill);
+/* label:            -> label="label", rest=""
+ * label: mnemonic .. -> label="label", rest="mnemonic .."
+ * mnemonic ..        -> label="",      rest="mnemonic .."
+ */
+static void tokenize_line(char *line, char *label_out, char *mnemonic_out, char *operand_out) {
+    label_out[0] = mnemonic_out[0] = operand_out[0] = '\0';
+
+    strip_comment(line);
+    char *s = trim(line);
+    if (*s == '\0') return;
+
+    char *colon = strchr(s, ':');
+    if (colon) {
+        *colon = '\0';
+        char *lbl = trim(s);
+        strncpy(label_out, lbl, 63); label_out[63] = '\0';
+        s = trim(colon + 1);
     }
-    return st;
+    if (*s == '\0') return;
+
+    char *space = s;
+    while (*space && !isspace((unsigned char)*space)) space++;
+    if (*space) {
+        *space = '\0';
+        strncpy(mnemonic_out, s, 31); mnemonic_out[31] = '\0';
+        strncpy(operand_out, trim(space + 1), 255); operand_out[255] = '\0';
+    } else {
+        strncpy(mnemonic_out, s, 31); mnemonic_out[31] = '\0';
+    }
+    to_lower_inplace(mnemonic_out);
 }
 
 /* ------------------------------------------------------------------ */
-/* Directives                                                         */
+/* Value / operand parsing                                            */
 /* ------------------------------------------------------------------ */
 
-typedef int (*DirectiveFn)(Assembler* as, const char* name, char** op, int n);
-
-static int d_ignore(Assembler* as, const char* name, char** op, int n) {
-    (void)as, (void)name, (void)op, (void)n;
-    return ASM_OK; /* .globl, .type, ...: no effect in a flat image */
+static int is_pseudo_directive(const char *mnemonic) {
+    return strcmp(mnemonic, ".text") == 0 || strcmp(mnemonic, ".data") == 0 ||
+           strcmp(mnemonic, ".globl") == 0 || strcmp(mnemonic, ".global") == 0;
 }
 
-static int d_section(Assembler* as, const char* name, char** op, int n) {
-    const char* section = name;
-    if (strcmp(name, ".section") == 0) {
-        if (n < 1) return asm_error(as, ASM_ERR_SYNTAX, "expected a section");
-        section = op[0];
+static int set_err(AsmError *err, int lineno, AsmStatus status, const char *fmt, ...);
+/* forward-declared helper defined near the bottom; returns `status` so
+ * call sites can `return set_err(...)` directly */
+
+/* Parses a decimal/hex literal or a symbol reference. If pc_relative is
+ * non-zero and the token resolves to a symbol, the result is
+ * (symbol_address - addr) -- used for branch/jal targets. */
+static int parse_value(const char *token, SymbolTable *st, uint32_t addr,
+                        int pc_relative, int32_t *out, AsmError *err, int lineno) {
+    if (!token || token[0] == '\0') { *out = 0; return ASM_OK; }
+
+    char *endptr;
+    long v = strtol(token, &endptr, 0); /* base 0: handles "0x..", "-5", "10" */
+    if (*endptr == '\0') {
+        *out = (int32_t)v;
+        return ASM_OK;
     }
-    /* a label just before leaving a data section ends the data before it
-     * ("msg_end:" after a string), so it is bound here and not after the
-     * padding in front of the next instruction. One pending in .text (the
-     * default section) still moves with the instruction it labels. */
-    if (!as->in_text) {
-        int st = asm_bind_labels(as);
-        if (st != ASM_OK) return st;
+
+    int idx = symtab_find(st, token);
+    if (idx == -1) {
+        return set_err(err, lineno, ASM_ERR_UNDEFINED_SYMBOL, "undefined symbol '%s'", token);
     }
-    as->in_text = strncmp(section, ".text", 5) == 0;
+    uint32_t sym_addr = st->items[idx].address;
+    *out = pc_relative ? (int32_t)(sym_addr - addr) : (int32_t)sym_addr;
     return ASM_OK;
 }
 
-/* The first ':' outside a character or string literal, or NULL. */
-static char* find_colon(char* s) {
-    char quote = 0;
-    for (; *s; s++) {
-        if (quote) {
-            if (*s == '\\' && s[1]) {
-                s++;
-            } else if (*s == quote) {
-                quote = 0;
-            }
-        } else if (*s == '"' || *s == '\'') {
-            quote = *s;
-        } else if (*s == ':') {
-            return s;
-        }
-    }
-    return NULL;
-}
-
-/* RARS's "value : count" as the only operand stores `count` copies of the
- * value: cuts op[0] down to the value and returns the count (else 1). */
-static int repeat_count(Assembler* as, char** op, int n, int size,
-                        int64_t* count) {
-    *count = 1;
-    char* colon = n == 1 ? find_colon(op[0]) : NULL;
-    if (!colon) return ASM_OK;
-    *colon = '\0';
-    op[0] = asm_trim(op[0]);
-    int st = constant_operand(as, asm_trim(colon + 1), count);
-    if (st != ASM_OK) return st;
-    if (*count <= 0) {
-        return asm_error(as, ASM_ERR_BAD_OPERAND,
-                         "repeat count %lld is not positive",
-                         (long long)*count);
-    }
-    return check_room(as, (uint64_t)*count, size);
-}
-
-/* .byte/.half/.word/.dword v1, v2, ... (values may be labels) */
-static int d_integer(Assembler* as, const char* name, char** op, int n) {
-    int bytes = 4;
-    if (!strcmp(name, ".byte")) bytes = 1;
-    if (!strcmp(name, ".half") || !strcmp(name, ".short") ||
-        !strcmp(name, ".2byte")) {
-        bytes = 2;
-    }
-    if (!strcmp(name, ".dword") || !strcmp(name, ".8byte") ||
-        !strcmp(name, ".quad")) {
-        bytes = 8;
-    }
-    if (n == 0) return asm_error(as, ASM_ERR_SYNTAX, "%s needs values", name);
-    int64_t count;
-    int st = repeat_count(as, op, n, bytes, &count);
-    for (int i = 0; st == ASM_OK && i < n; i++) {
-        ExprValue v;
-        st = asm_eval(as, op[i], &v);
-        for (int64_t k = 0; st == ASM_OK && k < count; k++) {
-            st = emit_value(as, (uint64_t)v.value, bytes);
-        }
-    }
-    return st;
-}
-
-/* .float / .double v1, v2, ... (decimal, hex float, inf, nan) */
-static int d_float(Assembler* as, const char* name, char** op, int n) {
-    bool dbl = strcmp(name, ".double") == 0;
-    if (n == 0) return asm_error(as, ASM_ERR_SYNTAX, "%s needs values", name);
-    int64_t count;
-    int st = repeat_count(as, op, n, dbl ? 8 : 4, &count);
-    for (int i = 0; st == ASM_OK && i < n; i++) {
-        char* end;
-        uint64_t bits = 0;
-        if (dbl) {
-            double d = strtod(op[i], &end);
-            memcpy(&bits, &d, sizeof(d));
-        } else {
-            float f = strtof(op[i], &end);
-            uint32_t b;
-            memcpy(&b, &f, sizeof(b));
-            bits = b;
-        }
-        if (end == op[i] || *end != '\0') {
-            return asm_error(as, ASM_ERR_BAD_OPERAND,
-                             "'%s' is not a floating-point number", op[i]);
-        }
-        for (int64_t k = 0; st == ASM_OK && k < count; k++) {
-            st = emit_value(as, bits, dbl ? 8 : 4);
-        }
-    }
-    return st;
-}
-
-/* .ascii "..." (no terminator), .asciz/.string "..." (NUL-terminated) */
-static int d_string(Assembler* as, const char* name, char** op, int n) {
-    bool terminate = strcmp(name, ".ascii") != 0;
-    if (n == 0) return asm_error(as, ASM_ERR_SYNTAX, "%s needs a string", name);
-    for (int i = 0; i < n; i++) {
-        char buf[MAX_LINE_LEN];
-        size_t len;
-        int st = asm_parse_string(as, op[i], buf, sizeof(buf), &len);
-        for (size_t k = 0; st == ASM_OK && k < len; k++) {
-            st = emit_byte(as, (uint8_t)buf[k]);
-        }
-        if (st == ASM_OK && terminate) st = emit_byte(as, 0);
-        if (st != ASM_OK) return st;
-    }
+static int parse_register(const char *token, uint32_t *out, AsmError *err, int lineno) {
+    int idx = cpu_reg_index_from_name(token);
+    if (idx < 0) return set_err(err, lineno, ASM_ERR_BAD_OPERAND, "'%s' is not a valid register name", token);
+    *out = (uint32_t)idx;
     return ASM_OK;
 }
 
-/* .space/.zero/.skip count [, fill] */
-static int d_space(Assembler* as, const char* name, char** op, int n) {
-    if (n < 1 || n > 2) {
-        return asm_error(as, ASM_ERR_SYNTAX, "expected '%s count[, fill]'",
-                         name);
-    }
-    int64_t count, fill = 0;
-    int st = constant_operand(as, op[0], &count);
-    if (st == ASM_OK && n == 2) st = constant_operand(as, op[1], &fill);
-    if (st != ASM_OK) return st;
-    if (count < 0) {
-        return asm_error(as, ASM_ERR_BAD_OPERAND, "negative size %lld",
-                         (long long)count);
-    }
-    st = check_room(as, (uint64_t)count, 1);
-    for (int64_t i = 0; st == ASM_OK && i < count; i++) {
-        st = emit_byte(as, (uint8_t)fill);
-    }
-    return st;
-}
-
-/* .align n pads to a multiple of n BYTES -- the original assembler's
- * documented meaning (GNU and RARS read it as 2^n). .balign n is the same
- * thing under its unambiguous name; .p2align n aligns to 2^n. */
-static int d_align(Assembler* as, const char* name, char** op, int n) {
-    if (n < 1 || n > 2) {
-        return asm_error(as, ASM_ERR_SYNTAX, "expected '%s n[, fill]'", name);
-    }
-    int64_t value, fill = 0;
-    int st = constant_operand(as, op[0], &value);
-    if (st == ASM_OK && n == 2) st = constant_operand(as, op[1], &fill);
-    if (st != ASM_OK) return st;
-    if (strcmp(name, ".p2align") == 0) {
-        if (value < 0 || value > 16) {
-            return asm_error(as, ASM_ERR_BAD_OPERAND, ".p2align expects 0..16");
-        }
-        value = 1LL << value;
-    } else if (value <= 0) {
-        return asm_error(as, ASM_ERR_SYNTAX, "%s expects a positive integer",
-                         name);
-    } else if (value > UINT32_MAX) {
-        return asm_error(as, ASM_ERR_BAD_OPERAND, "%s %lld is too large", name,
-                         (long long)value);
-    }
-    return align_to(as, (uint32_t)value, (uint8_t)fill);
-}
-
-/* Is the whole of s a symbol name? */
-static bool symbol_name(const char* s) {
-    if (!asm_symbol_start(*s)) return false;
-    while (asm_symbol_char(*s)) s++;
-    return *s == '\0';
-}
-
-/* .equ/.set name, value (or "name value"): a constant, which is an address
- * when the value refers to a label (a branch to it is pc-relative) */
-static int d_equ(Assembler* as, const char* name, char** op, int n) {
-    char* value = n == 2 ? op[1] : NULL;
-    if (n == 1) {
-        value = op[0] + strcspn(op[0], " \t");
-        if (*value) *value++ = '\0';
-        value = asm_trim(value);
-    }
-    if (!value || *value == '\0') {
-        return asm_error(as, ASM_ERR_SYNTAX, "expected '%s name, value'", name);
-    }
-    if (!symbol_name(op[0])) {
-        return asm_error(as, ASM_ERR_SYNTAX, "bad symbol name '%s'", op[0]);
-    }
-    ExprValue v;
-    int st = asm_eval(as, value, &v);
-    if (st != ASM_OK) return st;
-    return define_constant(as, op[0], &v);
-}
-
-/* .end: the rest of the source is ignored, as in GNU as */
-static int d_end(Assembler* as, const char* name, char** op, int n) {
-    (void)op;
-    if (n != 0) {
-        return asm_error(as, ASM_ERR_SYNTAX, "'%s' takes no operands", name);
-    }
-    as->ended = true;
+/* Lab 5: an operand is either an x register or an f register, depending
+ * on the instruction's IF_*_FP flags. */
+static int parse_reg_class(const char *token, int is_fp, uint32_t *out, AsmError *err, int lineno) {
+    if (!is_fp) return parse_register(token, out, err, lineno);
+    int idx = cpu_freg_index_from_name(token);
+    if (idx < 0) return set_err(err, lineno, ASM_ERR_BAD_OPERAND,
+                                "'%s' is not a valid floating-point register name", token);
+    *out = (uint32_t)idx;
     return ASM_OK;
 }
 
-static const struct {
-    const char* name;
-    DirectiveFn fn;
-} directives[] = {
-    {".text", d_section},    {".data", d_section},     {".rodata", d_section},
-    {".bss", d_section},     {".sdata", d_section},    {".sbss", d_section},
-    {".section", d_section}, {".globl", d_ignore},     {".global", d_ignore},
-    {".local", d_ignore},    {".weak", d_ignore},      {".type", d_ignore},
-    {".size", d_ignore},     {".file", d_ignore},      {".ident", d_ignore},
-    {".option", d_ignore},   {".attribute", d_ignore}, {".extern", d_ignore},
-    {".byte", d_integer},    {".half", d_integer},     {".short", d_integer},
-    {".2byte", d_integer},   {".word", d_integer},     {".long", d_integer},
-    {".4byte", d_integer},   {".dword", d_integer},    {".8byte", d_integer},
-    {".quad", d_integer},    {".float", d_float},      {".single", d_float},
-    {".double", d_float},    {".ascii", d_string},     {".asciz", d_string},
-    {".string", d_string},   {".space", d_space},      {".zero", d_space},
-    {".skip", d_space},      {".align", d_align},      {".balign", d_align},
-    {".p2align", d_align},   {".equ", d_equ},          {".set", d_equ},
-    {".end", d_end},
+/* Optional trailing rounding-mode operand: rne rtz rdn rup rmm dyn. */
+static int parse_rm(const char *token, uint32_t *out, AsmError *err, int lineno) {
+    static const char *names[] = {"rne", "rtz", "rdn", "rup", "rmm", NULL, NULL, "dyn"};
+    for (uint32_t i = 0; i < 8; i++) {
+        if (names[i] && strcmp(token, names[i]) == 0) { *out = i; return ASM_OK; }
+    }
+    return set_err(err, lineno, ASM_ERR_BAD_OPERAND,
+                   "'%s' is not a rounding mode (rne, rtz, rdn, rup, rmm, dyn)", token);
+}
+
+/* CSR operand: a name (fflags, frm, fcsr) or a number. */
+static int parse_csr(const char *token, int32_t *out, AsmError *err, int lineno) {
+    int n = cpu_csr_number_from_name(token);
+    if (n >= 0) { *out = n; return ASM_OK; }
+    char *end;
+    long v = strtol(token, &end, 0);
+    if (*end == '\0' && end != token && v >= 0 && v <= 0xFFF) { *out = (int32_t)v; return ASM_OK; }
+    return set_err(err, lineno, ASM_ERR_BAD_OPERAND, "'%s' is not a CSR name or number", token);
+}
+
+/* Parses "imm(reg)" e.g. "0(sp)", "-4(t0)", "(a0)". */
+static int parse_offset_paren(const char *token, SymbolTable *st, uint32_t addr,
+                               int32_t *imm_out, uint32_t *reg_out, AsmError *err, int lineno) {
+    char buf[128];
+    strncpy(buf, token, sizeof(buf) - 1); buf[sizeof(buf) - 1] = '\0';
+
+    char *open = strchr(buf, '(');
+    char *close = strchr(buf, ')');
+    if (!open || !close || close < open) {
+        return set_err(err, lineno, ASM_ERR_SYNTAX, "expected 'offset(register)', got '%s'", token);
+    }
+    *close = '\0';
+    *open = '\0';
+    char *imm_part = trim(buf);
+    char *reg_part = trim(open + 1);
+
+    int st_ok = parse_value(imm_part, st, addr, 0, imm_out, err, lineno);
+    if (st_ok != ASM_OK) return st_ok;
+    return parse_register(reg_part, reg_out, err, lineno);
+}
+
+/* rs3/has_rm/rm were added in Lab 5 at the END, so the field order the
+ * older initializers use ({rd, rs1, rs2, imm, ...}) is unchanged. has_rm = 0
+ * means "no rounding-mode operand given" (encoded as dyn). */
+typedef struct { uint32_t rd, rs1, rs2; int32_t imm; uint32_t rs3; int has_rm; uint32_t rm; } Fields;
+
+static int parse_fields(const InstructionHandler *h, char *operand_str, SymbolTable *st, uint32_t addr,
+                         Fields *f, AsmError *err, int lineno) {
+    char buf[256];
+    strncpy(buf, operand_str, sizeof(buf) - 1); buf[sizeof(buf) - 1] = '\0';
+    char *tok[6];
+    int n = split_commas(buf, tok, 6);
+    memset(f, 0, sizeof(*f));
+
+    InstrFormat fmt = h->format;
+    uint32_t hf = isa_flags(h);
+    int rd_fp  = (hf & IF_RD_FP)  != 0;
+    int rs1_fp = (hf & IF_RS1_FP) != 0;
+    int rs2_fp = (hf & IF_RS2_FP) != 0;
+    int rs3_fp = (hf & IF_RS3_FP) != 0;
+    int has_rm = (hf & IF_HAS_RM) != 0;
+
+    /* Number of register/immediate operands before an optional ", rm". */
+    int base = (fmt == FMT_R4) ? 4 : (fmt == FMT_R2) ? 2 : 3;
+    if (has_rm && n == base + 1) {
+        if (parse_rm(tok[base], &f->rm, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+        f->has_rm = 1;
+        n--;
+    }
+
+    switch (fmt) {
+        case FMT_R:
+            if (n != 3) return set_err(err, lineno, ASM_ERR_SYNTAX,
+                                       has_rm ? "expected 'rd, rs1, rs2[, rm]'" : "expected 'rd, rs1, rs2'");
+            if (parse_reg_class(tok[0], rd_fp,  &f->rd, err, lineno)  != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            if (parse_reg_class(tok[1], rs1_fp, &f->rs1, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            if (parse_reg_class(tok[2], rs2_fp, &f->rs2, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            return ASM_OK;
+
+        case FMT_R2:
+            if (n != 2) return set_err(err, lineno, ASM_ERR_SYNTAX,
+                                       has_rm ? "expected 'rd, rs1[, rm]'" : "expected 'rd, rs1'");
+            if (parse_reg_class(tok[0], rd_fp,  &f->rd, err, lineno)  != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            if (parse_reg_class(tok[1], rs1_fp, &f->rs1, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            return ASM_OK;
+
+        case FMT_R4:
+            if (n != 4) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected 'rd, rs1, rs2, rs3[, rm]'");
+            if (parse_reg_class(tok[0], rd_fp,  &f->rd, err, lineno)  != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            if (parse_reg_class(tok[1], rs1_fp, &f->rs1, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            if (parse_reg_class(tok[2], rs2_fp, &f->rs2, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            if (parse_reg_class(tok[3], rs3_fp, &f->rs3, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            return ASM_OK;
+
+        case FMT_CSR:
+            if (n != 3) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected 'rd, csr, rs1'");
+            if (parse_register(tok[0], &f->rd, err, lineno)  != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            if (parse_csr(tok[1], &f->imm, err, lineno)      != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            if (parse_register(tok[2], &f->rs1, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            return ASM_OK;
+
+        case FMT_CSRI: {
+            if (n != 3) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected 'rd, csr, uimm5'");
+            if (parse_register(tok[0], &f->rd, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            if (parse_csr(tok[1], &f->imm, err, lineno)     != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            int32_t u;
+            int st_ok = parse_value(tok[2], st, addr, 0, &u, err, lineno);
+            if (st_ok != ASM_OK) return st_ok;
+            if (u < 0 || u > 31) return set_err(err, lineno, ASM_ERR_BAD_OPERAND, "CSR immediate must be 0..31");
+            f->rs1 = (uint32_t)u; /* the uimm lives in the rs1 field */
+            return ASM_OK;
+        }
+
+        case FMT_I:
+        case FMT_I_SHAMT:
+            if (n != 3) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected 'rd, rs1, imm'");
+            if (parse_register(tok[0], &f->rd, err, lineno)  != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            if (parse_register(tok[1], &f->rs1, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            return parse_value(tok[2], st, addr, 0, &f->imm, err, lineno);
+
+        case FMT_I_LOAD:
+        case FMT_I_JALR:
+            if (n != 2) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected 'rd, offset(rs1)'");
+            if (parse_reg_class(tok[0], rd_fp, &f->rd, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            return parse_offset_paren(tok[1], st, addr, &f->imm, &f->rs1, err, lineno);
+
+        case FMT_I_SYS:
+            return ASM_OK; /* no operands */
+
+        case FMT_S:
+            if (n != 2) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected 'rs2, offset(rs1)'");
+            if (parse_reg_class(tok[0], rs2_fp, &f->rs2, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            return parse_offset_paren(tok[1], st, addr, &f->imm, &f->rs1, err, lineno);
+
+        case FMT_B:
+            if (n != 3) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected 'rs1, rs2, label'");
+            if (parse_register(tok[0], &f->rs1, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            if (parse_register(tok[1], &f->rs2, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            return parse_value(tok[2], st, addr, 1, &f->imm, err, lineno);
+
+        case FMT_U:
+            if (n != 2) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected 'rd, imm'");
+            if (parse_register(tok[0], &f->rd, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            return parse_value(tok[1], st, addr, 0, &f->imm, err, lineno);
+
+        case FMT_J:
+            if (n != 2) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected 'rd, label'");
+            if (parse_register(tok[0], &f->rd, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+            return parse_value(tok[1], st, addr, 1, &f->imm, err, lineno);
+    }
+    return set_err(err, lineno, ASM_ERR_SYNTAX, "unhandled instruction format");
+}
+
+/* ------------------------------------------------------------------ */
+/* Generic encoder -- mirrors decoder.c exactly, in reverse.          */
+/* Works for ANY registered instruction (base or extension), since it */
+/* only depends on the handler's opcode/funct3/funct7/format.         */
+/* ------------------------------------------------------------------ */
+
+static uint32_t encode_instruction(const InstructionHandler *h, Fields f) {
+    uint32_t opcode = h->opcode;
+    uint32_t funct3 = (h->funct3 >= 0) ? (uint32_t)h->funct3 : 0;
+    uint32_t funct7 = (h->funct7 >= 0) ? (uint32_t)h->funct7 : 0;
+    uint32_t imm    = (uint32_t)f.imm;
+
+    /* Lab 5: a rounding-mode funct3 defaults to dyn (use fcsr.frm). */
+    if (isa_flags(h) & IF_HAS_RM) funct3 = f.has_rm ? (f.rm & 0x7) : RM_DYN;
+
+    switch (h->format) {
+        case FMT_R:
+            return (funct7 << 25) | ((f.rs2 & 0x1F) << 20) | ((f.rs1 & 0x1F) << 15) |
+                   (funct3 << 12) | ((f.rd & 0x1F) << 7) | opcode;
+
+        case FMT_R2: /* the rs2 field is a fixed part of the opcode */
+            return (funct7 << 25) | ((isa_rs2_sel(h) & 0x1F) << 20) | ((f.rs1 & 0x1F) << 15) |
+                   (funct3 << 12) | ((f.rd & 0x1F) << 7) | opcode;
+
+        case FMT_R4: /* bits 26:25 = fmt, 00 for single precision */
+            return ((f.rs3 & 0x1F) << 27) | ((f.rs2 & 0x1F) << 20) | ((f.rs1 & 0x1F) << 15) |
+                   (funct3 << 12) | ((f.rd & 0x1F) << 7) | opcode;
+
+        case FMT_CSR:
+        case FMT_CSRI:
+            return ((imm & 0xFFF) << 20) | ((f.rs1 & 0x1F) << 15) |
+                   (funct3 << 12) | ((f.rd & 0x1F) << 7) | opcode;
+
+        case FMT_I:
+        case FMT_I_LOAD:
+        case FMT_I_JALR:
+            return ((imm & 0xFFF) << 20) | ((f.rs1 & 0x1F) << 15) |
+                   (funct3 << 12) | ((f.rd & 0x1F) << 7) | opcode;
+
+        case FMT_I_SHAMT:
+            return (funct7 << 25) | ((imm & 0x1F) << 20) | ((f.rs1 & 0x1F) << 15) |
+                   (funct3 << 12) | ((f.rd & 0x1F) << 7) | opcode;
+
+        case FMT_I_SYS:
+            return (funct3 << 12) | opcode; /* rd=0, rs1=0, imm=0 */
+
+        case FMT_S: {
+            uint32_t imm11_5 = (imm >> 5) & 0x7F;
+            uint32_t imm4_0  = imm & 0x1F;
+            return (imm11_5 << 25) | ((f.rs2 & 0x1F) << 20) | ((f.rs1 & 0x1F) << 15) |
+                   (funct3 << 12) | (imm4_0 << 7) | opcode;
+        }
+
+        case FMT_B: {
+            uint32_t b12 = (imm >> 12) & 0x1, b11 = (imm >> 11) & 0x1;
+            uint32_t b10_5 = (imm >> 5) & 0x3F, b4_1 = (imm >> 1) & 0xF;
+            return (b12 << 31) | (b10_5 << 25) | ((f.rs2 & 0x1F) << 20) | ((f.rs1 & 0x1F) << 15) |
+                   (funct3 << 12) | (b4_1 << 8) | (b11 << 7) | opcode;
+        }
+
+        case FMT_U:
+            return ((imm & 0xFFFFF) << 12) | ((f.rd & 0x1F) << 7) | opcode;
+
+        case FMT_J: {
+            uint32_t b20 = (imm >> 20) & 0x1, b19_12 = (imm >> 12) & 0xFF;
+            uint32_t b11 = (imm >> 11) & 0x1, b10_1 = (imm >> 1) & 0x3FF;
+            return (b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) |
+                   ((f.rd & 0x1F) << 7) | opcode;
+        }
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pseudo-instructions                                                */
+/* ------------------------------------------------------------------ */
+/* Kept deliberately minimal. "li" (and its alias "la") always expands to exactly two real
+ * instructions (lui + addi) regardless of the value's magnitude -- this
+ * keeps its size fixed and known during pass 1, at the cost of occasionally
+ * emitting a redundant lui for small constants. */
+
+static int pseudo_instruction_size(const char *mnemonic) {
+    if (strcmp(mnemonic, "li") == 0) return 8;
+    if (strcmp(mnemonic, "la") == 0) return 8;
+    if (strcmp(mnemonic, "nop") == 0) return 4;
+    if (strcmp(mnemonic, "ret") == 0) return 4;
+    if (strcmp(mnemonic, "j") == 0) return 4;
+    if (strcmp(mnemonic, "mv") == 0) return 4;
+    return 0; /* not a pseudo-instruction */
+}
+
+static void li_split(int32_t value, uint32_t *upper20, int32_t *lower12) {
+    int64_t v = value;
+    int64_t upper = (v + 0x800) >> 12;
+    int32_t lower = (int32_t)(v - (upper << 12));
+    *upper20 = (uint32_t)(upper & 0xFFFFF);
+    *lower12 = lower;
+}
+
+/* Encodes a pseudo-instruction into `mem` at `addr`, writing 4 or 8 bytes.
+ * Returns ASM_OK or an error status via `err`. */
+static int assemble_pseudo(const char *mnemonic, char *operand_str, SymbolTable *st,
+                            uint32_t addr, Memory *mem, AsmError *err, int lineno) {
+    char buf[256];
+    strncpy(buf, operand_str, sizeof(buf) - 1); buf[sizeof(buf) - 1] = '\0';
+    char *tok[3];
+    int n = split_commas(buf, tok, 3);
+
+    if (strcmp(mnemonic, "nop") == 0) {
+        const InstructionHandler *h = isa_find_by_mnemonic("addi");
+        Fields f = {0, 0, 0, 0, 0, 0, 0};
+        memory_write_word(mem, addr, encode_instruction(h, f));
+        return ASM_OK;
+    }
+    if (strcmp(mnemonic, "ret") == 0) {
+        const InstructionHandler *h = isa_find_by_mnemonic("jalr");
+        Fields f = {0, 1 /* ra */, 0, 0, 0, 0, 0};
+        memory_write_word(mem, addr, encode_instruction(h, f));
+        return ASM_OK;
+    }
+    if (strcmp(mnemonic, "mv") == 0) {
+        if (n != 2) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected 'mv rd, rs'");
+        const InstructionHandler *h = isa_find_by_mnemonic("addi");
+        Fields f = {0, 0, 0, 0, 0, 0, 0};
+        if (parse_register(tok[0], &f.rd, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+        if (parse_register(tok[1], &f.rs1, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+        memory_write_word(mem, addr, encode_instruction(h, f));
+        return ASM_OK;
+    }
+    if (strcmp(mnemonic, "j") == 0) {
+        if (n != 1) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected 'j label'");
+        const InstructionHandler *h = isa_find_by_mnemonic("jal");
+        Fields f = {0, 0, 0, 0, 0, 0, 0};
+        int st_ok = parse_value(tok[0], st, addr, 1, &f.imm, err, lineno);
+        if (st_ok != ASM_OK) return st_ok;
+        memory_write_word(mem, addr, encode_instruction(h, f));
+        return ASM_OK;
+    }
+    /* "la rd, label" is the same lui+addi pair as "li". It exists so test
+     * programs can also be assembled by RARS, which rejects "li rd, label". */
+    if (strcmp(mnemonic, "li") == 0 || strcmp(mnemonic, "la") == 0) {
+        if (n != 2) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected '%s rd, value'", mnemonic);
+        uint32_t rd;
+        if (parse_register(tok[0], &rd, err, lineno) != ASM_OK) return ASM_ERR_BAD_OPERAND;
+        int32_t value;
+        int st_ok = parse_value(tok[1], st, addr, 0, &value, err, lineno);
+        if (st_ok != ASM_OK) return st_ok;
+
+        uint32_t upper20; int32_t lower12;
+        li_split(value, &upper20, &lower12);
+
+        const InstructionHandler *hl = isa_find_by_mnemonic("lui");
+        const InstructionHandler *ha = isa_find_by_mnemonic("addi");
+        Fields fl = {rd, 0, 0, (int32_t)upper20, 0, 0, 0};
+        Fields fa = {rd, rd, 0, lower12, 0, 0, 0};
+        memory_write_word(mem, addr,     encode_instruction(hl, fl));
+        memory_write_word(mem, addr + 4, encode_instruction(ha, fa));
+        return ASM_OK;
+    }
+    return set_err(err, lineno, ASM_ERR_UNKNOWN_MNEMONIC, "unknown pseudo-instruction '%s'", mnemonic);
+}
+
+/* ------------------------------------------------------------------ */
+/* Aliases (Lab 5): pseudo-instructions that are exactly ONE real      */
+/* instruction with rewritten operands. They are expanded into the     */
+/* real mnemonic + operand string and then assembled through the       */
+/* normal parse_fields()/encode_instruction() path.                    */
+/* ------------------------------------------------------------------ */
+
+static const char *const g_alias_names[] = {
+    "fmv.s", "fneg.s", "fabs.s",
+    "frcsr", "fscsr", "frrm", "fsrm", "frflags", "fsflags", "fsrmi", "fsflagsi",
+    "csrr", "csrw", "csrs", "csrc", "csrwi", "csrsi", "csrci",
+    NULL
 };
 
-static int directive(Assembler* as, const char* name, char** op, int n) {
-    for (size_t i = 0; i < sizeof(directives) / sizeof(directives[0]); i++) {
-        if (strcmp(name, directives[i].name) == 0) {
-            return directives[i].fn(as, name, op, n);
+static int is_alias(const char *mnemonic) {
+    for (int i = 0; g_alias_names[i]; i++)
+        if (strcmp(mnemonic, g_alias_names[i]) == 0) return 1;
+    return 0;
+}
+
+/* Writes the real mnemonic into `real` and its operands into `ops`. */
+static int expand_alias(const char *mn, const char *operand_str, char *real, char *ops, size_t ops_size,
+                        AsmError *err, int lineno) {
+    char buf[256];
+    strncpy(buf, operand_str, sizeof(buf) - 1); buf[sizeof(buf) - 1] = '\0';
+    char *t[3];
+    int n = split_commas(buf, t, 3);
+
+#define ALIAS(r, ...) do { strcpy(real, r); snprintf(ops, ops_size, __VA_ARGS__); return ASM_OK; } while (0)
+#define NEED(k, form) do { if (n != (k)) return set_err(err, lineno, ASM_ERR_SYNTAX, "expected '%s %s'", mn, form); } while (0)
+
+    /* fd, fs  ->  fsgnj*.s fd, fs, fs */
+    if (strcmp(mn, "fmv.s") == 0)  { NEED(2, "fd, fs"); ALIAS("fsgnj.s",  "%s, %s, %s", t[0], t[1], t[1]); }
+    if (strcmp(mn, "fneg.s") == 0) { NEED(2, "fd, fs"); ALIAS("fsgnjn.s", "%s, %s, %s", t[0], t[1], t[1]); }
+    if (strcmp(mn, "fabs.s") == 0) { NEED(2, "fd, fs"); ALIAS("fsgnjx.s", "%s, %s, %s", t[0], t[1], t[1]); }
+
+    /* read a CSR:  rd  ->  csrrs rd, csr, x0 */
+    if (strcmp(mn, "frcsr") == 0)   { NEED(1, "rd"); ALIAS("csrrs", "%s, fcsr, x0", t[0]); }
+    if (strcmp(mn, "frrm") == 0)    { NEED(1, "rd"); ALIAS("csrrs", "%s, frm, x0", t[0]); }
+    if (strcmp(mn, "frflags") == 0) { NEED(1, "rd"); ALIAS("csrrs", "%s, fflags, x0", t[0]); }
+
+    /* swap a CSR:  [rd,] rs  ->  csrrw rd|x0, csr, rs   (and the immediate forms) */
+    {
+        const char *csr = NULL, *op = "csrrw";
+        if (strcmp(mn, "fscsr") == 0)    csr = "fcsr";
+        if (strcmp(mn, "fsrm") == 0)     csr = "frm";
+        if (strcmp(mn, "fsflags") == 0)  csr = "fflags";
+        if (strcmp(mn, "fsrmi") == 0)    { csr = "frm";    op = "csrrwi"; }
+        if (strcmp(mn, "fsflagsi") == 0) { csr = "fflags"; op = "csrrwi"; }
+        if (csr) {
+            if (n == 1) ALIAS(op, "x0, %s, %s", csr, t[0]);
+            if (n == 2) ALIAS(op, "%s, %s, %s", t[0], csr, t[1]);
+            return set_err(err, lineno, ASM_ERR_SYNTAX, "expected '%s [rd,] rs'", mn);
         }
     }
-    if (strncmp(name, ".cfi_", 5) == 0) return ASM_OK; /* compiler output */
-    return asm_error(as, ASM_ERR_UNKNOWN_MNEMONIC,
-                     "unknown instruction or directive '%s'", name);
+
+    /* generic CSR forms (standard operand order: csr first for writes) */
+    if (strcmp(mn, "csrr") == 0)  { NEED(2, "rd, csr");   ALIAS("csrrs",  "%s, %s, x0", t[0], t[1]); }
+    if (strcmp(mn, "csrw") == 0)  { NEED(2, "csr, rs");   ALIAS("csrrw",  "x0, %s, %s", t[0], t[1]); }
+    if (strcmp(mn, "csrs") == 0)  { NEED(2, "csr, rs");   ALIAS("csrrs",  "x0, %s, %s", t[0], t[1]); }
+    if (strcmp(mn, "csrc") == 0)  { NEED(2, "csr, rs");   ALIAS("csrrc",  "x0, %s, %s", t[0], t[1]); }
+    if (strcmp(mn, "csrwi") == 0) { NEED(2, "csr, imm");  ALIAS("csrrwi", "x0, %s, %s", t[0], t[1]); }
+    if (strcmp(mn, "csrsi") == 0) { NEED(2, "csr, imm");  ALIAS("csrrsi", "x0, %s, %s", t[0], t[1]); }
+    if (strcmp(mn, "csrci") == 0) { NEED(2, "csr, imm");  ALIAS("csrrci", "x0, %s, %s", t[0], t[1]); }
+
+#undef ALIAS
+#undef NEED
+    return set_err(err, lineno, ASM_ERR_UNKNOWN_MNEMONIC, "unknown alias '%s'", mn);
 }
 
 /* ------------------------------------------------------------------ */
-/* .eqv text substitution                                             */
+/* Directives (.word / .half / .byte / .float / .align / .text / ...) */
 /* ------------------------------------------------------------------ */
-/* RARS's .eqv works like #define: in every later line, each word that is
- * an .eqv name is replaced by its text, outside string and character
- * literals (comments are gone by then). The replacement is scanned again,
- * so a text may use other names. */
 
-/* The next identifier at or after p outside string and character
- * literals, or NULL; *end is set just past it. Numbers (0x1f) and
- * operators (%hi) are skipped whole, so no name is found inside them. */
-static char* next_word(char* p, char** end) {
-    char quote = 0;
-    while (*p) {
-        char c = *p;
-        if (quote) {
-            if (c == '\\' && p[1]) {
-                p++;
-            } else if (c == quote) {
-                quote = 0;
-            }
-            p++;
-        } else if (c == '"' || c == '\'') {
-            quote = c;
-            p++;
-        } else if (asm_symbol_char(c) || c == '%') {
-            char* start = p++;
-            while (asm_symbol_char(*p)) p++;
-            if (asm_symbol_start(c)) {
-                *end = p;
-                return start;
-            }
-        } else {
-            p++;
+static int directive_element_size(const char *mnemonic) {
+    if (strcmp(mnemonic, ".word") == 0) return 4;
+    if (strcmp(mnemonic, ".float") == 0) return 4;   /* Lab 5: IEEE 754 single */
+    if (strcmp(mnemonic, ".half") == 0) return 2;
+    if (strcmp(mnemonic, ".byte") == 0) return 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Error helper                                                       */
+/* ------------------------------------------------------------------ */
+
+#include <stdarg.h>
+static int set_err(AsmError *err, int lineno, AsmStatus status, const char *fmt, ...) {
+    if (err) {
+        err->line_number = lineno;
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(err->message, sizeof(err->message), fmt, ap);
+        va_end(ap);
+    }
+    return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* Main two-pass driver                                               */
+/* ------------------------------------------------------------------ */
+
+static int read_lines(const char *filename, SrcLine *lines, int *out_count, AsmError *err) {
+    FILE *f = fopen(filename, "r");
+    if (!f) return set_err(err, 0, ASM_ERR_IO, "could not open '%s'", filename);
+
+    int count = 0;
+    char raw[MAX_LINE_LEN];
+    int lineno = 0;
+    while (fgets(raw, sizeof(raw), f)) {
+        lineno++;
+        if (count >= MAX_LINES) {
+            fclose(f);
+            return set_err(err, lineno, ASM_ERR_TOO_MANY_LINES, "source file exceeds %d lines", MAX_LINES);
         }
+        strncpy(lines[count].text, raw, MAX_LINE_LEN - 1);
+        lines[count].text[MAX_LINE_LEN - 1] = '\0';
+        lines[count].lineno = lineno;
+        count++;
     }
-    return NULL;
+    fclose(f);
+    *out_count = count;
+    return ASM_OK;
 }
 
-static Eqv* find_eqv(Assembler* as, const char* name, size_t len) {
-    for (int i = 0; i < as->neqvs; i++) {
-        Eqv* q = &as->eqvs[i];
-        if (strncmp(q->name, name, len) == 0 && q->name[len] == '\0') return q;
-    }
-    return NULL;
-}
+AsmStatus assemble_file(const char *filename, Memory *mem, uint32_t *out_entry_point, AsmError *err) {
+    static SrcLine lines[MAX_LINES]; /* static: too large for the stack */
+    static SymbolTable st;
+    int nlines = 0;
+    st.count = 0;
 
-static void clear_eqvs(Assembler* as) {
-    for (int i = 0; i < as->neqvs; i++) free(as->eqvs[i].text);
-    as->neqvs = 0;
-}
+    int rc = read_lines(filename, lines, &nlines, err);
+    if (rc != ASM_OK) return (AsmStatus)rc;
 
-/* Expands the .eqv names in a line held in a MAX_LINE_LEN buffer. More
- * expansions than the line has room for characters means that names refer
- * to each other in a loop (.eqv A B, .eqv B A). */
-static int expand_eqvs(Assembler* as, char* line) {
-    int expansions = 0;
-    char *p = line, *end;
-    while (as->neqvs > 0 && (p = next_word(p, &end))) {
-        Eqv* q = find_eqv(as, p, (size_t)(end - p));
-        if (!q) {
-            p = end;
+    /* ---------------- pass 1: build the symbol table ---------------- */
+    uint32_t addr = 0;
+    for (int i = 0; i < nlines; i++) {
+        char work[MAX_LINE_LEN];
+        strncpy(work, lines[i].text, sizeof(work) - 1); work[sizeof(work) - 1] = '\0';
+
+        char label[64], mnemonic[32], operands[256];
+        tokenize_line(work, label, mnemonic, operands);
+
+        if (label[0]) {
+            if (symtab_add(&st, label, addr) != 0) {
+                return (AsmStatus)set_err(err, lines[i].lineno, ASM_ERR_DUPLICATE_SYMBOL,
+                                           "duplicate label '%s'", label);
+            }
+        }
+        if (!mnemonic[0]) continue;
+
+        if (strcmp(mnemonic, ".align") == 0) {
+            char *endptr; long n = strtol(operands, &endptr, 0);
+            if (endptr == operands || n <= 0) {
+                return (AsmStatus)set_err(err, lines[i].lineno, ASM_ERR_SYNTAX, ".align expects a positive integer");
+            }
+            if (addr % (uint32_t)n != 0) addr += (uint32_t)n - (addr % (uint32_t)n);
             continue;
         }
-        if (++expansions > MAX_LINE_LEN) {
-            return asm_error(as, ASM_ERR_SYNTAX,
-                             "too many .eqv substitutions (does '%s' refer "
-                             "to itself?)",
-                             q->name);
+        if (is_pseudo_directive(mnemonic)) continue;
+
+        int elem_size = directive_element_size(mnemonic);
+        if (elem_size > 0) {
+            char buf[256]; strncpy(buf, operands, sizeof(buf) - 1); buf[sizeof(buf) - 1] = '\0';
+            char *tok[64];
+            int n = split_commas(buf, tok, 64);
+            addr += (uint32_t)(elem_size * n);
+            continue;
         }
-        size_t len = strlen(q->text), rest = strlen(end);
-        if ((size_t)(p - line) + len + rest >= MAX_LINE_LEN) {
-            return asm_error(as, ASM_ERR_SYNTAX,
-                             "line longer than %d characters after .eqv "
-                             "substitution",
-                             MAX_LINE_LEN - 2);
-        }
-        memmove(p + len, end, rest + 1);
-        memcpy(p, q->text, len); /* and scan the text itself next */
+
+        int pseudo_size = pseudo_instruction_size(mnemonic);
+        if (pseudo_size > 0) { addr += (uint32_t)pseudo_size; continue; }
+
+        if (is_alias(mnemonic)) { addr += 4; continue; }
+
+        if (isa_find_by_mnemonic(mnemonic)) { addr += 4; continue; }
+
+        return (AsmStatus)set_err(err, lines[i].lineno, ASM_ERR_UNKNOWN_MNEMONIC,
+                                   "unknown instruction or directive '%s'", mnemonic);
     }
+
+    /* ---------------- pass 2: encode ---------------- */
+    addr = 0;
+    for (int i = 0; i < nlines; i++) {
+        char work[MAX_LINE_LEN];
+        strncpy(work, lines[i].text, sizeof(work) - 1); work[sizeof(work) - 1] = '\0';
+
+        char label[64], mnemonic[32], operands[256];
+        tokenize_line(work, label, mnemonic, operands);
+        (void)label; /* already recorded in pass 1 */
+
+        if (!mnemonic[0]) continue;
+
+        if (strcmp(mnemonic, ".align") == 0) {
+            long n = strtol(operands, NULL, 0);
+            if (addr % (uint32_t)n != 0) addr += (uint32_t)n - (addr % (uint32_t)n);
+            continue;
+        }
+        if (is_pseudo_directive(mnemonic)) continue;
+
+        int elem_size = directive_element_size(mnemonic);
+        if (elem_size > 0) {
+            char buf[256]; strncpy(buf, operands, sizeof(buf) - 1); buf[sizeof(buf) - 1] = '\0';
+            char *tok[64];
+            int n = split_commas(buf, tok, 64);
+            for (int k = 0; k < n; k++) {
+                int32_t v;
+                if (strcmp(mnemonic, ".float") == 0) {
+                    /* strtof rounds the decimal literal to nearest-even;
+                     * memcpy (not a pointer cast) takes its bit pattern. */
+                    char *endp;
+                    float fv = strtof(tok[k], &endp);
+                    if (endp == tok[k] || *endp != '\0') {
+                        return (AsmStatus)set_err(err, lines[i].lineno, ASM_ERR_BAD_OPERAND,
+                                                   "'%s' is not a floating-point literal", tok[k]);
+                    }
+                    uint32_t fb;
+                    memcpy(&fb, &fv, sizeof fb);
+                    v = (int32_t)fb;
+                } else {
+                    int st_ok = parse_value(tok[k], &st, addr, 0, &v, err, lines[i].lineno);
+                    if (st_ok != ASM_OK) return (AsmStatus)st_ok;
+                }
+                MemStatus ms;
+                if (elem_size == 4) ms = memory_write_word(mem, addr, (uint32_t)v);
+                else if (elem_size == 2) ms = memory_write_half(mem, addr, (uint16_t)v);
+                else ms = memory_write_byte(mem, addr, (uint8_t)v);
+                if (ms != MEM_OK) return (AsmStatus)set_err(err, lines[i].lineno, ASM_ERR_MEMORY,
+                                                             "data directive writes past end of memory");
+                addr += (uint32_t)elem_size;
+            }
+            continue;
+        }
+
+        int pseudo_size = pseudo_instruction_size(mnemonic);
+        if (pseudo_size > 0) {
+            int st_ok = assemble_pseudo(mnemonic, operands, &st, addr, mem, err, lines[i].lineno);
+            if (st_ok != ASM_OK) return (AsmStatus)st_ok;
+            addr += (uint32_t)pseudo_size;
+            continue;
+        }
+
+        if (is_alias(mnemonic)) {
+            char real[32], real_ops[256];
+            int al_ok = expand_alias(mnemonic, operands, real, real_ops, sizeof(real_ops), err, lines[i].lineno);
+            if (al_ok != ASM_OK) return (AsmStatus)al_ok;
+            strcpy(mnemonic, real);
+            strcpy(operands, real_ops);
+        }
+
+        const InstructionHandler *h = isa_find_by_mnemonic(mnemonic);
+        if (!h) {
+            return (AsmStatus)set_err(err, lines[i].lineno, ASM_ERR_UNKNOWN_MNEMONIC,
+                                       "unknown instruction or directive '%s'", mnemonic);
+        }
+        Fields f;
+        int st_ok = parse_fields(h, operands, &st, addr, &f, err, lines[i].lineno);
+        if (st_ok != ASM_OK) return (AsmStatus)st_ok;
+
+        uint32_t word = encode_instruction(h, f);
+        if (memory_write_word(mem, addr, word) != MEM_OK) {
+            return (AsmStatus)set_err(err, lines[i].lineno, ASM_ERR_MEMORY, "program too large for memory");
+        }
+        addr += 4;
+    }
+
+    int main_idx = symtab_find(&st, "main");
+    *out_entry_point = (main_idx >= 0) ? st.items[main_idx].address : 0;
     return ASM_OK;
-}
-
-/* .eqv NAME[,] TEXT: NAME stands for TEXT (the rest of the line) from the
- * next line on. A redefinition must have the same text. */
-static int d_eqv(Assembler* as, char* rest) {
-    char* name = asm_trim(rest);
-    char* p = name;
-    if (asm_symbol_start(*p)) {
-        while (asm_symbol_char(*p)) p++;
-    }
-    char* text = p;
-    while (isspace((unsigned char)*text)) text++;
-    if (*text == ',') text++;
-    text = asm_trim(text);
-    if (p == name || (*p && *p != ',' && !isspace((unsigned char)*p)) ||
-        *text == '\0') {
-        return asm_error(as, ASM_ERR_SYNTAX, "expected '.eqv name[,] text'");
-    }
-    *p = '\0';
-    if (strlen(name) >= sizeof(as->eqvs[0].name)) {
-        return asm_error(as, ASM_ERR_SYNTAX, "symbol name too long: '%s'",
-                         name);
-    }
-    for (char *w = text, *end; (w = next_word(w, &end)); w = end) {
-        if (strncmp(name, w, (size_t)(end - w)) == 0 && name[end - w] == '\0') {
-            return asm_error(as, ASM_ERR_SYNTAX,
-                             ".eqv '%s' cannot refer to itself", name);
-        }
-    }
-    Eqv* q = find_eqv(as, name, strlen(name));
-    if (q) {
-        if (strcmp(q->text, text) == 0) return ASM_OK;
-        return asm_error(as, ASM_ERR_DUPLICATE_SYMBOL,
-                         "'%s' is already defined by .eqv as '%s'", name,
-                         q->text);
-    }
-    if (as->neqvs == as->eqv_capacity) {
-        as->eqv_capacity = as->eqv_capacity ? as->eqv_capacity * 2 : 16;
-        as->eqvs =
-            realloc(as->eqvs, (size_t)as->eqv_capacity * sizeof(*as->eqvs));
-    }
-    q = &as->eqvs[as->neqvs++];
-    snprintf(q->name, sizeof(q->name), "%s", name);
-    size_t len = strlen(text);
-    q->text = malloc(len + 1);
-    memcpy(q->text, text, len + 1);
-    return ASM_OK;
-}
-
-/* ------------------------------------------------------------------ */
-/* Lines                                                              */
-/* ------------------------------------------------------------------ */
-
-/* If s starts with a label "name:" (blanks may come before the colon, as
- * in the handout and RARS), returns the colon, else NULL. */
-static char* label_colon(char* s) {
-    if (!asm_symbol_start(*s)) return NULL;
-    while (asm_symbol_char(*s)) s++;
-    while (*s == ' ' || *s == '\t') s++;
-    return *s == ':' ? s : NULL;
-}
-
-/* Consumes any "name:" label definitions at the start of the line. */
-static int take_labels(Assembler* as, char** line) {
-    char* s = *line;
-    for (;;) {
-        while (isspace((unsigned char)*s)) s++;
-        char* colon = label_colon(s);
-        if (!colon) break;
-        char* p = s;
-        while (asm_symbol_char(*p)) p++;
-        *p = '\0';
-        int st = define_label(as, s);
-        if (st != ASM_OK) return st;
-        s = colon + 1;
-    }
-    *line = s;
-    return ASM_OK;
-}
-
-/* Is the statement after the line's labels an .eqv directive? */
-static bool is_eqv(char* s) {
-    for (char* colon;; s = colon + 1) {
-        while (isspace((unsigned char)*s)) s++;
-        if (!(colon = label_colon(s))) break;
-    }
-    for (int i = 0; i < 4; i++) {
-        if (tolower((unsigned char)s[i]) != ".eqv"[i]) return false;
-    }
-    return s[4] == '\0' || isspace((unsigned char)s[4]);
-}
-
-static int assemble_line(Assembler* as, const char* source) {
-    char buf[MAX_LINE_LEN];
-    snprintf(buf, sizeof(buf), "%s", source);
-    asm_strip_comment(buf);
-    /* .eqv lines are kept as written, so the name being defined stays */
-    int st = is_eqv(buf) ? ASM_OK : expand_eqvs(as, buf);
-    if (st != ASM_OK) return st;
-
-    char* s = buf;
-    st = take_labels(as, &s);
-    if (st != ASM_OK) return st;
-    s = asm_trim(s);
-    if (*s == '\0') return ASM_OK;
-
-    char* mnemonic = s;
-    while (*s && !isspace((unsigned char)*s)) {
-        *s = (char)tolower((unsigned char)*s);
-        s++;
-    }
-    if (*s) *s++ = '\0';
-    /* the text of an .eqv is the raw rest of the line, commas included */
-    if (strcmp(mnemonic, ".eqv") == 0) return d_eqv(as, s);
-
-    static char* ops[ASM_MAX_OPERANDS];
-    int n = asm_split_operands(s, ops, ASM_MAX_OPERANDS);
-    if (n < 0) return asm_error(as, ASM_ERR_SYNTAX, "too many operands");
-
-    if (mnemonic[0] == '.') return directive(as, mnemonic, ops, n);
-    return asm_instruction(as, mnemonic, ops, n);
-}
-
-/* One walk over the whole source in the current pass. */
-static AsmStatus walk_source(Assembler* as, const SrcLine* lines, int nlines) {
-    as->walk++;
-    as->addr = 0;
-    as->end = 0;
-    as->in_text = true;
-    as->ended = false;
-    as->have_text_start = false;
-    clear_eqvs(as);
-    AsmStatus status = ASM_OK;
-    for (int i = 0; i < nlines && status == ASM_OK && !as->ended; i++) {
-        as->lineno = lines[i].lineno;
-        status = (AsmStatus)assemble_line(as, lines[i].text);
-    }
-    if (status == ASM_OK) status = (AsmStatus)asm_bind_labels(as);
-    return status;
-}
-
-static bool same_values(const Symbol* a, const Symbol* b, int n) {
-    for (int i = 0; i < n; i++) {
-        if (a[i].value != b[i].value || a[i].is_address != b[i].is_address ||
-            a[i].unresolved != b[i].unresolved) {
-            return false;
-        }
-    }
-    return true;
-}
-
-/* Can execution start at this symbol? Instructions start at even
- * addresses, so an odd label is not on one: a "main:" in .data just
- * before ".text" after odd-sized data stays where it stands, before the
- * padding. */
-static bool code_label(const Symbol* s) {
-    return s && !s->is_constant && s->value % 2 == 0;
-}
-
-AsmStatus assemble_file(const char* filename, Memory* mem, AsmResult* result,
-                        AsmError* err) {
-    err->line_number = 0;
-    err->message[0] = '\0';
-
-    SrcLine* lines = NULL;
-    int nlines = 0;
-    AsmStatus status = read_source(filename, &lines, &nlines, err);
-    if (status != ASM_OK) return status;
-
-    Assembler as;
-    memset(&as, 0, sizeof(as));
-    as.mem = mem;
-    as.err = err;
-
-    /* Pass 1 walks the source until a walk leaves every symbol as the walk
-     * before it did. Then a constant used before its definition, or
-     * computed from labels further down, has its final value everywhere,
-     * and pass 2 sees exactly the layout of the last walk. */
-    as.pass = 1;
-    for (int walks = 1;; walks++) {
-        int known = as.nsymbols;
-        size_t size = (size_t)known * sizeof(*as.symbols);
-        Symbol* before = known ? malloc(size) : NULL;
-        if (before) memcpy(before, as.symbols, size);
-        status = walk_source(&as, lines, nlines);
-        bool settled =
-            known == as.nsymbols && same_values(before, as.symbols, known);
-        free(before);
-        if (status != ASM_OK || settled || walks == MAX_PASS1_WALKS) break;
-    }
-    if (status == ASM_OK) {
-        as.pass = 2;
-        status = walk_source(&as, lines, nlines);
-    }
-
-    if (status == ASM_OK) {
-        /* entry: main, else _start (the GNU convention), else the first
-         * instruction in a .text section, else address 0 */
-        Symbol* entry = asm_find_symbol(&as, "main");
-        if (!code_label(entry)) entry = asm_find_symbol(&as, "_start");
-        if (code_label(entry)) {
-            result->entry_point = (uint32_t)entry->value;
-        } else {
-            result->entry_point = as.have_text_start ? as.text_start : 0;
-        }
-        result->end = as.end;
-    }
-
-    for (int i = 0; i < nlines; i++) free(lines[i].text);
-    free(lines);
-    free(as.symbols);
-    clear_eqvs(&as);
-    free(as.eqvs);
-    return status;
 }

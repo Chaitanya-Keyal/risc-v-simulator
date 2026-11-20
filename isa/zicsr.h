@@ -1,11 +1,12 @@
 #ifndef ZICSR_H
 #define ZICSR_H
 
-/* Registers the CSR instructions csrrw, csrrs, csrrc and their immediate
- * forms. They are serializing (ExecuteFn style): a CSR such as frm changes
- * how later instructions behave, so the pipeline runs a CSR instruction only
- * when every older instruction has finished, and starts younger ones only
- * after it has committed. See core/csr.c for the CSRs that exist. */
+/* Registers the Zicsr instructions (csrrw, csrrs, csrrc, csrrwi, csrrsi,
+ * csrrci). Only the floating-point CSRs exist in this simulator:
+ *   0x001 fflags   accrued exception flags (fcsr bits 4:0)
+ *   0x002 frm      dynamic rounding mode   (fcsr bits 7:5)
+ *   0x003 fcsr     both
+ * Any other CSR number makes the instruction illegal. */
 void register_zicsr(void);
 
 #endif /* ZICSR_H */
