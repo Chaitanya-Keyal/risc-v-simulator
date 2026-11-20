@@ -26,7 +26,8 @@ static void usage(const char *prog) {
         "  --hazard NAME        pipeline hazard unit: %s (default forward)\n"
         "  --predictor NAME     branch predictor: %s (default 2bit)\n"
         "  --max-cycles N       cycle limit for --batch mode (default %llu)\n"
-        "  --mem-size N         memory size in bytes (default %u)\n",
+        "  --mem-size N         memory size in bytes (default %u)\n"
+        "an option that is not understood is reported and ignored\n",
         prog, hazard_names(), bp_names(), (unsigned long long)DEFAULT_MAX_CYCLES, DEFAULT_MEM_SIZE);
 }
 
@@ -52,25 +53,29 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--single-cycle") == 0) {
             single_cycle = 1;
         } else if (strcmp(argv[i], "--hazard") == 0 && i + 1 < argc) {
-            pcfg.hazard = hazard_find(argv[++i]);
-            if (!pcfg.hazard) {
-                fprintf(stderr, "unknown hazard unit '%s' (available: %s)\n", argv[i], hazard_names());
-                return 1;
+            const HazardDetector *hazard = hazard_find(argv[++i]);
+            if (hazard) {
+                pcfg.hazard = hazard;
+            } else {
+                fprintf(stderr, "warning: unknown hazard unit '%s' ignored (available: %s)\n",
+                        argv[i], hazard_names());
             }
         } else if (strcmp(argv[i], "--predictor") == 0 && i + 1 < argc) {
-            pcfg.predictor = bp_find(argv[++i]);
-            if (!pcfg.predictor) {
-                fprintf(stderr, "unknown branch predictor '%s' (available: %s)\n", argv[i], bp_names());
-                return 1;
+            const BranchPredictor *predictor = bp_find(argv[++i]);
+            if (predictor) {
+                pcfg.predictor = predictor;
+            } else {
+                fprintf(stderr, "warning: unknown branch predictor '%s' ignored (available: %s)\n",
+                        argv[i], bp_names());
             }
         } else if (strcmp(argv[i], "--max-cycles") == 0 && i + 1 < argc) {
             max_cycles = strtoull(argv[++i], NULL, 0);
         } else if (strcmp(argv[i], "--mem-size") == 0 && i + 1 < argc) {
             mem_size = (uint32_t)strtoul(argv[++i], NULL, 0);
         } else {
-            fprintf(stderr, "unrecognized option '%s'\n", argv[i]);
-            usage(argv[0]);
-            return 1;
+            /* A warning, not an error: a stray word on a command line built
+             * by a script must not keep the program from running. */
+            fprintf(stderr, "warning: unrecognized option '%s' ignored\n", argv[i]);
         }
     }
 
