@@ -165,11 +165,12 @@ def counter_problems(dump: Dump) -> list[str]:
     """Checks the relations that tie a pipeline run's counters together.
 
     Every redirect squashes exactly two wrong-path instructions, and a
-    redirect is a mispredicted branch or a jalr. For a program that runs to
-    its exit, the cycles add up too: every retired instruction spends one
-    cycle in WB, the first one gets there in cycle 5, every stall adds a
-    cycle and every redirect two. (After a fault or at the cycle limit the
-    sum does not hold: instructions that never retire were counted.)
+    redirect is a mispredicted branch or a jalr. The cycles add up too:
+    every retired instruction spends one cycle in WB, the first one gets
+    there in cycle 5, every stall adds a cycle and every redirect two. A
+    run that ends in a fault spends one more cycle, the faulting
+    instruction's own in WB, where it is raised instead of retiring. (At
+    the cycle limit there is no such sum: the run stops mid-flight.)
     """
     c = dump.counters
     if "retired" not in c:
@@ -184,10 +185,12 @@ def counter_problems(dump: Dump) -> list[str]:
         )
     if c["mispredicts"] > c["branches"]:
         problems.append(f"mispredicts = {c['mispredicts']} > branches = {c['branches']}")
-    if dump.status == "ECALL_EXIT":
-        expected = c["retired"] + 4 + c["stalls"] + 2 * c["redirects"]
+    if dump.status != "RUNNING":
+        ends = 4 if dump.status == "ECALL_EXIT" else 5
+        expected = c["retired"] + ends + c["stalls"] + 2 * c["redirects"]
         if c["cycles"] != expected:
             problems.append(
-                f"cycles = {c['cycles']}, but retired + 4 + stalls + 2 x redirects = {expected}"
+                f"cycles = {c['cycles']}, but retired + {ends} + stalls + 2 x redirects"
+                f" = {expected}"
             )
     return problems

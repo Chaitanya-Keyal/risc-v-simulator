@@ -61,7 +61,9 @@ Independently of any annotation, every pipeline run must satisfy
 ```
 squashed = 2 x redirects
 mispredicts <= redirects <= mispredicts + jalr
-cycles = retired + 4 + stalls + 2 x redirects      (for a program that runs to its exit)
+cycles = retired + 4 + stalls + 2 x redirects      (a program that runs to its exit)
+cycles = retired + 5 + stalls + 2 x redirects      (one that ends in a fault: the
+                                                    faulting instruction's cycle in WB)
 ```
 
 and, with a hazard unit, retire exactly as many instructions as the
