@@ -61,7 +61,7 @@ clean:
 
 .PHONY: check fuzz submission
 
-# Everything that must pass before a submission (about half a minute).
+# Everything that must pass before a submission (about 20 seconds).
 check: $(BIN)
 	python3 tests/run_tests.py
 	python3 tests/check_fp.py
@@ -78,13 +78,14 @@ fuzz: $(BIN)
 # with this Makefile at its top. It is made from the last commit (commit
 # first), without the course's own files, and then graded by the course's
 # evaluator exactly as the final evaluation does it.
-# Example: make submission ID1=2023B3A70280H ID2=2024A7PS0178H
+# Example: make submission ID1=<student id 1> ID2=<student id 2>
 SUBMISSION = Final_$(ID1)_$(ID2)
 submission:
 	@test -n "$(ID1)" -a -n "$(ID2)" || \
 	    { echo "usage: make submission ID1=<student id 1> ID2=<student id 2>"; exit 1; }
 	@test -z "$$(git status --porcelain)" || \
-	    { echo "error: uncommitted changes would be left out of the zip: commit first"; exit 1; }
+	    { echo "error: the zip is made from the last commit, and these changes are not in it:"; \
+	      git status --short; echo "commit them (or remove them) first"; exit 1; }
 	rm -f $(SUBMISSION).zip
 	git archive --format=zip --prefix=$(SUBMISSION)/ -o $(SUBMISSION).zip HEAD -- . \
 	    ':(exclude)tests/evaluator' ':(exclude)docs/handout'
