@@ -1,5 +1,7 @@
 # Python is only used for the test tooling under tests/.
 line-length = 100
+# the oldest Python the scripts are tested with
+target-version = "py310"
 # the course's evaluator, kept exactly as handed out
 extend-exclude = ["tests/evaluator"]
 

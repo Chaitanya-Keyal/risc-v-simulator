@@ -55,4 +55,44 @@ memcheck: $(BIN)
 clean:
 	rm -f $(OBJS) $(DEPS) $(BIN)
 
+# ---------------------------------------------------------------------
+# Checks and packaging (not needed to build; see RUNNING.md)
+# ---------------------------------------------------------------------
+
+.PHONY: check fuzz submission
+
+# Everything that must pass before a submission (about half a minute).
+check: $(BIN)
+	python3 tests/run_tests.py
+	python3 tests/check_fp.py
+	python3 tests/check_reference.py
+	python3 tests/check_evaluator.py
+
+# Random programs under every model. Example: make fuzz COUNT=2000 SEED=7
+COUNT ?= 500
+SEED  ?= 1
+fuzz: $(BIN)
+	python3 tests/fuzz.py --count $(COUNT) --seed $(SEED)
+
+# The zip to submit: Final_<ID1>_<ID2>.zip, holding one folder of that name
+# with this Makefile at its top. It is made from the last commit (commit
+# first), without the course's own files, and then graded by the course's
+# evaluator exactly as the final evaluation does it.
+# Example: make submission ID1=2023B3A70280H ID2=2024A7PS0178H
+SUBMISSION = Final_$(ID1)_$(ID2)
+submission:
+	@test -n "$(ID1)" -a -n "$(ID2)" || \
+	    { echo "usage: make submission ID1=<student id 1> ID2=<student id 2>"; exit 1; }
+	@test -z "$$(git status --porcelain)" || \
+	    { echo "error: uncommitted changes would be left out of the zip: commit first"; exit 1; }
+	rm -f $(SUBMISSION).zip
+	git archive --format=zip --prefix=$(SUBMISSION)/ -o $(SUBMISSION).zip HEAD -- . \
+	    ':(exclude)tests/evaluator' ':(exclude)docs/handout'
+	@out=$$(cd tests/evaluator && \
+	    python3 evaluate.py ../../$(SUBMISSION).zip sample.s sample.txt --verbose); \
+	    echo "$$out"; \
+	    echo "$$out" | grep -q "register state match= 100% ,counter match = 100%" || \
+	    { echo "error: $(SUBMISSION).zip does not get full marks on the sample"; exit 1; }
+	@echo "$(SUBMISSION).zip is ready to submit"
+
 -include $(DEPS)
