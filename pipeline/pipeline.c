@@ -353,8 +353,9 @@ static void stage_if(PipelineState *p, const Memory *mem, const ExOutcome *o, in
         return;
     }
     if (o->redirect) {
-        /* The word fetched this cycle is on the wrong path too. The right
-         * one is fetched next cycle. */
+        /* The instruction at fetch_pc, in IF this cycle, is on the wrong
+         * path too: it is squashed without being fetched, and fetch
+         * restarts at the right address in the next cycle. */
         p->stats.squashed++;
         f->valid = 0;
         p->fetch_pc = o->target;
