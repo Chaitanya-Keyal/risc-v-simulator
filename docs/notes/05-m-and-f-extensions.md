@@ -1,4 +1,4 @@
-# The M and F extensions, and Zicsr
+# 05. The M and F extensions, and Zicsr
 
 This note covers the three extensions the simulator adds to RV32I: M
 (integer multiply and divide, `isa/rv32m.c`), F (single-precision floating
@@ -1063,8 +1063,10 @@ handler. `tests/programs/timing/fused_third_operand.s` loads the addend
 right before the `fmadd.s`: with `--hazard forward` that is 1 stall and 16
 cycles for 11 instructions, with `--hazard stall` 8 stalls and 23 cycles,
 and both compute 0x41200000 (2 x 3 + 4 = 10). With `--hazard none` the
-`fmadd.s` reads its three operands before the loads have written them and
-the result is 0, as it must be without a hazard unit.
+`fmadd.s` reads `ft1` and `ft2` before their loads have written them, so
+both are still 0 and the result is 0 whatever `ft0` holds (its load has
+written it, through a stale base address), as it must be without a hazard
+unit.
 
 ### 4.3 Loads and stores go through MEM
 

@@ -61,7 +61,7 @@ clean:
 
 .PHONY: check fuzz submission
 
-# Everything that must pass before a submission (about 20 seconds).
+# Everything that must pass before a submission (under half a minute).
 check: $(BIN)
 	python3 tests/run_tests.py
 	python3 tests/check_fp.py

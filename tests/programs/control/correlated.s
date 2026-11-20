@@ -1,7 +1,8 @@
 # Branch-predictor workload: correlated branches. Over 200 iterations, with
 # x = i & 1 and y = (i >> 1) & 1, several branches test the same or related
 # conditions, so the outcome of one tells the next. A predictor that keeps
-# one entry per branch cannot use that: to it each of them just alternates.
+# one entry per branch cannot use that: to it each of them is a short
+# periodic pattern (period 2 for x, period 4 for x && y and for x || y).
 #   if (x) s0 += 1;  if (x) s1 += 2;  if (x && y) s2 += 1;  if (x || y) s3 += 1
 #
 # @expect s0=100 s1=200 s2=50 s3=150

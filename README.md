@@ -20,14 +20,18 @@ make                                   # builds ./rvsim, no warnings
 ./rvsim tests/evaluator/sample.s --batch          # forward unit + 2-bit predictor (the defaults)
 ./rvsim prog.s --batch --hazard stall --predictor btfn
 ./rvsim prog.s --batch --single-cycle
-make check                             # every test
+make check                             # the four test scripts (tests/README.md)
 ```
+
+`tests/evaluator/` (the course's evaluator package) and `docs/handout/`
+(its handouts) are kept in the repository but left out of the submission
+zip.
 
 ## What is ours
 
 The course's base as handed out is one commit of this repository
 (`chore: import the course's updated base as given`), so `git diff` from
-it shows exactly what was written here:
+it shows exactly which code was written here:
 
 | File | What we wrote |
 |---|---|
@@ -40,7 +44,7 @@ it shows exactly what was written here:
 | `isa/rv32f.c` | the 26 F-extension instructions: rounding modes, exception flags, NaN rules, conversions |
 | `isa/zicsr.c` | the 6 CSR instructions on `fflags`, `frm`, `fcsr` |
 | `main.c` | one change: an option that is not understood is a warning, not an error |
-| `tests/`, `docs/`, the `check`, `fuzz` and `submission` targets of the `Makefile` | all of it, except `tests/evaluator/` and `tests/reference/` (the course's) |
+| `tests/`, `docs/`, the `check`, `fuzz` and `submission` targets of the `Makefile` | all of it, except `tests/evaluator/`, `tests/reference/` and `docs/handout/` (the course's; `docs/handout/README.md` is ours) |
 
 Everything else (`core/`, `assembler/`, `ui/`, `isa/rv32i_base.c`, the
 headers in `pipeline/`, the rest of `main.c` and of the `Makefile`) is the
@@ -96,7 +100,8 @@ isa/                 the instructions: rv32i_base.c, rv32m.c, rv32f.c, zicsr.c
 pipeline/            pipeline.c (latches, stages, statistics), control.c,
                      hazard*.c (the hazard units), bp_*.c and branch_predictor.c (the predictors)
 ui/                  the course's reference ui/: register dump, --trace, the debugger
-tests/               test programs and the scripts that check them (tests/README.md)
+tests/               test programs and the scripts that check them (tests/README.md);
+                     tests/evaluator/ is the course's evaluator package (not in the zip)
 docs/notes/          how it all works, written to study from
-docs/handout/        the course's original documentation of the base
+docs/handout/        the course's original documentation of the base (not in the zip)
 ```

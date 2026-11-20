@@ -74,8 +74,8 @@ handlers as the single-cycle model.
 **Hazard units** (`--hazard`, default `forward`). `forward`: operands from
 EX/MEM or MEM/WB, and one stall when an instruction uses the value loaded
 by the instruction right before it. `stall`: no forwarding; an instruction
-waits in ID until its producers have left MEM (2 cycles behind its
-producer at distance 1, 1 cycle at distance 2). `none`: neither, so values
+waits in ID until its producers have left MEM (2 stall cycles at
+distance 1, 1 at distance 2). `none`: neither, so values
 can be stale, on purpose. Registers are numbered in one space (x1..x31 are
 1..31, f0..f31 are 32..63), so f registers take the same paths.
 

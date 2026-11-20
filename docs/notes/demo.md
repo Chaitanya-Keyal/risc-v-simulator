@@ -20,9 +20,11 @@ with short answers and where to find the details, follows.
   `pipeline/hazard_forward.c`, `pipeline/bp_static.c`,
   `pipeline/bp_dynamic.c`, `isa/rv32m.c`, `isa/rv32f.c`, `isa/zicsr.c`.
 
-Run everything from the repository root, in a terminal at least 100
-columns wide. `make check` can take up to a minute: start it in a second
-terminal before the demo, or show its output at the end.
+Run everything from the root of the git repository (an unzipped
+submission has no `tests/evaluator/`: use the student package's
+`sample.s` there), in a terminal at least 100 columns wide. `make check`
+takes under half a minute: start it in a second terminal before the demo,
+or show its output at the end.
 
 ## 1. Build (30 s)
 
@@ -217,7 +219,8 @@ status = RUNNING   cycles = 3
 
 Say: "A step is one clock cycle. In the pipeline a breakpoint fires when
 IF is about to fetch that address; the instructions ahead of it are
-still in flight, so `regs` shows only what has retired: here `t0` is
+still in flight, so `regs` shows the registers as of the last retired
+instruction (only `fcsr` can be ahead: it is written in EX): here `t0` is
 still 0, because the `addi t0, x0, 3` at 0x0 reaches WB only in cycle
 5." (Note 01, section 13.)
 
@@ -341,9 +344,19 @@ in a contrived case (a branch whose target is pc + 4). Note 04, section 6.
 
 **How does the 2-bit counter work, and why start at 1?** 0-3, predict
 taken at 2 or more, one step towards each outcome, saturating at 0 and
-3. Starting at 1 (weakly not taken) costs one mispredict for an
-always-taken branch and none for a never-taken one. Note 04, section 5;
-`update_2bit()`.
+3. It starts at 1 (weakly not taken) because the course's base says so
+(the given `reset_2bit()` sets `CTR_WEAK_NOT_TAKEN`, as Lab Sheet 4
+does), and the graded counters must match the reference. The effect: one
+mispredict for an always-taken branch, none for a never-taken one. Note
+04, section 5; `update_2bit()`.
+
+**Why does `cycles = retired + 4 + stalls + 2 x redirects` hold?** The
+first instruction reaches WB in cycle 5, so 4 cycles pass before anything
+retires. After that WB retires one instruction per cycle unless it holds
+a bubble, and every bubble comes from a stall (one per stalled cycle) or
+a redirect (its two squashed instructions). The exit `ecall` retires in
+the last cycle. A run that ends in a fault takes one cycle more, the
+faulting instruction's own in WB. Note 02, section 11.
 
 **What is aliasing?** The table has 64 entries indexed by pc[7:2], so
 branches 256 bytes apart share one; `tests/programs/timing/predictor_aliasing.s`
@@ -357,8 +370,8 @@ the register file. Note 04, section 8.3. (`forwards` is not graded.)
 answers as the reference simulator's?** The course's lab 3 sample tests
 include `--hazard none` runs with the reference's (wrong) output.
 `python3 tests/check_reference.py` builds a copy of the simulator with
-the one difference of that earlier design (`jal` resolved in EX instead
-of IF) and runs it with `--predictor not-taken`: all three `none` runs
+`jal` resolved in EX instead of IF and runs it with `--predictor
+not-taken`, the two differences of that earlier design: all three `none` runs
 match in full (registers, `pc`, status, message, printed output,
 counters). The default build prints `510791113` for `h3_kernel` under
 `none` rather than the golden's `510791112` because its timing differs
@@ -391,4 +404,7 @@ otherwise forward the loaded word). Note 03, section 3; `reg_or_none()`.
 **How would you add another hazard unit or predictor?** Write a
 `HazardDetector` (or `BranchPredictor`) and add it to the table in
 `pipeline/hazard.c` (or `pipeline/branch_predictor.c`); `--hazard` and
-`--predictor` find it by name. Nothing else changes.
+`--predictor` find it by name. Nothing in the pipeline changes. The new
+file also needs its `extern` in `hazard.h` (or `branch_predictor.h`), a
+line in the `Makefile`'s `SRCS`, and its name in the `hazard_names()` (or
+`bp_names()`) string that the usage message prints.

@@ -317,9 +317,9 @@ static void exec_lw(CPUState *c, Memory *m, DecodedInstr *i) {
 ```
 
 The pattern: read the sources through the accessors, compute, write the
-destination; a branch or jump writes `next_pc` only when it changes the
-flow; a failure sets `status`, `fault_addr` and `fault_msg` (`mem_fault()`
-does that) and returns without writing anything.
+destination; a branch writes `next_pc` only when it is taken, a jump
+always does; a failure sets `status`, `fault_addr` and `fault_msg`
+(`mem_fault()` does that) and returns without writing anything.
 
 Our handlers follow the same pattern:
 
@@ -396,8 +396,8 @@ What it does:
 * **Syntax**: comments start with `#` or `//`; mnemonics are not case
   sensitive; registers are `x0`-`x31`, the ABI names, `fp` (= `s0`),
   `f0`-`f31` and the FP ABI names; a label may share its line with an
-  instruction; branch and jump operands are labels, turned into
-  pc-relative offsets.
+  instruction; a label as a branch or jump operand is turned into a
+  pc-relative offset, while a number there is taken as the offset itself.
 * **`li` and `la` are always two instructions**, `lui rd, upper` then
   `addi rd, rd, lower`, even when the value would fit one `addi`. Pass 1
   must know the size of every line before any value is known (`li t0,
@@ -560,9 +560,9 @@ squashed        = 6
 In order:
 
 1. `assembled ... ok. entry point = ...` (from `main()`), then whatever
-   the program printed (`121`). `run_batch()` starts with a newline, which
-   ends the program's last output line (or leaves an empty line if it
-   printed nothing).
+   the program printed (`121`). After the last cycle `run_batch()` prints a
+   newline, which ends the program's last output line (or leaves an empty
+   line if it printed nothing).
 2. The x registers, column by column (x0-x7 down the first column), each
    as `x<n>/<ABI name>=0x<hex>`.
 3. The f registers as raw bit patterns (0x3fc00000 is 1.5, 0x7fc00000
@@ -627,8 +627,11 @@ single-cycle machine that is the next instruction to execute. In the
 pipeline, `pipeline_step()` sets `cpu->pc` to `fetch_pc` after every
 cycle, so a breakpoint stops the run when IF is about to FETCH that
 address: the instruction has not executed yet, and the instructions ahead
-of it are still in flight. `regs` then shows only what has retired. A
-session on `tests/programs/timing/loop_predictors.s` (input piped in):
+of it are still in flight. `regs` then shows the x and f registers as of
+the last instruction that retired; `fcsr` is the exception, since it is
+written in EX and already includes every instruction that has passed EX
+(as at a `--max-cycles` stop). A session on
+`tests/programs/timing/loop_predictors.s` (input piped in):
 
 ```
 $ printf 'break 0xc\nrun\npipe\nstep\nmem 0x0 32\nquit\n' | ./rvsim tests/programs/timing/loop_predictors.s

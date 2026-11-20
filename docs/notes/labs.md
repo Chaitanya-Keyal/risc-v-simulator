@@ -43,7 +43,7 @@ two sheets, and both use the names t1 to t4. `t1_counted_loop.s`,
 `grep -rn "TODO(lab" .` in the course's skeleton lists the markers. The
 repository's history has the skeleton as handed out as one commit
 (`chore: import the course's updated base as given`), so `git diff` from
-that commit shows exactly what was written here.
+that commit shows exactly which code was written here.
 
 | marker | where, in the skeleton | filled in here by |
 |---|---|---|
@@ -155,7 +155,8 @@ outcome per entry, starting not taken) and the 2-bit saturating counter
 and 3), and for an account of every cycle lost to control, with
 `cycles = retired + 4 + 2 x redirects + stalls` and `redirects =
 mispredicts + jalr`: `jal` is redirected in IF for nothing and `jalr` is
-never predicted.
+never predicted. (Here, strictly, `redirects <= mispredicts + jalr`: a
+`jalr` whose target is the next instruction is not a redirect.)
 
 This is the final design, and the sheet's figures are reproduced. The four
 programs in `tests/programs/labsheets/` rebuilt from the sheet pin them

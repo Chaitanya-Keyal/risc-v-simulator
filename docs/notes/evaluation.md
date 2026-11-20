@@ -72,9 +72,9 @@ byte, and every one of the course's sample-test goldens.
    and `--trace` are removed. With no `# RUN:` line there are no options,
    which means the defaults, `--hazard forward --predictor 2bit`.
 6. **Runs** `./rvsim prog.s --batch <options>` in the temporary folder (the
-   program is copied there as `prog.s`), with standard input closed and a
-   10 s limit. If it runs longer, is killed by a signal, or exits with a
-   code other than 0, the result is printed as
+   program is copied there as `prog.s`), with standard input empty
+   (`/dev/null`) and a 10 s limit. If it runs longer, is killed by a
+   signal, or exits with a code other than 0, the result is printed as
    `register state match= 0% ,counter match = 0%` with the reason, and the
    script exits with code 1.
 7. **Compares.** Every graded register of the run against the expected
@@ -181,7 +181,7 @@ Upload the zip as it is.
 | the tree builds with the reference `ui/` | `ui/` is the reference `ui/`, byte for byte, and `core/` (the course's) provides everything it uses; `tests/check_evaluator.py` checks both and builds with `evaluate.py`'s own `prepare_and_build()` |
 | a clean build from a copy, with no pre-built files | the `Makefile` builds every object from source; a clean copy builds with no warning under `-Wall -Wextra` |
 | the options of any `# RUN:` line | `main.c` accepts all of them; an option it does not understand is a warning on standard error, never an error, so a stray word cannot make the run exit with code 1 (`assumptions.md`) |
-| `--batch` never waits for input | `run_batch()` (the course's `ui/`) reads nothing; the scripts here run every program with standard input closed, as `evaluate.py` does |
+| `--batch` never waits for input | `run_batch()` (the course's `ui/`) reads nothing; the scripts here run every program with standard input empty (`/dev/null`), as `evaluate.py` does |
 | 10 s per run | an endless loop stops at the default limit of 1,000,000 cycles; that takes about 0.2 s in the pipeline here |
 | the dump format | printed by the reference `ui/`; the statistics block is the course's `pipeline_format_stats()`, unchanged |
 | the right registers and counters | `tests/check_evaluator.py`, `tests/check_reference.py` and the evidence in section 7 |
@@ -242,15 +242,17 @@ deletes the one line of `predict_next()` that makes IF redirect a `jal`,
 builds that copy, and runs it with `--predictor not-taken` (and
 `--hazard none` for lab 2, which had no hazard unit). Every one of the 12
 lab 2 and lab 3 pipeline goldens then matches exactly (their older
-statistics block has no `branches`, `mispredicts`, `jal` or `jalr` lines;
-every counter it has is compared), and the 6 single-cycle goldens of those
+statistics blocks have no `branches`, `mispredicts`, `jal` or `jalr`
+lines, and lab 2's none for `stalls` or `forwards` either; every counter
+they have is compared), and the 6 single-cycle goldens of those
 labs match `./rvsim` itself. Among them are the three lab 3 runs without a
 hazard unit, which compute wrong values on purpose: stale registers send
 each of them into an `ILLEGAL_INSTRUCTION` fault, one of them at the odd
 address 0x0000000a, and the pc, the fault message, the registers and the
 counters all match. That shows the stale-value, fault and counter behaviour
-of this pipeline is the reference's, and that the earlier designs differ
-from the final one in those two points only. The final line:
+of this pipeline is the reference's, and that on these 12 runs the
+earlier designs show no difference from the final one other than those
+two. The final line:
 
 ```
 50/50 reference runs match the course's sample tests

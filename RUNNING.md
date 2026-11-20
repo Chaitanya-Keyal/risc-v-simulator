@@ -1,7 +1,10 @@
 # Running the simulator: submission, demo and tests
 
 Everything needed to submit, build, run and check the simulator. Every
-number below is printed by the simulator itself and checked by `make check`.
+simulator output quoted below was produced by `./rvsim` on the current
+code, and `make check` re-checks most of it (not the `h3_kernel` pipeline
+figures of section 5: the course's lab 3 goldens come from an earlier
+design).
 
 ## 1. Submitting
 
@@ -20,7 +23,8 @@ make submission ID1=<student id 1> ID2=<student id 2>
 The zip holds one folder, `Final_<ID1>_<ID2>/`, with the `Makefile` at its
 top. It is made from the last commit (`git archive HEAD`, so commit first:
 the command refuses to run with uncommitted changes), without the course's
-own evaluator package, and is then graded by the course's `evaluate.py`
+evaluator package (`tests/evaluator/`) and handouts (`docs/handout/`), and
+is then graded by the course's `evaluate.py`
 exactly as the final evaluation does it. Upload the file as it is; do not
 unzip and re-zip it.
 
@@ -41,8 +45,9 @@ python3 evaluate.py Final_<ID1>_<ID2>.zip sample.s sample.txt --verbose
 | compares the registers the test's `# GRADE:` line selects: `int` = `x1`-`x31`, `pc` (32 values); `int+fp` = those plus `f0`-`f31`, `fcsr` (65 values) | the dump is printed by the reference `ui/` |
 | compares the counters `cycles, retired, stalls, branches, mispredicts, jal, jalr, redirects, squashed` (with `--single-cycle` only `cycles`) | the statistics block is the course's `pipeline_format_stats()`, unchanged |
 
-A simulator that crashes, exits with an error or runs longer than 10 s
-scores 0 on that test.
+A run that crashes, exits with an error or takes longer than 10 s is
+graded 0% on registers and on counters: under the scheme below, the
+minimum for that test (3 + 2 marks).
 
 ### The marking scheme
 
@@ -130,7 +135,9 @@ and only these pseudo-instructions: `li`, `la` (both always `lui` +
 `addi`), `mv`, `nop`, `ret`, `j`, `fmv.s`, `fneg.s`, `fabs.s`, `frcsr`,
 `fscsr`, `frrm`, `fsrm`, `frflags`, `fsflags`, `fsrmi`, `fsflagsi`, `csrr`,
 `csrw`, `csrs`, `csrc`, `csrwi`, `csrsi`, `csrci`. There is no `beqz`,
-`bnez`, `bgt`, `call`, `not`, `.string` or `.space`.
+`bnez`, `bgt`, `call`, `jr`, `not`, `.string` or `.space`, and `jal` and
+`jalr` take every operand: `jal ra, label` (not `jal label`) and
+`jalr ra, 0(t0)` (not `jalr t0`).
 
 Code and data share one address space that starts at 0, in the order of
 the source file, and the program starts at the label `main`. All registers
@@ -139,6 +146,9 @@ Memory is 1 MB. `ecall` with `a7 = 1` prints the integer in `a0`, with
 `a7 = 10` it exits; any other value is ignored with a warning.
 
 ## 5. The demo
+
+In the repository (in an unzipped submission, use the student package's
+`sample.s` for the first line):
 
 ```bash
 ./rvsim tests/evaluator/sample.s --batch          # the evaluator's sample: prints 121, 85 cycles
@@ -162,7 +172,7 @@ done
 make check
 ```
 
-About 20 seconds. Every script prints a summary line, and all of them
+Under half a minute. Every script prints a summary line, and all of them
 must pass (the counts grow as tests are added, and the time varies):
 
 ```
@@ -185,18 +195,20 @@ What that covers:
   single-cycle model and all 12 hazard unit x predictor combinations. With
   a hazard unit the program must end as the expectations written in its
   comments say, exactly as the single-cycle model ends it; the counters
-  must add up, and equal the values worked out by hand in the comments of
-  the programs in `tests/programs/timing/`.
+  must add up, and equal the values that 28 programs pin in their
+  comments (worked out by hand, as in `tests/programs/timing/`, or taken
+  from the course's lab sheets, as in `tests/programs/labsheets/`).
 * `tests/check_fp.py`: every floating-point instruction, under every
   rounding mode, against results computed with exact arithmetic.
 * `tests/check_reference.py`: the course's sample tests
   (`tests/reference/`) against the reference simulator's own output, in
   full: registers, counters, messages, what each program prints, and the
-  course's table of cycle counts. The lab 2 and lab 3 goldens come from
-  the earlier designs of those labs (no branch prediction, `jal` resolved
-  in EX), so for them the script builds a copy of the simulator with `jal`
-  resolved in EX and runs it with `--predictor not-taken`; all of them
-  match, including the deliberately wrong runs without a hazard unit.
+  course's table of cycle counts. The lab 2 and lab 3 pipeline goldens
+  come from the earlier designs of those labs, which differ in two ways
+  (no branch prediction, `jal` resolved in EX), so for them the script
+  builds a copy of the simulator with `jal` resolved in EX and runs it
+  with `--predictor not-taken`; all of them match, including the
+  deliberately wrong runs without a hazard unit.
 * `tests/check_evaluator.py`: the course's evaluator (`tests/evaluator/`).
   `ui/` must be the reference `ui/`; the repository is built exactly as
   `evaluate.py` builds it; the sample and every lab 4 and lab 5 sample test
@@ -244,7 +256,7 @@ write what it must compute in comments (`tests/README.md` has the format):
 |---------|------------|
 | `./rvsim: No such file` | run `make` first |
 | `make submission` says usage | give both ids: `make submission ID1=... ID2=...` |
-| `make submission` says uncommitted changes | commit them (`git add -A && git commit`), then run it again |
+| `make submission` lists uncommitted changes | commit what belongs in the submission (`git add <files> && git commit`) and delete scratch files, then run it again |
 | the evaluator says `Cannot build from source` | run `make check`: it builds exactly as the evaluator does and says why |
 | `assembly error (line N): unknown instruction or directive` | the course's assembler has few pseudo-instructions (section 4): write the real instruction, e.g. `bne t0, x0, loop` for `bnez t0, loop` |
 | `status = MEM_FAULT` at an address like `0xfffffffc` | the program uses the stack but never set `sp` (it starts at 0): add `lui sp, 0x10` at the start |

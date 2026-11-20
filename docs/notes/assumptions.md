@@ -101,9 +101,10 @@ after:
 (43 instructions retire in each; `branches = 10`, `jalr = 5`.) With
 `1bit` and `2bit` the `beq` updates entry 3 as "not taken" right before
 every `bne`, so the entry never predicts taken when the `bne` looks it up,
-and the `bne` misses all four of its taken executions. With one more
-`nop` before `probe`, so that the `beq` moves to 0x110 (entry 4), `1bit`
-and `2bit` give 61 cycles and 2 mispredicts. Since IF fetches the same
+and the `bne` misses all four of its taken executions. With a fourth
+`nop` in `probe` (after the label: before `.align 256` it would change
+nothing), the `beq` moves to 0x110 (entry 4), and `1bit` and `2bit` give
+61 cycles and 2 mispredicts. Since IF fetches the same
 address either way, "taken to pc + 4" and "not taken" are the same event
 for the pipeline, and treating them alike is consistent.
 
@@ -263,9 +264,10 @@ programs must respect them.
   instruction. A program whose first line of data is `.byte 1` starts
   `main` at address 1, and it runs (fetches are byte by byte), until a
   `jalr`: `jalr` clears bit 0 of its target, so a `ret` to the odd return
-  address lands one byte early. Such a program ends in
-  `ILLEGAL_INSTRUCTION` at `pc = 0x00000008` (the word that starts there)
-  in both models. Put `.align 4` before code that follows data.
+  address lands one byte early. With `.byte 1` and then `main: jal ra, f`,
+  `addi a7, zero, 10`, `ecall`, `f: ret`, the `ret` goes to 0x4 instead of
+  0x5, and the run ends in `ILLEGAL_INSTRUCTION` at `pc = 0x00000004` in
+  both models. Put `.align 4` before code that follows data.
 * **Limits.** At most 8192 source lines (more is an error). A line is read
   in pieces of at most 511 characters, so a longer line, even one with a
   long comment, continues as a new line, which usually does not assemble.
@@ -284,9 +286,10 @@ programs must respect them.
   01 double, ...) are not checked. The word 0x121001c3, an `fmadd` with
   format 01, runs as `fmadd.s ft3, ft0, ft1, ft2` (2.0 x 3.0 + 4.0 gave
   0x41200000).
-* **`ecall` with any immediate.** `ecall` is registered with funct7 = -1
-  and its format has no immediate, so 0x00100073 (`ebreak`) runs as an
-  `ecall`.
+* **`ecall` with any immediate.** `ecall` is matched on its opcode and
+  funct3 only (funct7 = -1, and its rs2 field is not fixed), so
+  0x00100073 (`ebreak`), which differs from `ecall` only in bit 20, runs
+  as an `ecall`.
 
 This matters when a program without hazard handling runs into its data
 and executes data words as instructions: the course's decoder accepts these

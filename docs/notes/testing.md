@@ -155,9 +155,9 @@ Why each holds, from `pipeline/pipeline.c`:
   which the exit `ecall` retires.
 * **cycles = retired + 5 + stalls + 2 x redirects** for a run that ends
   in a fault. The same count, plus the cycle the faulting instruction
-  spends in WB, where it is raised instead of retiring. It held on all
-  5,680 faulting runs of the test programs and 1,500 random programs
-  under the 12 pipeline configurations when it was added. When
+  spends in WB, where it is raised instead of retiring. When it was
+  added it held on all 5,680 faulting pipeline runs among the test
+  programs and 1,500 random programs, under the 12 configurations. When
   `--max-cycles` stops a run, instructions are still in flight, so no
   identity is checked then.
 
@@ -249,7 +249,7 @@ runs in all 13 configurations with `--max-cycles 200000`:
 
 `make fuzz` runs 500 programs with seed 1 (`make fuzz COUNT=5000 SEED=7`
 for more): `500/500 random programs agree in all 13 configurations
-(seed 1)`, in about 40 seconds. A failing program is saved in
+(seed 1)`, in under half a minute. A failing program is saved in
 `tests/fuzz_failures/`; `python3 tests/fuzz.py --seed 7 --start 31 --count
 1 --emit` prints program 31 of seed 7 without running it.
 
@@ -341,9 +341,8 @@ In cycle 5 the `lw` at 0x8 is in EX and the `addi` at 0xc, which uses its
 result, is in ID: the forward unit stalls, so IF and ID hold. In cycle 6
 the `addi` is still in ID, IF is still at 0x10, and a bubble is in EX; in
 cycle 7 the `addi` is in EX and takes the loaded value from MEM/WB. A
-redirect shows as two
-bubbles behind the branch and IF at the target; an exit or fault as IF and
-ID emptied.
+redirect shows as two bubbles behind the branch and IF at the target; an
+exit or fault as IF and ID emptied.
 
 **Step through it.** `./rvsim prog.s` without `--batch` starts the
 debugger: `step [n]` (cycles), `run`, `break <addr>`, `clearbreak <addr>`,

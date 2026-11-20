@@ -644,7 +644,7 @@ one row per instruction, one column per cycle, and
 ```
 F = IF   D = ID   X = EX   M = MEM   W = WB
 a letter repeated   held in that stage (a stall: D D, with F F behind it)
-x in the first column   squashed by a redirect (counted in `squashed`)
+x in the first column   squashed by a redirect (counted in squashed)
 - in the first column   fetched behind the exit and dropped (not counted)
 ```
 

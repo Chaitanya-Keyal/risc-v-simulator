@@ -290,8 +290,8 @@ static int predict_btfn(const BPState *s, uint32_t pc, uint32_t target) {
 Loops close with a backward branch, taken on every iteration but the
 last; forward branches usually skip code that is rarely needed. The
 target is known in IF, so the rule costs no state. A loop costs one
-mispredict per execution (its exit); a forward branch that is usually
-taken is always wrong.
+mispredict per execution (its exit); a forward branch is wrong every
+time it is taken.
 
 ### `1bit`: the last outcome
 
@@ -632,15 +632,23 @@ What it shows:
   as well as the exit: 2 per loop instead of 1 (24 for the 12 counted
   loops).
 * **`2bit` beats `1bit`** where a pattern has isolated exceptions: the
-  alternating branch (4 against 8), the period-4 branch (5 against 9) and
-  the nested loops (13 against 18), whose inner branch is re-entered
-  after each exit. One odd outcome moves a 2-bit counter only one step.
+  period-4 branch (5 against 9) and the nested loops (13 against 18),
+  whose inner branch is re-entered after each exit. One odd outcome moves
+  a 2-bit counter only one step.
 * **Aliasing shows up in `2bit`**, in both directions. `fwd_t`'s `beq`
   at 0x138 shares entry 14 with `lp1`'s `blt` at 0x038, which leaves the
   counter at 2, so the always-taken `beq` is predicted taken from the
-  start (0 mispredicts, where `1bit` has 1). `cold3`'s `bne` at 0x280
-  shares entry 32 with `alt`'s `beq` at 0x180, which leaves the counter
-  at 2 (weakly taken), so this never-taken branch is mispredicted once.
+  start (0 mispredicts, where `1bit` has 1). Aliasing also explains the
+  alternating branch (4 against 8). On an entry of its own, a 2-bit
+  counter that starts at 1 swings 1-2-1-2 on T N T N and misses all 8
+  outcomes, exactly as `1bit` does (a per-branch counter cannot represent
+  an alternating pattern, as Lab Sheet 4 says). Here `alt`'s `beq` at
+  0x180 shares entry 32 with `lp4`'s `blt` at 0x080, whose loop (taken 5
+  times, then not) leaves the counter at 2, so it swings 2-3-2-3 and
+  always predicts taken: right on the 4 taken outcomes, wrong on the 4
+  others. The same entry then costs `cold3`'s `bne` at 0x280: `alt`
+  leaves it at 2 (weakly taken), so this never-taken branch is
+  mispredicted once.
 * **`forwards` changes with the predictor** (375, 401, 399, 400) though
   the program is the same. In the `alt` and `per4` blocks, the `andi t4,
   t2, ...` at the top of the loop reads `t2`, which the `addi t2, t2, 1`
