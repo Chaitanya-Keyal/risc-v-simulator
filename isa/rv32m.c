@@ -31,44 +31,63 @@
 #define OP_R        0x33
 #define FUNCT7_MULDIV 0x01
 
-static void exec_mul(CPUState *c, Memory *m, DecodedInstr *i) {
-    (void)c; (void)m; (void)i;
-    /* TODO(lab4: implement this instruction (see the table above)) */
+/* The two operands of an R-type instruction. */
+#define RS1(c, i) cpu_read_reg(c, (int)(i)->rs1)
+#define RS2(c, i) cpu_read_reg(c, (int)(i)->rs2)
+
+/* Upper half of a 64-bit product. */
+static inline uint32_t high_word(uint64_t product) {
+    return (uint32_t)(product >> 32);
 }
 
-static void exec_mulh(CPUState *c, Memory *m, DecodedInstr *i) {
-    (void)c; (void)m; (void)i;
-    /* TODO(lab4: implement this instruction (see the table above)) */
+static void exec_mul(CPUState *c, Memory *m, DecodedInstr *i) { (void)m;
+    cpu_write_reg(c, i->rd, RS1(c, i) * RS2(c, i));
 }
 
-static void exec_mulhsu(CPUState *c, Memory *m, DecodedInstr *i) {
-    (void)c; (void)m; (void)i;
-    /* TODO(lab4: implement this instruction (see the table above)) */
+/* signed x signed */
+static void exec_mulh(CPUState *c, Memory *m, DecodedInstr *i) { (void)m;
+    int64_t a = (int32_t)RS1(c, i), b = (int32_t)RS2(c, i);
+    cpu_write_reg(c, i->rd, high_word((uint64_t)(a * b)));
 }
 
-static void exec_mulhu(CPUState *c, Memory *m, DecodedInstr *i) {
-    (void)c; (void)m; (void)i;
-    /* TODO(lab4: implement this instruction (see the table above)) */
+/* signed x unsigned */
+static void exec_mulhsu(CPUState *c, Memory *m, DecodedInstr *i) { (void)m;
+    int64_t a = (int32_t)RS1(c, i), b = (int64_t)RS2(c, i);
+    cpu_write_reg(c, i->rd, high_word((uint64_t)(a * b)));
 }
 
-static void exec_div(CPUState *c, Memory *m, DecodedInstr *i) {
-    (void)c; (void)m; (void)i;
-    /* TODO(lab4: implement this instruction (see the table above)) */
+/* unsigned x unsigned */
+static void exec_mulhu(CPUState *c, Memory *m, DecodedInstr *i) { (void)m;
+    uint64_t a = RS1(c, i), b = RS2(c, i);
+    cpu_write_reg(c, i->rd, high_word(a * b));
 }
 
-static void exec_divu(CPUState *c, Memory *m, DecodedInstr *i) {
-    (void)c; (void)m; (void)i;
-    /* TODO(lab4: implement this instruction (see the table above)) */
+static void exec_div(CPUState *c, Memory *m, DecodedInstr *i) { (void)m;
+    int32_t a = (int32_t)RS1(c, i), b = (int32_t)RS2(c, i);
+    int32_t q;
+    if (b == 0)                        q = -1;
+    else if (a == INT32_MIN && b == -1) q = INT32_MIN;
+    else                               q = a / b;
+    cpu_write_reg(c, i->rd, (uint32_t)q);
 }
 
-static void exec_rem(CPUState *c, Memory *m, DecodedInstr *i) {
-    (void)c; (void)m; (void)i;
-    /* TODO(lab4: implement this instruction (see the table above)) */
+static void exec_divu(CPUState *c, Memory *m, DecodedInstr *i) { (void)m;
+    uint32_t a = RS1(c, i), b = RS2(c, i);
+    cpu_write_reg(c, i->rd, (b == 0) ? UINT32_MAX : a / b);
 }
 
-static void exec_remu(CPUState *c, Memory *m, DecodedInstr *i) {
-    (void)c; (void)m; (void)i;
-    /* TODO(lab4: implement this instruction (see the table above)) */
+static void exec_rem(CPUState *c, Memory *m, DecodedInstr *i) { (void)m;
+    int32_t a = (int32_t)RS1(c, i), b = (int32_t)RS2(c, i);
+    int32_t r;
+    if (b == 0)                        r = a;
+    else if (a == INT32_MIN && b == -1) r = 0;
+    else                               r = a % b;
+    cpu_write_reg(c, i->rd, (uint32_t)r);
+}
+
+static void exec_remu(CPUState *c, Memory *m, DecodedInstr *i) { (void)m;
+    uint32_t a = RS1(c, i), b = RS2(c, i);
+    cpu_write_reg(c, i->rd, (b == 0) ? a : a % b);
 }
 
 void register_rv32m(void) {
