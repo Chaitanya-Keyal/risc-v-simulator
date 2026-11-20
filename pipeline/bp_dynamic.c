@@ -12,13 +12,13 @@ static void reset_1bit(BPState *s) {
 }
 
 static int predict_1bit(const BPState *s, uint32_t pc, uint32_t target) {
-    (void)s; (void)pc; (void)target;
-    return 0; /* TODO(lab3) */
+    (void)target;
+    return s->table[bp_index(pc)];
 }
 
 static void update_1bit(BPState *s, uint32_t pc, uint32_t target, int taken) {
-    (void)s; (void)pc; (void)target; (void)taken;
-    /* TODO(lab3) */
+    (void)target;
+    s->table[bp_index(pc)] = taken ? 1 : 0;
 }
 
 const BranchPredictor bp_1bit = {
@@ -38,6 +38,7 @@ const BranchPredictor bp_1bit = {
  * execution of the loop is still predicted correctly. */
 
 #define CTR_WEAK_NOT_TAKEN 1
+#define CTR_WEAK_TAKEN 2
 #define CTR_MAX 3
 
 static void reset_2bit(BPState *s) {
@@ -45,13 +46,19 @@ static void reset_2bit(BPState *s) {
 }
 
 static int predict_2bit(const BPState *s, uint32_t pc, uint32_t target) {
-    (void)s; (void)pc; (void)target;
-    return 0; /* TODO(lab3) */
+    (void)target;
+    return s->table[bp_index(pc)] >= CTR_WEAK_TAKEN;
 }
 
+/* One step towards the outcome, stopping at the ends (0 and CTR_MAX). */
 static void update_2bit(BPState *s, uint32_t pc, uint32_t target, int taken) {
-    (void)s; (void)pc; (void)target; (void)taken;
-    /* TODO(lab3): saturating counter 0..CTR_MAX */
+    (void)target;
+    uint8_t *ctr = &s->table[bp_index(pc)];
+    if (taken) {
+        if (*ctr < CTR_MAX) (*ctr)++;
+    } else {
+        if (*ctr > 0) (*ctr)--;
+    }
 }
 
 const BranchPredictor bp_2bit = {

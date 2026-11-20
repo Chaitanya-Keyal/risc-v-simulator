@@ -64,11 +64,27 @@ void pipeline_reset(PipelineState *p, uint32_t start_pc, const PipelineConfig *c
 
 /* Returns 1 if the machine stopped (fault or exit) this cycle. */
 static int stage_wb(PipelineState *p, CPUState *cpu) {
-    (void)p; (void)cpu;
-    /* TODO(lab1): if MEM/WB holds a valid instruction: raise its fault (copy
-     * into cpu->status / fault_addr / fault_msg, set cpu->pc, return 1), or
-     * write wb_val to ctrl.dst (unified_write), count stats.retired, and on
-     * exit_requested set CPU_ECALL_EXIT + cpu->pc and return 1. */
+    const MEM_WB_Latch *w = &p->mem_wb;
+    if (!w->valid) return 0;
+
+    /* A fault carried this far is on the correct path: it is raised now,
+     * with pc left at the instruction that caused it. */
+    if (has_fault(&w->fault)) {
+        cpu->status = w->fault.status;
+        cpu->fault_addr = w->fault.addr;
+        snprintf(cpu->fault_msg, sizeof(cpu->fault_msg), "%s", w->fault.msg);
+        cpu->pc = w->pc;
+        return 1;
+    }
+
+    if (w->ctrl.dst != REG_NONE) unified_write(cpu, w->ctrl.dst, w->wb_val);
+    p->stats.retired++;
+
+    if (w->exit_requested) {
+        cpu->status = CPU_ECALL_EXIT;
+        cpu->pc = w->pc;
+        return 1;
+    }
     return 0;
 }
 
@@ -99,12 +115,35 @@ static inline MemStatus mem_store(Memory *mem, uint32_t addr, int size, uint32_t
 /* Returns 1 if this instruction faulted here (younger instructions must
  * then be squashed and fetch stopped). */
 static int stage_mem(PipelineState *p, Memory *mem) {
-    (void)p; (void)mem;
-    /* TODO(lab1): copy EX/MEM into MEM/WB (wb_val = alu_result); perform the
-     * load (mem_load + extend_load) or store (mem_store) of ctrl.mem_size
-     * bytes at alu_result; on an out-of-bounds access fault_set() the
-     * MEM/WB fault and return 1. */
-    p->mem_wb.valid = 0;
+    const EX_MEM_Latch *x = &p->ex_mem;
+    MEM_WB_Latch *w = &p->mem_wb;
+
+    w->valid = x->valid;
+    if (!x->valid) return 0;
+    w->pc = x->pc;
+    w->raw = x->raw;
+    w->fault = x->fault;
+    w->ctrl = x->ctrl;
+    w->wb_val = x->alu_result;
+    w->exit_requested = x->exit_requested;
+
+    /* An instruction that is carrying a fault does nothing. */
+    if (has_fault(&x->fault) || x->ctrl.mem_op == MEMOP_NONE) return 0;
+
+    uint32_t addr = x->alu_result;
+    MemStatus status;
+    if (x->ctrl.mem_op == MEMOP_LOAD) {
+        uint32_t loaded = 0;
+        status = mem_load(mem, addr, x->ctrl.mem_size, &loaded);
+        w->wb_val = extend_load(loaded, x->ctrl.mem_size, x->ctrl.mem_unsigned);
+    } else {
+        status = mem_store(mem, addr, x->ctrl.mem_size, x->store_val);
+    }
+    if (status != MEM_OK) {
+        fault_set(&w->fault, CPU_MEM_FAULT, addr, "%s out of bounds at address 0x%08x",
+                  x->handler->mnemonic, addr);
+        return 1;
+    }
     return 0;
 }
 
@@ -121,28 +160,117 @@ typedef struct {
 /* The forwarding mux in front of each ALU input. */
 static inline uint32_t forward_mux(uint32_t from_regfile, ForwardSel sel, const PipelineState *cur,
                             PipelineStats *stats) {
-    (void)sel; (void)cur; (void)stats;
-    /* TODO(lab2): FWD_EX_MEM -> cur->ex_mem.alu_result, FWD_MEM_WB ->
-     * cur->mem_wb.wb_val (count stats->forwards), else the register file. */
+    switch (sel) {
+        case FWD_EX_MEM:
+            stats->forwards++;
+            return cur->ex_mem.alu_result;
+        case FWD_MEM_WB:
+            stats->forwards++;
+            return cur->mem_wb.wb_val;
+        case FWD_NONE:
+            break;
+    }
     return from_regfile;
+}
+
+/* Runs a non-memory instruction's handler on its latched operands and
+ * returns the address of the instruction that follows it.
+ *
+ * The handlers in isa/ are single-cycle functions that read and write a
+ * whole CPUState. Here they get a scratch one that holds nothing but the
+ * operands (so a handler cannot see a register the instruction did not
+ * declare as a source), the pc, and fcsr. Afterwards the scratch state
+ * holds everything the instruction did: its result in ctrl.dst, the next
+ * pc, the new fcsr, and a non-running status if it exited or faulted. */
+static uint32_t run_handler(const ID_EX_Latch *d, const uint32_t operand[3], CPUState *cpu,
+                            Memory *mem, EX_MEM_Latch *x, ExOutcome *o) {
+    const Control *c = &d->ctrl;
+    CPUState scratch;
+    cpu_reset(&scratch, d->pc);
+    scratch.next_pc = d->pc + 4;
+    scratch.fcsr = cpu->fcsr;
+    if (c->src1 != REG_NONE) unified_write(&scratch, c->src1, operand[0]);
+    if (c->src2 != REG_NONE) unified_write(&scratch, c->src2, operand[1]);
+    if (c->src3 != REG_NONE) unified_write(&scratch, c->src3, operand[2]);
+
+    DecodedInstr instr = d->instr;
+    d->handler->execute(&scratch, mem, &instr);
+
+    if (scratch.status == CPU_ECALL_EXIT) {
+        /* The exit is taken when it retires. Nothing behind it may run. */
+        x->exit_requested = 1;
+        o->stop = 1;
+    } else if (scratch.status != CPU_RUNNING) {
+        fault_set(&x->fault, scratch.status, scratch.fault_addr, "%s", scratch.fault_msg);
+        o->stop = 1;
+        return scratch.next_pc;
+    }
+
+    /* fcsr is read and written here, in EX, in program order: every older
+     * instruction has already been through EX, and no younger one gets
+     * there if this one stops the machine. */
+    cpu->fcsr = scratch.fcsr;
+    if (c->dst != REG_NONE) x->alu_result = unified_read(&scratch, c->dst);
+    return scratch.next_pc;
 }
 
 static void stage_ex(PipelineState *p, CPUState *cpu, Memory *mem, const PipelineState *cur,
                      const HazardDecision *hz, ExOutcome *o) {
-    (void)p; (void)cpu; (void)mem; (void)cur; (void)hz; (void)o;
-    /* TODO(lab1..lab3, lab5):
-     *   copy ID/EX into EX/MEM; an instruction carrying a fault sets o->stop;
-     *   operands = forward_mux(srcN_val, hz->fwdN, ...);
-     *   load/store: alu_result = rs1 + imm, store_val = rs2 (no handler call);
-     *   otherwise run d->handler->execute() on a scratch CPUState holding
-     *   only the operands (+ pc, next_pc = pc + 4, and cpu->fcsr), read the
-     *   result back from ctrl.dst, copy the scratch fcsr back to cpu->fcsr;
-     *   ecall exit -> exit_requested + o->stop; handler fault -> fault_set +
-     *   o->stop;
-     *   branches: count stats.branches / branch_mispredicts and call
-     *   p->cfg.predictor->update(); jumps: count stats.jal / stats.jalr;
-     *   next_pc != d->pred_next -> o->redirect, o->target, stats.redirects. */
-    p->ex_mem.valid = 0;
+    const ID_EX_Latch *d = &p->id_ex;
+    EX_MEM_Latch *x = &p->ex_mem;
+
+    memset(x, 0, sizeof(*x));
+    if (!d->valid) return;
+    x->valid = 1;
+    x->pc = d->pc;
+    x->raw = d->raw;
+    x->fault = d->fault;
+    x->handler = d->handler;
+    x->ctrl = d->ctrl;
+
+    /* A fetch or decode fault travels on to WB. Whatever was fetched
+     * behind it is not part of the program. */
+    if (has_fault(&d->fault)) {
+        o->stop = 1;
+        return;
+    }
+
+    const Control *c = &d->ctrl;
+    const uint32_t operand[3] = {
+        forward_mux(d->src1_val, hz->fwd1, cur, &p->stats),
+        forward_mux(d->src2_val, hz->fwd2, cur, &p->stats),
+        forward_mux(d->src3_val, hz->fwd3, cur, &p->stats),
+    };
+
+    /* Loads and stores only compute their address here. The access itself
+     * is the MEM stage's job. */
+    if (c->mem_op != MEMOP_NONE) {
+        x->alu_result = operand[0] + (uint32_t)d->instr.imm;
+        x->store_val = operand[1];
+        return;
+    }
+
+    uint32_t next_pc = run_handler(d, operand, cpu, mem, x, o);
+    if (has_fault(&x->fault)) return;
+
+    if (c->is_branch) {
+        p->stats.branches++;
+        if (next_pc != d->pred_next) p->stats.branch_mispredicts++;
+        p->cfg.predictor->update(&p->bp, d->pc, d->pc + (uint32_t)d->instr.imm,
+                                 next_pc != d->pc + 4);
+    } else if (c->is_jump) {
+        if (d->instr.opcode == OPC_JAL) p->stats.jal++;
+        else                            p->stats.jalr++;
+    }
+
+    /* IF guessed wrong (a mispredicted branch, or a jalr, which is never
+     * predicted): the two instructions fetched after this one are on the
+     * wrong path. */
+    if (next_pc != d->pred_next) {
+        o->redirect = 1;
+        o->target = next_pc;
+        p->stats.redirects++;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -154,12 +282,35 @@ static void stage_ex(PipelineState *p, CPUState *cpu, Memory *mem, const Pipelin
  * `stall`: the hazard unit says wait -- IF/ID is left untouched (IF holds
  * it too) and a bubble goes into EX. */
 static void stage_id(PipelineState *p, const CPUState *cpu, int squash, int wrong_path, int stall) {
-    (void)p; (void)cpu; (void)squash; (void)wrong_path; (void)stall;
-    /* TODO(lab1): squash (count stats.squashed when wrong_path) or stall ->
-     * bubble into ID/EX; otherwise decode_instruction() (illegal ->
-     * fault_set), control_from_instr(), and read src1/src2/src3 from the
-     * register file (unified_read). */
-    p->id_ex.valid = 0;
+    const IF_ID_Latch *f = &p->if_id;
+    ID_EX_Latch *d = &p->id_ex;
+
+    memset(d, 0, sizeof(*d));
+    if (squash) {
+        if (wrong_path && f->valid) p->stats.squashed++;
+        return;
+    }
+    if (stall || !f->valid) return;
+
+    d->valid = 1;
+    d->pc = f->pc;
+    d->raw = f->raw;
+    d->fault = f->fault;
+    d->pred_next = f->pred_next;
+    if (has_fault(&f->fault)) return; /* never fetched: nothing to decode */
+
+    if (decode_instruction(f->raw, &d->instr, &d->handler) != DECODE_OK) {
+        fault_set(&d->fault, CPU_ILLEGAL_INSTRUCTION, f->pc,
+                  "unknown instruction 0x%08x at pc=0x%08x (no handler registered)", f->raw, f->pc);
+        return;
+    }
+    control_from_instr(d->handler, &d->instr, &d->ctrl);
+
+    /* WB has already run this cycle, so these are the values of every
+     * instruction that has retired so far. */
+    if (d->ctrl.src1 != REG_NONE) d->src1_val = unified_read(cpu, d->ctrl.src1);
+    if (d->ctrl.src2 != REG_NONE) d->src2_val = unified_read(cpu, d->ctrl.src2);
+    if (d->ctrl.src3 != REG_NONE) d->src3_val = unified_read(cpu, d->ctrl.src3);
 }
 
 /* ------------------------------------------------------------------ */
@@ -184,20 +335,47 @@ static inline int32_t imm_j(uint32_t raw) {
 
 /* Where to fetch after the word `raw` at `pc`. */
 static inline uint32_t predict_next(const PipelineState *p, uint32_t pc, uint32_t raw) {
-    (void)p;
-    /* TODO(lab3): branch (OPC_BRANCH) -> ask p->cfg.predictor->predict() with
-     * target pc + imm_b(raw); jal (OPC_JAL) -> pc + imm_j(raw); else pc + 4. */
-    (void)raw;
+    uint32_t opcode = raw & 0x7F;
+    if (opcode == OPC_BRANCH) {
+        uint32_t target = pc + (uint32_t)imm_b(raw);
+        return p->cfg.predictor->predict(&p->bp, pc, target) ? target : pc + 4;
+    }
+    if (opcode == OPC_JAL) return pc + (uint32_t)imm_j(raw);
     return pc + 4;
 }
 
 static void stage_if(PipelineState *p, const Memory *mem, const ExOutcome *o, int stall) {
-    (void)p; (void)mem; (void)o; (void)stall;
-    /* TODO(lab1): o->stop -> bubble + fetch_stopped; o->redirect -> squash the
-     * word fetched this cycle (stats.squashed) and fetch_pc = o->target;
-     * stall -> hold IF/ID; otherwise fetch memory[fetch_pc] into IF/ID
-     * (fetch fault -> fault_set), pred_next = predict_next(), advance. */
-    p->if_id.valid = 0;
+    IF_ID_Latch *f = &p->if_id;
+
+    if (o->stop) {
+        f->valid = 0;
+        p->fetch_stopped = 1;
+        return;
+    }
+    if (o->redirect) {
+        /* The word fetched this cycle is on the wrong path too. The right
+         * one is fetched next cycle. */
+        p->stats.squashed++;
+        f->valid = 0;
+        p->fetch_pc = o->target;
+        return;
+    }
+    if (stall) return; /* IF/ID keeps the instruction that ID could not take */
+    if (p->fetch_stopped) {
+        f->valid = 0;
+        return;
+    }
+
+    uint32_t pc = p->fetch_pc;
+    memset(f, 0, sizeof(*f));
+    f->valid = 1;
+    f->pc = pc;
+    if (memory_read_word(mem, pc, &f->raw) != MEM_OK) {
+        f->raw = 0;
+        fault_set(&f->fault, CPU_MEM_FAULT, pc, "instruction fetch out of bounds at pc=0x%08x", pc);
+    }
+    f->pred_next = predict_next(p, pc, f->raw);
+    p->fetch_pc = f->pred_next;
 }
 
 /* ------------------------------------------------------------------ */
