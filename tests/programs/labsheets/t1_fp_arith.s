@@ -9,10 +9,11 @@
 # and 1 stall (36 + 4 + 1); single-cycle 36.
 # The sheet also gives figures for the stall unit and a forwards count:
 #   56 cycles, 16 stalls; 11 forwards.
-# Those belong to the sheet's own program, which was not handed out; this
-# reconstruction does not reproduce them, so they are not checked. The
-# course's lab 5 sample tests (tests/reference/lab5_fp) check the stall
-# unit on floating-point code instead.
+# Those fit an earlier design, in which the stall unit also waited for a
+# producer in WB and ecall did not read a7 and a0 through the hazard unit.
+# The final reference does neither (its lab 5 sample tests in
+# tests/reference/lab5_fp and the evaluator's sample.txt show it), so they
+# are not checked here.
 #
 # @expect t0=1 t1=1 t2=1 t3=1 a1=0x40200000 a2=0x3f155555 a3=0 a4=0x41480000 a7=10
 # @expect-freg fs0=0x3fc00000 fs1=0x40100000 fs5=0x40c80000 fs6=0x421c4000

@@ -7,10 +7,11 @@
 # at least two instructions before its first use; single-cycle 72.
 # The sheet also gives figures for the stall unit and a forwards count:
 #   85 cycles, 9 stalls; 7 forwards.
-# Those belong to the sheet's own program, which was not handed out; this
-# reconstruction does not reproduce them, so they are not checked. The
-# course's lab 5 sample tests (tests/reference/lab5_fp) check the stall
-# unit on floating-point code instead.
+# Those fit an earlier design, in which the stall unit also waited for a
+# producer in WB and ecall did not read a7 and a0 through the hazard unit.
+# The final reference does neither (its lab 5 sample tests in
+# tests/reference/lab5_fp and the evaluator's sample.txt show it), so they
+# are not checked here.
 #
 # Flags: NV 0x10, DZ 0x08, OF 0x04, UF 0x02, NX 0x01.
 #
