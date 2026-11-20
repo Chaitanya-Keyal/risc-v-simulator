@@ -1,326 +1,374 @@
-# Testing - how we know the simulator is right
+# Testing: what each check proves, and what it cannot
 
-## In short
+The simulator is checked from five directions. Hand-written programs in
+`tests/programs/` state their expected results in comments, and
+`tests/run_tests.py` runs each one under the single-cycle model and all 12
+pipeline configurations, which must agree with each other and with the
+comments. `tests/check_fp.py` compares every floating-point instruction
+with exact arithmetic. `tests/check_reference.py` and
+`tests/check_evaluator.py` compare the simulator with the course's own
+sample tests and grade it with the course's own evaluator. `tests/fuzz.py`
+runs random programs on which every model must agree, and
+`tests/check_rars.py` checks the hand-written expectations themselves in
+RARS. This note describes each script, the annotation format, how expected
+values are worked out, the counter identities every run must satisfy, the
+program groups, how to add a test and how to debug a failure.
 
-Six layers. **150 hand-written programs** in `tests/programs/` each state
-their expected final state in comments; `run_tests.py` runs each one (plus the
-handout samples and lab sheet programs directly in `tests/` and the
-five examples in `docs/examples/`) under 22 configurations and requires every
-run to match the expectations *and* every other run. **`check_repl.py`** and **`check_cli.py`** cover what a batch run
-cannot: debugger breakpoints and command-line details. **`check_reference.py`**
-runs the course's sample tests (`tests/reference/`) and requires the
-reference implementation's output byte for byte, timing included.
-**`check_evaluator.py`** builds the simulator the way the course's
-evaluator does (`tests/evaluator/`) and grades every run it can.
-**`check_rars.py`** checks the
-expectations against RARS, an independent simulator, wherever RARS follows
-the RISC-V spec. **`fuzz.py`** generates random programs and compares RARS
-with the same 22 configurations. Since the pipeline must end in
-exactly the single-cycle model's state, any hazard, forwarding or prediction
-bug shows up as a difference.
+## 1. The scripts at a glance
 
-| Command | What | Time |
-|---------|------|------|
-| `make check` | every program (the handout samples and lab sheet programs in tests/, tests/programs, docs/examples) x 22 configurations, then `check_repl.py`, `check_cli.py`, `check_reference.py` and `check_evaluator.py`; lab sheet 4's `make test` | about 10 s |
-| `python3 tests/run_tests.py -k fp --quick -v` | a subset, 3 configurations | seconds |
-| `python3 tests/check_rars.py` | every `@rars yes` program against RARS | about 10 s |
-| `make fuzz` | 200 random programs against RARS and all configurations | about 2 min |
-| `make test` | the handout's smoke test: `--batch` on every `tests/*.s` | instant |
-| `make submission ID1=<id> ID2=<id>` | builds `FA_<ID1>_<ID2>.zip` from the last commit and runs the course's `evaluate.py` on it with the sample | seconds |
+`make check` runs the first four; each prints one summary line and exits
+with an error if anything fails. The scripts need Python 3.10 or newer and
+no packages. The final lines below are from runs of the current code (the
+time in `check_fp.py`'s line varies from run to run).
 
-## Annotations
+| script | checks | final line |
+|---|---|---|
+| `tests/run_tests.py` | every program in `tests/programs/`, 13 configurations | `121/121 programs passed under 13 configurations each` |
+| `tests/check_fp.py` | 24 F instructions, 5 rounding modes, static and dynamic, against exact arithmetic | `1140000/1140000 floating-point results match exact arithmetic (24 instructions, seed 1, 2.6 s)` |
+| `tests/check_reference.py` | the course's sample tests, every golden in full | `50/50 reference runs match the course's sample tests` |
+| `tests/check_evaluator.py` | the course's evaluator: build, grading of every gradable run | `24/24 runs get full marks from the course's evaluator` |
+| `tests/fuzz.py` (`make fuzz`) | random programs, 13 configurations | `500/500 random programs agree in all 13 configurations (seed 1)` |
+| `tests/check_rars.py` | the programs' expectations, in RARS 1.6 | `88 programs hold in RARS, 0 do not, 33 cannot run there (@rars no)` |
 
-Every program in `tests/programs/` starts with a comment saying what it tests,
-then annotation lines (parsed by `tests/annotations.py`):
+`tests/simlib.py` (running `./rvsim` the way the evaluator does and
+parsing its dump) and `tests/annotations.py` (reading a program's
+expectations) are shared by the scripts.
 
-```
-# @expect a0=55 t1=0x37 s2=-1          integer registers, decimal or hex
-# @expect-freg fa0=1.5 ft1=0x7fc00000  FP registers: bits, or a float literal (nan = canonical)
-# @expect-fflags 0x10                  fcsr bits 4:0 at the end
-# @expect-status ECALL_EXIT            or ILLEGAL_INSTRUCTION, MEM_FAULT, HALTED, RUNNING
-# @expect-output "55\n"                program output, C escapes, lines concatenate
-# @expect-error "(line 7): too large"  the assembler must reject it with this message
-# @stdin "42\n"                        program input, C escapes, lines concatenate
-# @expect-mem 0x40=0x12345678          a word at an address in this simulator's layout
-# @rars yes|no                         does the program run identically in RARS (default yes)
-# @args --max-cycles 200               extra simulator options (after each configuration's)
-# @varies t4 t5                        registers allowed to differ between models
-```
+## 2. How a program states what it must compute
 
-Expectations only ever name values that do not depend on the memory layout
-(RARS puts code at `0x00400000` and data at `0x10010000`), so `sp`, `ra` and
-pointers are never checked in `@rars yes` programs. `@varies` exists for
-registers that hold `rdcycle` results, the only legitimate difference between
-models.
+`tests/annotations.py` reads comments of this form, anywhere in a program:
 
-| Directory | Programs |
-|-----------|----------|
-| `basic/` | every RV32I ALU instruction, shifts, `lui`/`auipc`, x0 |
-| `memory/` | every load/store width, sign/zero extension, little endian, misaligned |
-| `control/` | signed and unsigned branches, branch pseudos, loops, `jal`/`jalr`/`call`/`tail` |
-| `calls/` | recursion (factorial, Fibonacci), callee-saved registers |
-| `rv32m/` | multiply high, divide by zero, overflow |
-| `fp/` | arithmetic, rounding modes, NaN/inf/zero rules, conversions, fused ops, flags, subnormals, flags raised behind the exit `ecall` taken back (`flags_after_exit.s`) |
-| `csr/` | Zicsr on `fflags`/`frm`/`fcsr`, the FP CSR pseudos, counters, constants defined later as CSR operands |
-| `syscalls/` | every print service, exit with a code, the reads on whole lines (with `@stdin`) |
-| `hazards/` | RAW chains, load-use, FP chains, long-latency and WAW, int/FP interleaving, a program needing more cycles than instructions (`cycle_budget.s`: `--max-cycles` counts cycles) |
-| `branches/` | predictor workloads: nested loops, patterns, correlated branches, early exits |
-| `algorithms/` | sorting, matrix multiply (int and float), sieve, gcd, strings, Newton's method |
-| `data/` | data directives, `value : count`, `.eqv`, `.equ`/`.set` (forward references, label aliases), labels, expressions, `%hi`/`%lo` |
-| `pseudo/` | RARS and GNU pseudo-instructions, both `csrw` orders, operands without commas, absolute addresses, encodings and code sizes |
-| `prof_syntax/` | the handout's own style: `li reg, label`, `.align` in bytes, data first, code right after data, the samples |
-| `errors/` | illegal words, out-of-range loads/stores, bad rounding modes, `ebreak`, read-only CSRs, precise faults with a slow integer unit, `fcsr` restored after a fault (`fcsr_rollback*.s`) |
-| `asm_errors/` | programs the assembler must reject cleanly, each with its message and line |
+| annotation | meaning |
+|---|---|
+| `# @expect a0=55 t1=0x37 s2=-1` | integer registers at the end: ABI names, `xN` or `fp`; values in decimal (negative allowed) or hex, as 32-bit patterns |
+| `# @expect-freg fa0=1.5 ft1=0x7fc00000` | f registers: raw bits in hex, or a float literal (`nan` means the canonical NaN) |
+| `# @expect-fflags 0x11` | the exception flags, fcsr bits 4..0 |
+| `# @expect-status MEM_FAULT` | the final status; `ECALL_EXIT` when absent |
+| `# @expect-output "55"` | what the program prints (C escapes; several lines are concatenated) |
+| `# @expect-counters forward/2bit cycles=85 stalls=6` | counters of the configurations whose name matches the pattern |
+| `# @args --max-cycles 200` | extra options for every run |
+| `# @rars no` | RARS cannot run this program the same way; `check_rars.py` skips it |
 
-## `run_tests.py`
+Configuration names are `single-cycle` and `<hazard>/<predictor>`, for
+example `stall/btfn`; a pattern may use `*`: `forward/*`, `*/2bit`, `*/*`.
+The counters that can be pinned are `cycles`, `retired`, `stalls`,
+`forwards`, `branches`, `mispredicts`, `jal`, `jalr`, `redirects` and
+`squashed`. A malformed annotation, an unknown one, an unknown counter or a
+pattern that matches no configuration makes the program fail (with the
+file and line of the annotation, where it is malformed), so a typing error
+cannot silently switch a check off.
 
-For each program, 22 runs:
+### Where the expected values come from
 
-| Name | Options |
-|------|---------|
-| `single` | `--model single` |
-| `pipe/stall/<bp>`, `pipe/forward/<bp>` | `stall` and `forward` x `not-taken`, `btfn`, `1bit`, `2bit`, `static-nt`, `static-t`, `gshare` (2-cycle mispredicts) |
-| `pipe/hp-units` | `forward`, `2bit`, `--latency hp` (Hennessy & Patterson: fpadd 4, mul 7, div 25) |
-| `pipe/odd-units` | `forward`, `2bit`, `--latency fpadd=2,mul=3,div=5` |
-| `pipe/stall/static-nt/1` | close to lab sheet 2's pipeline: `stall`, `static-nt`, `--mispredict-penalty 1` (but the reference's 2-latch stalling, not `--pipeline`'s 3-latch) |
-| `default` | no options: the defaults, `forward` and `2bit` (what a test without options runs) |
-| `lab3/forward`, `lab3/stall` | `--lab 3 --hazard forward` or `--lab 3 --hazard stall`: lab 3's pipeline (no prediction) and statistics block |
-| `pipe/forward/gshare/1` | `forward`, `gshare`, `--mispredict-penalty 1` |
-
-Every run has `--batch --stats --fregs` in front (so the details, lab
-sheet 3's summary line and the f registers are printed). Every option is
-independent, so the explicit `--hazard`/`--predictor` runs are exactly
-those; only the `lab3/*` runs use `--lab`
-([which lab](../../README.md#which-lab-a-command-runs)).
-
-Each run is parsed from the batch output (`parse_output()`: program output,
-registers, FP registers, `fcsr`, `pc`, status and fault message, `retired`,
-memory dumps) and then:
-
-1. checked against the annotations (`check_expectations()`);
-2. compared with the first run on everything in `RunResult.state()`. All
-   integer and FP registers (except `@varies`), `fcsr`, `pc`, status, fault
-   message, output, retired-instruction count and dumped memory must be
-   identical. Cycle counts are not compared;
-3. for a pipeline run that ends normally, checked against the lab sheets'
-   identity `cycles = retired + stalls + flushes + 4`, where `flushes` is
-   the cycles lost to redirects, 2 or 1 per redirect
-   (`check_cycle_identity()`).
-
-The two multi-cycle configurations matter: by default every unit takes 1
-cycle (lab sheet 5), so instructions finish in order and the structural,
-WAW and precise checks never fire. `hp-units` and `odd-units` change which
-instructions overlap, so a forwarding, WAW or `fcsr` bug that the default
-latencies hide shows up there. A program's `@args` come after each
-configuration's own options, so `@args --latency int=10` gives every
-pipeline run a slow integer unit on top of its other latencies, and `@args
---latency hp` gives every pipeline run H&P's units (the two examples about
-multi-cycle units, `waw_structural.s` and `precise_fault.s`, do this).
-
-A program with `@expect-error` must be rejected by the assembler in every run,
-at once, with an `assembly error` containing the text (line number included);
-a crash, a hang or a successful assembly fails it.
-
-## `check_repl.py` and `check_cli.py`
-
-`check_repl.py` pipes debugger commands into each of the 21 pipeline
-configurations (14 sessions):
-breakpoints, then `run`, `regs`, `fregs`, `stats` and `mem` until the program
-ends, and requires the output of every command to equal the single-cycle
-model's (cycle counts aside). Its programs are the scenarios in `tests/repl/`
-(a divide overtaken by younger instructions, a store at the breakpoint, FP
-units, a loop hitting its breakpoint again and again, `step` before `run`) and
-a breakpoint at every instruction of several test programs.
-
-`check_cli.py` runs the lab sheets' commands (7 checks). Lab sheets 2 and 3:
-`--batch --single-cycle` is the reference, `--pipeline` and
-`--pipeline-forward` must run to the end without input and match its
-register lines, and the summary line of `micro.s`, `sample1`, `sample2`,
-`sample4` and the ideal-pipeline example must be exactly the sheets'
-reference figures, in both modes. Lab sheet 4 (`check_lab_sheet_4`): `--lab
-4` must be the `forward`/`2bit` pipeline (the defaults), and for
-`t1_counted_loop.s` .. `t4_calls.s` every one of `not-taken`, `btfn`,
-`1bit`, `2bit` must leave the oracle's registers and give the sheet's
-cycles, branches, mispredicts, `jal`, `jalr` and redirects (and `static-nt`
-lab sheet 2's column of cycles). Lab sheet 5 (`check_lab_sheet_5`): its four
-programs, rebuilt from the sheet, must keep the `2bit` predictor under
-`--hazard forward` and `--hazard stall` and leave the oracle's registers and
-`fcsr` (`--fregs`); their timing is no longer pinned to the sheet's table,
-since the reference implementation's goldens are the timing authority and
-give different figures (05-floating-point.md). It also checks the CPI in
-both models (cycles / instructions, also after a fault), any number of
-`--dump-mem` ranges, that a bad option (a misspelt `--hazard` or
-`--predictor` name, the words of a comment on a `# RUN:` line) is only a
-warning on stderr and the run goes on, and (`check_max_cycles`) that `--max-cycles 242` stops
-`tests/cli/endless_loop.s` after exactly 242 clock cycles in either model,
-with `status = RUNNING` and the reference's `-> stopped: reached max cycle
-limit (242)` line. That program is not in `tests/programs/`: the models stop
-in different places, since a cycle is one instruction only in the
-single-cycle model.
-
-## `check_reference.py`
-
-`tests/reference/` is the course's sample test suite as handed out: three
-programs per lab (`broad`, `edge`, `kernel`), each with the command lines it
-runs (`# RUN: name options`) and, for labs 2-5, the reference
-implementation's complete output for every run in `expected/` (41 goldens).
-`check_reference.py` runs each from a scratch directory (as
-`tests/<program>.s`, the path the goldens were made with) and requires
-exactly the golden, byte for byte: registers, `fcsr` line, status, cycles
-and every statistic, `forwards` included. Each lab's reference was its own
-program, and labs 2 and 3 gave the same options other meanings (no hazard
-handling, no predictor), so their runs add `--lab 2` or `--lab 3`. Labs 4
-and 5 are the finished simulator: their runs must match as given and with
-`--lab N` too. The lab 5 goldens come from an older ui/ that printed the f
-registers before `pc`; the reference ui/ prints none, so they are compared
-without that block, and the block itself against `--fregs`. The lab 1
-programs have no goldens: `--lab 1` must print exactly what
-`--single-cycle` prints, with the course's oracle cycles and output. That
-is 6 + 12 + 2 x 15 + 2 x 8 + 3 = 67 runs. Three goldens record wrong results on
-purpose (`h1`-`h3` under `--hazard none`); the simulator gives the same
-wrong results.
+From the program, never from the simulator's output. Registers are worked
+out by hand (the program's header explains why each value is what it is),
+or taken from the course's handout and lab sheets (`handout/`,
+`labsheets/`). Every counter of every program in `timing/` is derived by
+hand in its header, cycle by cycle where needed; for example
+`tests/programs/timing/load_use.s`:
 
 ```
-$ python3 tests/check_reference.py
-67/67 reference runs matched the course's goldens
+#   lui  t0            (la is lui + addi)
+#   addi t0, t0, lo    t0 from EX/MEM
+#   lw   t1, 0(t0)     t0 from EX/MEM
+#   addi t2, t1, 1     1 stall, then t1 from MEM/WB
+#
+# forward: 1 stall, 3 forwarded operands: 8 + 4 + 1 = 13 cycles.
+# stall:   each of the three consumers follows its producer directly and
+#          waits 2 cycles: 6 stalls, 8 + 4 + 6 = 18 cycles.
+#
+# @expect t1=41 t2=42
+# @expect-counters forward/* cycles=13 retired=8 stalls=1 forwards=3
+# @expect-counters stall/*   cycles=18 retired=8 stalls=6 forwards=0
+# @expect-counters none/*    cycles=12 retired=8 stalls=0 forwards=0
 ```
 
-```
-$ python3 tests/run_tests.py -k branches --quick -v
-PASS tests/sample2_mem_and_branches.s
-PASS tests/programs/branches/early_exit.s
-...
-7/7 programs passed under 3 configurations each
-```
+`check_rars.py` then checks the register, flag and output expectations of
+every program that RARS can run in an independent simulator.
 
-## `check_evaluator.py`
+## 3. `tests/run_tests.py`
 
-`tests/evaluator/` is the course's student package as handed out:
-`evaluate.py` (the script of the final evaluation), `ref_ui/` (the
-reference `ui/` it puts in place of ours before building) and a sample
-test. `evaluate.py` runs `./rvsim prog.s --batch <options from the # RUN:
-line>` (stdin closed, 10 s limit) and scores `x1`-`x31` and `pc`
-("register state match") and the counters `cycles`, `retired`, `stalls`,
-`branches`, `mispredicts`, `jal`, `jalr`, `redirects`, `squashed`
-("counter match"; with `--single-cycle` only `cycles`). The check:
+Every program runs 13 times: `--single-cycle`, and each of the 3 hazard
+units x 4 predictors (`simlib.configurations()`). For each run:
 
-1. requires `ui/` to be byte for byte `ref_ui/`, so our build is the
-   evaluator's build;
-2. builds the repository with `evaluate.py`'s own `prepare_and_build()` (a
-   clean copy, `ref_ui/` swapped in, plain `make`);
-3. runs the sample and every sample-test run with a golden (labs 2 and 3
-   with `--lab N`) the way `evaluate.py` runs one, and grades it with its
-   own `parse_dump()`: every register, every counter and the status must
-   match;
-4. runs `evaluate.py` itself, end to end, on the sample.
+* **Models that handle hazards** (single-cycle, `stall/*`, `forward/*`)
+  must end as the annotations say: status, registers, f registers, fflags,
+  output.
+* **The pipeline must equal the single-cycle model** in everything else
+  too: all 32 x registers, all 32 f registers, fcsr, pc, status and output
+  (`difference()`); and a program that exits must retire exactly as many
+  instructions as the single-cycle model executed (its `cycles`).
+* **Every pipeline run's counters must add up** (`simlib.counter_problems()`,
+  section 4), and equal every value pinned with `@expect-counters`.
+* **Without a hazard unit** (`none/*`) results are wrong on purpose, so only
+  the counters are checked; the run must still end in a dump (no crash, no
+  timeout).
 
-```
-$ python3 tests/check_evaluator.py
-42/42 runs got full marks from the course's evaluator
-```
+A program that does not assemble fails once and is not run further. Runs
+go in parallel threads, so the 1,573 runs of the 121 programs take about 5
+seconds. Arguments: files or folders to run (default: all of
+`tests/programs/`), `-v` to name every program, `--quick` for 4
+configurations instead of 13.
 
-`make submission ID1=<id> ID2=<id>` builds `FA_<ID1>_<ID2>.zip` the way
-the course asks for it (one folder `FA_<ID1>_<ID2>/` with the Makefile at
-its top) from `git archive HEAD`, so only committed files go in, without
-`tests/evaluator/`, and then runs `evaluate.py` on it with the sample.
-In the zip, `check_evaluator.py` skips.
+What it proves: for these programs, the pipeline computes what the
+single-cycle model computes under every hazard unit and predictor that
+handles hazards, both agree with values worked out independently, and the
+timing of the pipeline is what the hand derivations in `timing/`,
+`labsheets/`, `handout/` and `hazards/cycle_budget.s` say. What it cannot
+prove: anything about programs it does not run, and a counter that no
+program pins (most programs pin none; they rely on the identities in
+section 4 and on agreement with the single-cycle model).
 
-## `check_rars.py`
+## 4. The counter identities
 
-Runs each `@rars yes` program in RARS (`java -jar rars1_6.jar nc me sm ...`)
-and compares the registers named in `@expect`/`@expect-freg`, `fflags`, the
-output and the status. It makes the expectations trustworthy without trusting
-this simulator. A program's `--max-cycles` (from `@args`) becomes RARS's step
-limit (RARS counts instructions, this simulator cycles; the one program
-with a limit, `cycle_budget.s`, finishes well within it), and `@stdin` is
-fed to RARS too. `@rars no` programs are skipped: they
-use this simulator's own features (the handout syntax, misaligned access,
-faults, assembly errors) or cover a case where
-RARS 1.6 breaks the spec (the table in 05-floating-point.md). Set `RARS_JAR`
-if the jar is not at `~/opt/rars/rars1_6.jar`; without Java it skips.
-
-## `fuzz.py`
-
-Each program comes from a seed and an index, so any failure can be rerun
-exactly. The generator writes:
-
-* a data buffer of random words and special FP bit patterns (NaNs, infinities,
-  zeros, subnormals, large values);
-* about 100 random items: ALU and M instructions, aligned loads and stores
-  into the buffer, FP arithmetic and conversions with random rounding modes,
-  CSR accesses, forward branches and small (nested) loops. Sources are
-  biased towards recent destinations, so dependences (and hazards) are
-  frequent;
-* an epilogue that reads `fcsr`, folds the buffer into a checksum register
-  and exits.
-
-It runs RARS and all 22 of `run_tests.py`'s configurations, then compares:
-
-* RARS vs each configuration: integer registers except the layout-dependent
-  ones (`ra`, `sp`, `gp`, `tp`, the buffer pointer), all FP registers, `fcsr`,
-  output;
-* each configuration vs the single-cycle model: everything, including `pc`,
-  status and retired instructions.
-
-While RARS is the reference, the generator avoids the places where RARS 1.6
-deviates from the spec (listed in the script's docstring). `--no-rars` lifts
-those limits and adds calls, the stack and misaligned accesses.
+`simlib.counter_problems()` checks these on every pipeline run, whatever
+the program (they are in `tests/README.md` too):
 
 ```
-$ python3 tests/fuzz.py --count 8 --seed 7
-fuzz: 8 programs x 22 configs vs RARS + single-cycle, seed 7 (indices 0-7): 0 failing, 1.8s
+squashed = 2 x redirects
+mispredicts <= redirects <= mispredicts + jalr
+mispredicts <= branches
+cycles = retired + 4 + stalls + 2 x redirects      (for a run that exits)
+cycles = retired + 5 + stalls + 2 x redirects      (for a run that faults)
 ```
 
-| Option | Meaning |
-|--------|---------|
-| `--count N`, `--seed S`, `--start I` | which programs (default 50, random seed) |
-| `--emit` | print the program for `--seed`/`--start` and stop |
-| `--no-rars` | compare the configurations only, with the wider generator |
-| `--configs quick` | `run_tests.py`'s quick three: `single`, `forward`/`2bit` and `stall`/`static-nt` with penalty 1 |
-| `--keep DIR` | where failing programs and diffs go (default `tests/fuzz_failures/`) |
-| `--strict` | count differences only in the OF/UF flags (known RARS quirks) as failures |
+Why each holds, from `pipeline/pipeline.c`:
 
-## Adding a test
+* **squashed = 2 x redirects.** A redirect is decided in EX
+  (`next_pc != d->pred_next` in `stage_ex()`). In that cycle `stage_id()`
+  discards the instruction in IF/ID and `stage_if()` the word it would have
+  fetched, and each counts one in `stats.squashed`. The IF/ID latch always
+  holds an instruction then: the redirecting instruction was in ID the
+  cycle before, and in that cycle IF fetched (no stall, or it would not
+  have moved on; no redirect or stop, or it would have been squashed).
+* **mispredicts <= redirects <= mispredicts + jalr.** Only a branch or a
+  `jalr` can produce a next pc that IF did not fetch: IF reads a `jal`'s
+  target from the instruction itself, and every other instruction
+  continues at pc + 4, which is what IF fetched. A mispredicted branch is
+  always a redirect; a `jalr` is one unless its target happens to be pc +
+  4 (`tests/programs/timing/jalr_to_next.s`).
+* **cycles = retired + 4 + stalls + 2 x redirects.** Each cycle, WB either
+  retires an instruction or holds a bubble. The first instruction reaches
+  WB in cycle 5, so there are 4 cycles before any retirement; after that,
+  every bubble comes from a stall (one bubble into EX per stalled cycle) or
+  a redirect (two squashed instructions). The last cycle is the one in
+  which the exit `ecall` retires.
+* **cycles = retired + 5 + stalls + 2 x redirects** for a run that ends
+  in a fault. The same count, plus the cycle the faulting instruction
+  spends in WB, where it is raised instead of retiring. It held on all
+  5,680 faulting runs of the test programs and 1,500 random programs
+  under the 12 pipeline configurations when it was added. When
+  `--max-cycles` stops a run, instructions are still in flight, so no
+  identity is checked then.
 
-1. Write `tests/programs/<category>/<name>.s`. Start with a comment saying
-   what it tests and why the expected values are what they are.
-2. End it with `li a7, 10` and `ecall` (unless it tests a fault).
-3. Add `@expect` lines for values that do not depend on addresses. If RARS
-   can run it, run `python3 tests/check_rars.py tests/programs/<category>/<name>.s`;
-   otherwise mark it `@rars no` and work the values out by hand.
-4. `python3 tests/run_tests.py tests/programs/<category>/<name>.s -v`.
+## 5. The program groups
 
-## Likely viva questions
+`tests/programs/` holds 121 programs (`tests/programs/README.md` lists
+the groups too):
 
-* **How do you know the pipeline is correct?** It must reach the single-cycle
-  model's exact final state on every program, under 21 pipeline
-  configurations, including H&P's and odd latencies, plus thousands of random
-  programs. The single-cycle model is itself checked against RARS.
-  (`--hazard none` is the exception by design: it reads stale values, as
-  the reference does.)
-* **Why compare against RARS at all?** Two simulators that share code could
-  share a bug. RARS is independent: the expectations were checked against
-  it, and the fuzzer compares with it directly.
-* **Why not compare cycle counts?** They depend on design choices (where
-  branches resolve, unit latencies) with no single right answer. Only the
-  architectural state has one. The one timing authority is the course's
-  reference implementation, so `check_reference.py` compares its goldens
-  exactly, cycles and statistics included.
-* **What is `@varies` for?** `rdcycle` reads the cycle counter, which differs
-  between models by design.
-* **How do you know the pipeline's counters are right?** They reproduce
-  the reference implementation's goldens (and get full marks from the
-  course's evaluator) and lab sheets 2-4's figures exactly, and every
-  program under every pipeline configuration satisfies `cycles = retired +
-  stalls + flushes + 4`, which breaks as soon as one counter is incremented
-  in the wrong place.
-* **How do you test the debugger?** `check_repl.py` drives it like a user
-  would and compares every stop with the single-cycle model.
+| group | programs | what they cover |
+|---|---|---|
+| `basic/` | 7 | the RV32I ALU instructions, `lui`/`auipc`, writes to x0, the two system calls |
+| `memory/` | 8 | loads of every width with sign or zero extension, stores, misaligned accesses, data directives, arrays, a stack frame |
+| `control/` | 13 | every branch (signed, unsigned, against zero, operands swapped), jumps, calls, recursion, loop shapes, three predictor workloads |
+| `rv32m/` | 3 | the products and quotients, including x / 0 and INT_MIN / -1 |
+| `fp/` | 22 | every F instruction: arithmetic, fused, min/max, sign injection, comparisons, classification, conversions, static and dynamic rounding, flags, special values, subnormals, tininess after rounding |
+| `csr/` | 4 | the Zicsr instructions on fflags, frm and fcsr, by name and by number, and their aliases |
+| `hazards/` | 6 | dependency chains (integer, FP, mixed), load-use, the order of writes to one register, `--max-cycles` |
+| `timing/` | 16 | one hazard or control situation each, with every counter of every configuration worked out in the header |
+| `faults/` | 13 | illegal instructions, accesses and fetches outside memory, invalid rounding modes, unknown CSRs: the status and a precise state |
+| `algorithms/` | 11 | whole programs: sorts, searches, a sieve, GCD, Collatz, string routines, integer and FP matrix products, a dot product, Newton's square root |
+| `assembler/` | 6 | what the course's assembler does: labels, `.align`, data before code, `li` with a label, every alias |
+| `handout/` | 4 | the sample programs handed out with the labs |
+| `labsheets/` | 8 | the programs of lab sheets 4 and 5, rebuilt from the sheets, with the sheets' figures (`labs.md`) |
 
-## Likely code changes
+28 programs pin counters with `@expect-counters` (82 lines in all): every
+program in `timing/` and `labsheets/`, three in `handout/` and one in
+`hazards/`. A few headers, to show the style:
 
-| Change | Where |
-|--------|-------|
-| add a configuration to every test run | `CONFIGS` in `tests/run_tests.py` |
-| a new annotation | `parse_annotations()` in `tests/annotations.py`, then use it in `run_tests.py` and `check_rars.py` |
-| fuzz a new instruction | the instruction generators in `tests/fuzz.py` (check RARS models it correctly first) |
+* `tests/programs/timing/stall_in_redirect_cycle.s`: a stall that would
+  hold a wrong-path instruction is not a stall. The stall unit asks for one
+  in the very cycle in which a taken branch redirects; the instruction it
+  would hold is squashed, so no stall is counted: 9 + 4 + 2 = 15 cycles
+  with either unit.
+* `tests/programs/timing/ecall_operands.s`: `ecall` reads a7 and a0 like
+  any instruction reads its sources, so it forwards and stalls like one:
+  with the stall unit 2 stalls for each `ecall` whose a7 is written right
+  before it.
+* `tests/programs/faults/load_fault_fcsr.s`: a load outside memory with an
+  `fdiv.s` by zero and a `csrwi frm, 3` behind it; fcsr must stay 0
+  (`05-m-and-f-extensions.md`, section 4.4).
+* `tests/programs/fp/underflow_tininess.s`: a product below 2^-126 that
+  rounds up to 2^-126 raises NX but not UF.
+* `tests/programs/assembler/align_bytes.s`: `.align n` pads to a multiple
+  of n bytes, not 2^n.
+
+## 6. `tests/check_fp.py`
+
+Section 2.13 of `05-m-and-f-extensions.md` describes it: an exact model of
+every F instruction except `flw` and `fsw`, 5000 vectors per instruction
+(directed and seeded random), every rounding mode, static and dynamic,
+flags cleared before and read after each operation, on the single-cycle
+model and (every fourth vector) on the pipeline with both hazard units.
+Options: `-v` (every instruction, every mismatch), `--seed`, `--count`,
+`--keep DIR` (keep the generated programs), `--inject N` (self-test:
+corrupt N expected values per program; `--count 500 --inject 3` reported
+`self-test: 24/24 corrupted expectations were reported`). It proves the
+results and flags right on the host where it runs, for those vectors; on
+another host it must be run again (`assumptions.md`).
+
+## 7. `tests/check_reference.py` and `tests/check_evaluator.py`
+
+`evaluation.md`, section 6, describes both. In short:
+`check_reference.py` compares every golden of the course's sample tests
+in full (registers, pc, status, fault message, output, every counter),
+building a second copy of the simulator with `jal` resolved in EX for the
+pipeline goldens of labs 2 and 3; `check_evaluator.py` requires our `ui/`
+to be the reference `ui/`, builds the way `evaluate.py` builds, and grades
+every gradable run with `evaluate.py`'s own parser. What they cannot show
+is the hidden tests.
+
+## 8. `tests/fuzz.py`
+
+Each program is generated from a seed and an index, so a failure can be
+reproduced exactly. The generator mixes integer, M and F instructions,
+loads and stores of every width (aligned or not), forward branches,
+counted loops (nested once), calls to leaf and non-leaf functions,
+indirect jumps through `jalr`, CSR accesses, changes of the rounding mode
+and prints; about 4% of the programs may end in a fault on purpose (a
+reserved dynamic rounding mode, or a load outside memory). Every program
+runs in all 13 configurations with `--max-cycles 200000`:
+
+* the single-cycle run must end before the limit;
+* with the stall or the forward unit the pipeline must end in exactly the
+  single-cycle state (all registers, fcsr, pc, status, output) and, when
+  the program exits, retire as many instructions as the single-cycle model
+  executed;
+* every pipeline run, `none/*` included, must end in a dump whose counters
+  satisfy the identities of section 4.
+
+`make fuzz` runs 500 programs with seed 1 (`make fuzz COUNT=5000 SEED=7`
+for more): `500/500 random programs agree in all 13 configurations
+(seed 1)`, in about 40 seconds. A failing program is saved in
+`tests/fuzz_failures/`; `python3 tests/fuzz.py --seed 7 --start 31 --count
+1 --emit` prints program 31 of seed 7 without running it.
+
+What it proves: across many programs nobody wrote by hand, hazards,
+forwarding, stalls, squashes, faults and the predictors never make the
+pipeline's architectural state differ from the single-cycle model's. What
+it cannot prove: that the single-cycle model is right (both run the same
+handlers, so a wrong handler is wrong in every model; that is what the
+annotations, `check_fp.py` and the course's goldens are for), anything
+about counters beyond their identities, or anything about backward
+branches other than counted loops.
+
+## 9. `tests/check_rars.py`
+
+RARS 1.6, the simulator used in the course's labs, is an independent
+implementation. The script runs each program in RARS (a step limit of
+5,000,000), asks it for the registers that the program's `@expect` and
+`@expect-freg` lines name (and fflags), and compares them, the output and
+the exit with the expectations. It checks the expectations, not `./rvsim`:
+if a hand-derived value were wrong, RARS would disagree.
+
+RARS lays memory out differently (code at 0x00400000, data at 0x10010000),
+so expectations never name a register that holds an address, and some
+programs cannot run there the same way. Those carry `# @rars no` and a
+comment with the reason: the fault programs (RARS reports a fault as its
+own runtime exception, not as a status), programs that use `li` with a
+label, `//` comments, `.align` in bytes or a stack at 0x10000, misaligned
+accesses (RARS traps), and the places where RARS 1.6 departs from the F
+specification (listed in `assumptions.md`). The last run: `88 programs
+hold in RARS, 0 do not, 33 cannot run there (@rars no)`. Without Java or
+the RARS jar (at the default location the script names, or wherever the
+`RARS_JAR` environment variable points) it says `skipped` and passes.
+
+## 10. Adding a test
+
+1. Write the program in the course's assembler syntax (`RUNNING.md`, "What
+   a program may contain") in the right group of `tests/programs/`.
+2. Put a header comment saying what it tests and why the expected values
+   are what they are, then the annotations, worked out by hand: never run
+   the simulator and copy its output, which would only test that the
+   simulator agrees with itself.
+3. If it is about timing, derive the counters and pin them with
+   `@expect-counters` for the configurations you derived.
+4. `python3 tests/run_tests.py tests/programs/<group>/<name>.s` runs it in
+   all 13 configurations; `python3 tests/check_rars.py <the same path>`
+   checks the expectations in RARS, or mark it `# @rars no` with the
+   reason.
+5. `make check` before committing.
+
+A test for the course's evaluator is different: a program with a `# RUN:`
+line (and `# GRADE: int+fp` for floating point) and an expected `--batch`
+output. For your own programs the expected file has to come from
+somewhere, and generating it with `./rvsim` only tests the evaluator's
+handling (build, options, parsing), not correctness; `RUNNING.md` shows the
+commands.
+
+## 11. Debugging a failure
+
+**See what differs.** `run_tests.py` prints every difference per
+configuration. With a copy of `load_use.s` whose expectation was changed to
+`t2=43` and `stalls=5` for `stall/*`:
+
+```
+FAIL <copy>/load_use_wrong.s
+       [single-cycle] t2 = 0x0000002a, expected 0x0000002b
+       [stall/not-taken] t2 = 0x0000002a, expected 0x0000002b
+       [stall/not-taken] stalls = 6, expected 5
+       ...
+0/1 programs passed under 13 configurations each
+```
+
+A difference in every model points at the expectation or at a handler; a
+difference in the pipeline only (reported as `differs from single-cycle (in
+brackets): ...`) points at the pipeline; a difference in one hazard unit
+or one predictor narrows it further.
+
+**Watch the pipeline.** `./rvsim prog.s --batch --trace` prints, before
+each cycle, the address each stage holds in that cycle (`----------` is a
+bubble). The IF column is the address being fetched. For `load_use.s`:
+
+```
+[cycle     4] IF 0x0000000c | ID 0x00000008 | EX 0x00000004 | MEM 0x00000000 | WB ----------
+[cycle     5] IF 0x00000010 | ID 0x0000000c | EX 0x00000008 | MEM 0x00000004 | WB 0x00000000
+[cycle     6] IF 0x00000010 | ID 0x0000000c | EX ---------- | MEM 0x00000008 | WB 0x00000004
+[cycle     7] IF 0x00000014 | ID 0x00000010 | EX 0x0000000c | MEM ---------- | WB 0x00000008
+```
+
+In cycle 5 the `lw` at 0x8 is in EX and the `addi` at 0xc, which uses its
+result, is in ID: the forward unit stalls, so IF and ID hold. In cycle 6
+the `addi` is still in ID, IF is still at 0x10, and a bubble is in EX; in
+cycle 7 the `addi` is in EX and takes the loaded value from MEM/WB. A
+redirect shows as two
+bubbles behind the branch and IF at the target; an exit or fault as IF and
+ID emptied.
+
+**Step through it.** `./rvsim prog.s` without `--batch` starts the
+debugger: `step [n]` (cycles), `run`, `break <addr>`, `clearbreak <addr>`,
+`regs`, `pipe`, `stats`, `mem <addr> <len>`, `status`, `help`, `quit`. In
+the pipeline the pc the debugger shows, and that breakpoints compare with,
+is the address IF fetches next, so a breakpoint stops the machine when
+that address is about to be fetched, not when the instruction there
+retires:
+
+```
+(sim) breakpoint set at 0x00000010
+(sim) hit breakpoint at 0x00000010
+status = RUNNING   cycles = 4
+(sim) [cycle     5] IF 0x00000010 | ID 0x0000000c | EX 0x00000008 | MEM 0x00000004 | WB 0x00000000
+```
+
+(`break 0x10`, `run`, `pipe` on `load_use.s`.) Commands can be piped in:
+`printf 'break 0x10\nrun\npipe\nquit\n' | ./rvsim prog.s`.
+
+**Floating point.** `python3 tests/check_fp.py -v` lists every mismatch
+with its operands, rounding mode, expected and actual result and flags;
+`--keep DIR` keeps the generated programs for running by hand.
+
+**Random programs.** A fuzz failure names its seed and index and is saved
+in `tests/fuzz_failures/`; run it by hand in the configuration that
+failed, for example `./rvsim tests/fuzz_failures/<name>.s --batch --hazard
+stall`, compare with `--single-cycle`, and use `--trace` on the cycles
+around the first difference.

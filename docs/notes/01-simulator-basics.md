@@ -1,288 +1,659 @@
-# Simulator basics - the handout's design and what changed
+# 01. Simulator basics: the machine and the given code
 
-## In short
+The simulator reads a RISC-V assembly file, assembles it into a flat
+memory image, and runs it on one of two machines: the single-cycle
+executor (`--single-cycle`) or the 5-stage pipeline (the default, note
+02). Both machines share everything described here: one instruction table
+used by both the assembler and the decoder, a CPU state that holds the x
+and f registers as raw 32-bit patterns plus `fcsr`, one zero-filled block
+of memory starting at address 0, and instruction handlers that each
+execute one whole instruction on a `CPUState`. Apart from the M, F and
+Zicsr handlers, all of this is the course's Lab 5 skeleton as handed out;
+knowing it well matters because the pipeline reuses these pieces instead
+of re-implementing them.
 
-The handout keeps every instruction in one table, the ISA registry. The
-decoder finds an entry by bit pattern, the assembler by mnemonic, and the
-entry's function does the work. That idea is kept. What changed is what an
-entry holds. The handout's function did everything at once (read registers,
-compute, touch memory, write back, set the next pc), which a pipeline cannot
-split across five stages. Now the function only computes (`compute`, pure:
-operands in, results out), and the entry also says which register file each
-operand lives in, whether it is a load or store, whether it is a branch, and
-which functional unit runs it. `core/exec.c` holds the datapath steps (read
-operands, execute, memory access, commit) that both the single-cycle model
-and the pipeline call, so both always produce the same state (except lab
-2's pipeline with no hazard handling, `--hazard none`, which reads stale
-registers on purpose, as the course's reference implementation does).
-Display stays out of the engine too: `ui/` is the course's reference `ui/`
-(the evaluator swaps it in), which drives either model through the
-`SimEngine` interface in `core/sim_engine.h`.
+## Where the code is
 
-## The handout's design
+| File | What it holds | Written by |
+|---|---|---|
+| `main.c` | options, start-up, choice of machine | course (one change, section 10) |
+| `core/isa_registry.h`, `core/isa_registry.c` | the instruction table | course |
+| `core/cpu_state.h`, `core/cpu_state.c` | registers, `fcsr`, status | course |
+| `core/memory.h`, `core/memory.c` | the memory block | course |
+| `core/decoder.c` | `decode_instruction()` | course |
+| `core/executor.c` | `execute_cycle()`: the single-cycle machine | course |
+| `core/sim_engine.h`, `core/sim_engine.c` | `SimEngine`: what the UI drives | course |
+| `isa/rv32i_base.c` | the RV32I handlers and `ecall` | course |
+| `isa/rv32m.c`, `isa/rv32f.c`, `isa/zicsr.c` | M, F and CSR handlers | ours (the registration calls were given) |
+| `assembler/assembler.c` | the two-pass assembler | course |
+| `ui/cli_display.c` | register dump, `--trace`, the debugger | course (the evaluator's reference `ui/`) |
 
-| Piece | Handout | Concept |
-|-------|---------|---------|
-| `CPUState` | `regs[32]`, `pc`, `next_pc`, `status`, `cycle_count` | architectural state |
-| `cpu_read_reg` / `cpu_write_reg` | the only way to touch registers; x0 reads 0, writes are dropped | hardwired zero |
-| `Memory` | a byte array; words assembled little-endian by hand | main memory |
-| ISA registry | `{mnemonic, opcode, funct3, funct7, format, execute}` per instruction | instruction decode table |
-| decoder | extracts fields, finds the entry, rebuilds the immediate from the format | decode stage |
-| `execute_cycle` | fetch, decode, `next_pc = pc + 4`, `execute(cpu, mem, instr)`, `pc = next_pc` | single-cycle datapath |
-| assembler | two passes over the same registry | toolchain |
+## 1. One run, start to finish
 
-Status codes replace exceptions everywhere: `CPU_ILLEGAL_INSTRUCTION`,
-`CPU_MEM_FAULT`, `CPU_ECALL_EXIT`, `CPU_HALTED`. Nothing in `core/`, `isa/` or
-`assembler/` calls `exit()`.
+`main()` in `main.c` does this, in this order:
 
-## What changed, and why
+1. Parse the options (section 10).
+2. Fill the instruction table: `isa_registry_init()`, then
+   `register_rv32i_base()`, `register_rv32m()`, `register_rv32f()`,
+   `register_zicsr()`. This must come first, because the assembler finds
+   every mnemonic in that table.
+3. `memory_init(&mem, mem_size)`: one zeroed block, 1 MB by default.
+4. `assemble_file(program_path, &mem, &entry_point, &err)`: code and data
+   go straight into memory from address 0; the entry point is the label
+   `main`. An assembly error ends the program with exit code 1.
+5. `cpu_reset(&cpu, entry_point)`: every register 0, `pc = entry_point`.
+6. Build a `SimEngine`: `sim_engine_single_cycle()` or, for the pipeline,
+   `pipeline_reset()` and `pipeline_make_engine()`.
+7. `run_batch()` with `--batch`, otherwise the debugger `run_repl()`.
 
-| Limitation in the handout | Change |
-|---------------------------|--------|
-| `execute(cpu, mem, instr)` reads registers, computes, accesses memory and writes back in one call, so it cannot be spread over pipeline stages | behaviour is a `ComputeFn` on an `ExecCtx`: inputs `pc`, `imm`, `rm`, `src1..src3`; outputs `result`, `addr`, `store_value`, `taken`, `target`, `fflags`. The engine does the rest. |
-| only integer registers | `RegClass` per operand (`rd_class`, `rs1_class`, ...): `REG_INT` or `REG_FP`. `fregs[32]` and `fcsr` were added to `CPUState`. |
-| matching on opcode/funct3/funct7 only: `fcvt.w.s` and `fcvt.wu.s`, or `ecall` and `ebreak`, differ only in the rs2 field; FMA keeps a register (rs3) where funct7 would be | each entry gets a `(mask, match)` pair, built by `register_instruction()`; `match_rs2` adds the rs2 field, `FMT_R4` matches only bits 26:25 |
-| the pipeline needs to know what an instruction does without running it | metadata: `mem` + `mem_bytes` + `mem_signed`, `ctrl` (branch/jal/jalr), `unit` (functional unit), `has_rm` |
-| CSR instructions read and write a CSR as well as registers | a third kind of behaviour, `csr` (a `CsrFn`: `bool f(CPUState*, const DecodedInstr*, ExecCtx*)`): like `compute` it takes its operand in `x.src1` (or the 5-bit immediate) and leaves rd's value in `x.result`, but it may also read and write the CSRs; it returns false (changing nothing) for an illegal access. It runs where `compute` runs (EX in the pipeline, lab sheet 5) |
-| `ecall` and `ebreak` need the whole machine | they keep the old `ExecuteFn` signature as `execute`; such instructions are *serializing* and run when they commit (see 02-pipeline.md) |
-| `ui/` called `run_batch(cpu, mem, max_cycles)`, so it only knew the single-cycle executor | the course's reference `ui/` (kept byte for byte) takes a `SimEngine` (`core/sim_engine.h`): `step()` one clock cycle, `stage_views()` (what each stage holds, for the trace line), `format_stats()` (the statistics block), `cpu`, `mem`. `machine_engine()` in `machine.c` builds one for either model; our extras (debugger, `--stats`, `--fregs`, ...) are in `app/console.c` |
+## 2. The instruction registry
 
-The handout README's way of adding an instruction still works: a positional
-entry `{"mul", 0x33, 0x0, 0x01, FMT_R, exec_mul}` fills `execute`, so it
-becomes a serializing instruction with integer operands.
-
-The registry entry for `lw` now reads:
+Every instruction is one entry in a table (`core/isa_registry.h`):
 
 ```c
-{"lw", OP_LOAD, 0x2, ANY, FMT_I_LOAD, NULL, exec_load,
- .mem = MEM_LOAD, .mem_bytes = 4},
+typedef void (*ExecuteFn)(CPUState *cpu, Memory *mem, DecodedInstr *instr);
+
+typedef struct {
+    const char *mnemonic;
+    uint32_t    opcode;
+    int32_t     funct3;   /* -1 means "don't care / not part of this encoding" */
+    int32_t     funct7;   /* -1 means "don't care / not part of this encoding" */
+    InstrFormat format;
+    ExecuteFn   execute;
+} InstructionHandler;
 ```
 
-and its compute function only produces the address:
+The same table serves both directions. The assembler looks an entry up by
+mnemonic (`isa_find_by_mnemonic()`) and encodes the operands with the
+entry's opcode, funct3, funct7 and format; the decoder looks it up by bit
+pattern (`isa_find_by_opcode()`) and calls its `execute` function. So the
+assembler can never encode an instruction the decoder does not know, and
+adding an instruction is one `register_instruction()` call: nothing in
+`core/` changes. Both lookups are linear scans:
+
+* `isa_find_by_opcode(opcode, funct3, funct7, rs2)` returns the FIRST
+  entry whose opcode matches and whose funct3 and funct7 match or are -1
+  (and, for entries flagged `IF_RS2_FIXED`, whose rs2 selector matches).
+* `isa_find_by_mnemonic()` returns the LAST entry with that name, so a
+  later registration would win for the assembler.
+
+The format tells the assembler what operands to expect and tells the
+decoder how to rebuild the immediate:
+
+| Format | Operands | Example | Immediate rebuilt by the decoder |
+|---|---|---|---|
+| `FMT_R` | `rd, rs1, rs2` | `add a0, a1, a2` | none |
+| `FMT_I` | `rd, rs1, imm` | `addi a0, a1, 4` | bits 31:20, sign-extended |
+| `FMT_I_LOAD` | `rd, imm(rs1)` | `lw a0, 0(sp)` | bits 31:20, sign-extended |
+| `FMT_I_JALR` | `rd, imm(rs1)` | `jalr ra, 0(t0)` | bits 31:20, sign-extended |
+| `FMT_I_SHAMT` | `rd, rs1, shamt` | `slli a0, a1, 3` | bits 24:20 (funct7 is part of the opcode) |
+| `FMT_I_SYS` | none | `ecall` | none |
+| `FMT_S` | `rs2, imm(rs1)` | `sw a0, 0(sp)` | bits 31:25 and 11:7, sign-extended |
+| `FMT_B` | `rs1, rs2, label` | `beq a0, a1, foo` | 13-bit even offset, sign-extended |
+| `FMT_U` | `rd, imm` | `lui a0, 0x10000` | bits 31:12, low 12 bits zero |
+| `FMT_J` | `rd, label` | `jal ra, foo` | 21-bit even offset, sign-extended |
+| `FMT_R2` | `rd, rs1[, rm]` | `fsqrt.s fa0, fa1` | none (the rs2 field is part of the opcode) |
+| `FMT_R4` | `rd, rs1, rs2, rs3[, rm]` | `fmadd.s fa0, fa1, fa2, fa3` | none (rs3 is bits 31:27) |
+| `FMT_CSR` | `rd, csr, rs1` | `csrrw t0, fcsr, t1` | the CSR number, bits 31:20, unsigned |
+| `FMT_CSRI` | `rd, csr, uimm5` | `csrrwi t0, frm, 2` | the CSR number; the rs1 field holds the 5-bit immediate |
+
+### The Lab 5 flags
+
+Lab 5 added per-instruction flags, given with `register_instruction_ex()`:
+
+| Flag | Meaning |
+|---|---|
+| `IF_RD_FP` | `rd` names an f register (otherwise an x register) |
+| `IF_RS1_FP`, `IF_RS2_FP`, `IF_RS3_FP` | the same for `rs1`, `rs2`, `rs3` |
+| `IF_HAS_RM` | funct3 is a rounding mode: registered with funct3 = -1; the assembler accepts an optional `, rm` operand and encodes `dyn` (7) without one |
+| `IF_RS2_FIXED` | the rs2 field is part of the opcode and must equal the registered selector (this is how `fcvt.w.s`, rs2 = 0, and `fcvt.wu.s`, rs2 = 1, are told apart) |
+
+The flags are kept in arrays parallel to the table (`g_flags`,
+`g_rs2_sel` in `core/isa_registry.c`), not in `InstructionHandler`, so
+every older six-field registration still compiles unchanged;
+`isa_flags(h)` finds an entry's index by pointer difference. Three places
+read them: the assembler (which register names each operand accepts,
+whether `, rm` is allowed, what goes in a fixed rs2 field), the decoder
+(`IF_RS2_FIXED`) and the pipeline's `control_from_instr()` (which
+register file each operand lives in, note 03). The handlers do not: each
+one calls `cpu_read_reg()` or `cpu_read_freg()` itself.
+
+In all, 80 entries are registered: 38 RV32I, 8 M, 6 Zicsr and 28 F. The
+28 F entries are 26 instructions plus `fmv.x.s` and `fmv.s.x`, older
+spellings of `fmv.x.w` and `fmv.w.x`, registered after them so that the
+decoder (first match) finds the official names.
+
+## 3. CPUState
 
 ```c
-static void exec_load(ExecCtx* x) { x->addr = x->src1 + (uint32_t)x->imm; }
+typedef struct {
+    uint32_t regs[NUM_REGS];    /* x0..x31. x0 is always read as 0 (enforced in accessors) */
+    uint32_t fregs[NUM_REGS];   /* f0..f31: raw IEEE 754 single-precision bit patterns (f0 is a real register) */
+    uint32_t fcsr;              /* frm + fflags, see above */
+    uint32_t pc;
+    uint32_t next_pc;           /* instruction handlers write here; executor commits it to pc */
+    CPUStatus status;
+    uint64_t cycle_count;
+
+    /* Diagnostics for the CLI when something goes wrong */
+    uint32_t fault_addr;
+    char fault_msg[128];
+} CPUState;
 ```
 
-### Decoding by mask and match
+* **x registers.** Every access goes through `cpu_read_reg()` (index 0
+  reads 0) and `cpu_write_reg()` (a write to index 0 is dropped). The x0
+  rule lives in exactly one place, so no handler can forget it.
+* **f registers** hold raw bit patterns (`uint32_t`), never a C `float`.
+  A value becomes a `float` only for the length of an arithmetic
+  operation, so loads, stores, moves and sign injections keep NaN
+  payloads and signalling NaNs exactly. `f0` is an ordinary register.
+* **`fcsr`**: bits 7:5 are `frm` (the dynamic rounding mode), bits 4:0
+  `fflags`, the accrued exception flags NV, DZ, OF, UF, NX (0x10, 0x08,
+  0x04, 0x02, 0x01). `cpu_raise_fflags()` ORs flags in; only the CSR
+  instructions clear them. `fflags`, `frm` and `fcsr` (CSR numbers 1, 2,
+  3) are the only CSRs.
+* **`pc` and `next_pc`.** The executor sets `next_pc = pc + 4` before a
+  handler runs; a taken branch or a jump overwrites `next_pc`; the
+  executor then copies it into `pc`.
+* **`status`** is how errors travel, since C has no exceptions:
+  `CPU_RUNNING`, `CPU_ILLEGAL_INSTRUCTION`, `CPU_MEM_FAULT`,
+  `CPU_ECALL_EXIT` (and `CPU_HALTED`, which nothing in this code ever
+  sets). A handler that fails sets `status`, `fault_addr` and a message in
+  `fault_msg`; the UI prints them. Nothing in `core/` or `isa/` calls
+  `exit()`.
+* **`cycle_count`** is the `cycles` the dump prints.
 
-`register_instruction()` (`core/isa_registry.c`) turns the fields into a
-mask of the bits that identify the instruction and the value they must have:
+`cpu_reset()` zeroes every x and f register (`sp` included), `fcsr` and
+the cycle count, and sets `pc` and `next_pc` to the entry point. A program
+that uses a stack must set `sp` itself.
 
-| Instruction | mask | match | bits used |
-|-------------|------|-------|-----------|
-| `lw` | `0x0000707f` | `0x00002003` | opcode, funct3 |
-| `add` | `0xfe00707f` | `0x00000033` | opcode, funct3, funct7 |
-| `fcvt.wu.s` | `0xfff0007f` | `0xc0100053` | opcode, funct7, rs2 (funct3 is the rounding mode) |
+## 4. Memory
 
-`isa_find_by_encoding(raw)` returns the first entry with
-`(raw & mask) == match`. `lw a0, 8(sp)` is `0x00812503`, and
-`0x00812503 & 0x707f = 0x2003`. No entry matching means
-`ILLEGAL_INSTRUCTION` ("instruction not in the library").
-
-## The memory map
-
-| Addresses | What | Notes |
-|-----------|------|-------|
-| `0x00000000` .. `size - 1` | main memory (1 MB default) | program and data in source order, then the `sbrk` heap |
-| `0xFFF00000` .. `0xFFFFFFFF` | stack segment (1 MB) | `sp` starts at 0, so the first push lands at `0xFFFFFFF0` |
-| everything else | unmapped | any access is `MEM_FAULT` |
-
-`locate()` in `core/memory.c` maps an access to one of the two segments. An
-access must lie wholly inside one segment; misaligned addresses are fine. All
-multi-byte values are assembled byte by byte, little-endian.
-
-## One instruction, end to end (single-cycle model)
-
-`execute_cycle()` in `core/executor.c` for `lw a0, 8(sp)`:
-
-1. **Fetch:** `memory_read_word(mem, pc)` gives `0x00812503`. Out of range
-   gives `fault_fetch`.
-2. **Decode:** `decode_instruction` finds the `lw` entry and fills
-   `DecodedInstr` (`rd = 10`, `rs1 = 2`, `imm = 8`). Unknown words give
-   `fault_illegal`. `exec_rounding_mode` checks an FP instruction's rounding
-   mode.
-3. **Read operands:** `exec_begin` + `exec_read_operands` put
-   `regs[sp]` into `x.src1`, using each operand's register class.
-4. **Execute:** `exec_execute` calls `h->compute(&x)`, which sets
-   `x.addr = src1 + 8`, and ORs `x.fflags` (the FP exception flags, none
-   here) into `fcsr`. For a CSR instruction it calls `h->csr` instead.
-5. **Memory:** `exec_memory_access` sees `MEM_LOAD`, 4 bytes, and puts the
-   word in `x.result`. Out of range gives `fault_memory("lw", addr)`.
-6. **Write back:** `exec_commit` writes `x.result` to `a0` and counts the
-   instruction.
-7. **Next pc:** `pc = x.taken ? x.target : pc + 4`.
-
-The pipeline calls the same functions: step 3 in ID, 4 in EX, 5 in MEM, 6 in
-WB. The fault messages come from the same `fault_*` functions, so both
-models even fail with the same text.
-
-Serializing instructions (`ecall`, `ebreak`) skip steps 3-6:
-`exec_commit_serializing` calls `h->execute(cpu, mem, instr)`, as the
-handout did for everything. In the pipeline `ecall` still reads `a7` and
-`a0` in ID like source operands (forwarded in EX), and
-`exec_commit_ecall()` runs the handler with the values read, as the
-reference implementation does.
-
-## The assembler
-
-`assembler/assembler.c` runs two passes over the source:
-
-* **Pass 1** lays the program out: every line's size is known from its
-  text (never from a value that may change), and labels get addresses.
-  Undefined symbols read as 0 here, because they may be defined further
-  down. Pass 1 walks the source again, keeping the symbol table, until a
-  walk changes no symbol (usually twice): then a `.equ` constant used before
-  its definition, or computed from later labels, has its final value
-  everywhere. A check on a value (a CSR number, a fence set) waits until the
-  value no longer depends on a symbol that has not settled.
-* **Pass 2** encodes, now that every label is known. Undefined symbols are
-  errors. If a label lands somewhere else than in pass 1, the layout depended
-  on a value not yet known, which is reported; so is a constant whose value
-  changed after it was used.
-
-A line goes through `assemble_line()`: strip the comment (`#` or `//`, but not
-inside quotes), replace `.eqv` names by their text (`expand_eqvs`), take
-`name:` labels (blanks may come before the colon), lowercase the mnemonic,
-split the operands on commas outside quotes and parentheses, then hand them
-to a directive or to `asm_instruction()`. For an instruction,
-`split_spaces()` also splits operands written with spaces instead of commas
-(`li a7 4`): a space separates two operands unless it belongs to an
-expression (`end - start`), and a register always ends one (`t0 -1`).
-
-| Part | Where | What |
-|------|-------|------|
-| expressions | `asm_lex.c`, `asm_eval` | recursive descent: `|`, `^`, `&`, shifts, `+ -`, `* / %`, unary `- + ~`, numbers, `'c'`, symbols, `%hi()`, `%lo()` |
-| registers | `asm_parse_register` | by register class: `x5`/`t0`/`fp` for integer, `f5`/`ft5` for FP |
-| memory operands | `asm_parse_mem_operand` | `imm(reg)` or `(reg)`; a bad name where only a base register fits (`0(s12)`) is an error; anything else is a label or address form |
-| real instructions | `asm_instr.c`, `real_instruction` | a switch on the format, with the syntax variants (`jal label`, `jalr rs`, `lw rd, label`, `lw rd, address`, `fence pred, succ`, optional rounding mode) |
-| pseudo-instructions | `asm_instr.c`, `pseudos[]` | each expands to fixed real instructions through `emit_named`, mostly the same ones RARS uses; except `li`, always `lui` + `addi` (two instructions, even for a small constant) as in the handout's assembler (RARS: one `addi rd, x0, imm` for a 12-bit constant), and `la`, `lui` + `addi` with the absolute address as in the course's reference implementation (RARS uses `auipc`) |
-| directives | `assembler.c`, `directives[]` | data (`.word`, `.float`, `.asciz`, ..., with RARS's `value : count`), `.space`, `.align`, `.equ`/`.set`, `.end`, sections; `.eqv` is handled before the line is split (`d_eqv`) |
-| encoding | `asm_instr.c`, `encode` | the decoder in reverse, driven by the format and the entry's fields |
-
-Details worth knowing:
-
-* **Labels bind to the next byte emitted.** A label on its own line waits in
-  `pending` until something is emitted. `asm_align_code()` pads to an even
-  address before every instruction (one byte after odd-sized data; code
-  after data of size 2 mod 4 stays at 2 mod 4, where the handout puts it),
-  so `main:` after an odd-length string gets the instruction's address, not
-  the padding's. A label still waiting in `.data` when a section directive
-  comes is bound there instead, so `msg_end:` measures the string.
-* **Branch targets:** a label is turned into an offset from the instruction;
-  a plain number is taken as the offset itself, as in the handout. A `.equ`
-  constant set from a label counts as a label.
-* **`.eqv` is text, `.equ` is a value.** `.eqv CTR t2` makes later lines
-  read `t2` where they say `CTR` (RARS's `#define`-like directive), so it
-  can stand for a register or a whole instruction. `.equ`/`.set` define a
-  symbol with a 64-bit value.
-* **Entry point:** `main` if it exists at an even address, else `_start`,
-  else the first instruction assembled inside a `.text` section, else 0.
-
-Out-of-range immediates are truncated (as in the handout) with a warning on
-stderr. Everything else wrong is an `assembly error (line N): ...`; huge
-`.space` or `.align` values fail at once, and expression arithmetic wraps
-around instead of overflowing (C leaves signed overflow undefined).
-`tests/programs/asm_errors/` pins these messages.
-
-## Syscalls
-
-`ecall` is a serializing instruction whose `execute` is `syscall_ecall()` in
-`isa/syscalls.c`. It reads `a7` and does the service (table in the README).
-In the pipeline `a7` and `a0` are the values `ecall` read as source operands
-(see above), so they go through the hazard unit like any other register.
-The numbers follow RARS. Print float (`a7 = 2`) uses `float_to_text()`
-(`core/float_text.c`), which prints like Java's `Float.toString`, as RARS
-does: the shortest digits that read back as the same float (`3.1415927`),
-plain notation from 1e-3 up to 1e7, scientific otherwise (`1.0E7`,
-`1.2345E-5`). When one digit would do, two-digit candidates also compete, so
-the smallest float prints as `1.4E-45`.
-
-The reads (5, 6, 8, 12) all go through `read_line()`, which takes one whole
-line of any length, ending at `\n`, `\r\n` or a lone `\r` like Java's
-`readLine` (RARS is written in Java). So each read uses up exactly one line:
-read int parses it as a decimal number after stripping what Java's `trim()`
-strips, read char returns its first character, read string stores at most
-`a1 - 1` characters and adds `\n` if the line was shorter (RARS's rules).
-
-## RV32M
-
-`isa/rv32m.c`. `mul` keeps the low 32 bits of the product; `mulh`,
-`mulhsu`, `mulhu` the high 32 bits of the 64-bit product with signed/unsigned
-operands. The product is cast to `uint64_t` before `>> 32`, so the result does
-not depend on how the compiler shifts negative numbers. Division never traps:
-
-| Case | quotient | remainder |
-|------|----------|-----------|
-| `x / 0` | -1 (all ones; `divu`: `0xFFFFFFFF`) | `x` |
-| `INT32_MIN / -1` (signed overflow) | `INT32_MIN` | 0 |
-
-C leaves both undefined, so `exec_div` and `exec_rem` check them first.
-
-## Demo
-
-```bash
-make && make test                                         # every tests/*.s, no warnings
-./rvsim tests/sample1_sum_loop.s --batch --single-cycle   # same output as the handout
-./rvsim tests/sample1_sum_loop.s --batch --lab 1          # the same: lab 1 is the single-cycle model
-./rvsim tests/programs/calls/factorial.s --batch          # recursion with sp starting at 0
-./rvsim tests/programs/errors/illegal_word.s --batch      # ILLEGAL_INSTRUCTION with the pc
-./rvsim tests/programs/syscalls/print_formats.s --batch   # RARS syscalls
-./rvsim tests/programs/algorithms/strings.s --batch --single-cycle --trace | head   # the pc of each cycle
+```c
+typedef struct {
+    uint8_t *data;
+    uint32_t size;
+} Memory;
 ```
 
-Point at `core/isa_registry.h` (the struct) and one table in
-`isa/rv32i_base.c`, then `execute_cycle()`.
+* **One flat block** of `size` bytes from address 0 (`calloc`, so it
+  starts as zeros). The default is `1u << 20` = 1 MB (addresses 0 to
+  0xFFFFF); `--mem-size N` changes it. There are no segments: no separate
+  text, data or stack area and no memory-mapped devices. Code, data and
+  any stack the program sets up share the block.
+* **Little-endian**, assembled byte by byte rather than by casting the
+  byte array to `uint32_t *`, which avoids alignment and aliasing
+  undefined behaviour in C:
 
-## Likely viva questions
+  ```c
+  MemStatus memory_read_word(const Memory *mem, uint32_t addr, uint32_t *out) {
+      if ((uint64_t)addr + 3 >= mem->size) return MEM_ERR_OUT_OF_BOUNDS;
+      *out = (uint32_t)mem->data[addr]
+           | ((uint32_t)mem->data[addr + 1] << 8)
+           | ((uint32_t)mem->data[addr + 2] << 16)
+           | ((uint32_t)mem->data[addr + 3] << 24);
+      return MEM_OK;
+  }
+  ```
 
-* **Why a registry instead of a `switch` on the opcode?** One table is the
-  single source of truth for the decoder, assembler and disassembler.
-  Adding an instruction is one entry; nothing else changes.
-* **How does the decoder tell `fcvt.w.s` from `fcvt.wu.s`?** They differ
-  only in the rs2 field (0 or 1), so those entries set `match_rs2` and the
-  mask includes bits 24:20.
-* **Why split `compute` from the rest?** A pipeline does the register read,
-  the ALU, the memory access and the write in different cycles. A pure
-  function can be called in EX; the engine does the other steps in the other
-  stages.
-* **Where is x0 enforced?** Only in `cpu_read_reg`/`cpu_write_reg`. The
-  pipeline's forwarding also never forwards a "write" to x0
-  (`slot_writes`).
-* **What happens on `addi sp, sp, -16` at the start?** `sp` is 0, so it
-  becomes `0xFFFFFFF0`, which is inside the stack segment.
-* **Why is `li` always two instructions, even for `li a7, 10`?** The
-  handout's assembler always emits `lui` + `addi`, and the reference
-  implementation was built on the handout (its `la` is `lui` + `addi`
-  too). RARS uses one `addi rd, x0, imm` for a constant that fits in 12
-  bits, but the course's programs write small constants as `addi rd, zero,
-  N` anyway (lab sheet 4's `t1_counted_loop.s` does, and with its elided
-  ending written the same way it retires the sheet's 37). A fixed size also
-  means pass 1 never needs the value, so a label or a constant defined
-  later is no special case.
-* **How does the assembler handle a forward reference?** Pass 1 uses 0 for
-  the unknown label but still knows the instruction's size; pass 2 encodes
-  with the real address. A constant defined later can even be used in an
-  expression before its definition, because pass 1 walks the source until
-  the values stop changing.
-* **Why may code start 2 bytes past a word boundary?** The handout places
-  code right after the data, and runs it fine there (only an odd address
-  breaks `jalr`). Keeping that layout keeps the handout samples' addresses
-  the same as the handout's.
-* **Why are words assembled byte by byte?** Casting `uint8_t*` to
-  `uint32_t*` would break C's alignment and aliasing rules, and the host
-  might not be little-endian.
+* **Bounds-checked**: every byte of the access must be inside the block,
+  otherwise `MEM_ERR_OUT_OF_BOUNDS` (the caller turns that into
+  `CPU_MEM_FAULT`). The `uint64_t` cast keeps `addr + 3` from wrapping
+  around near 0xFFFFFFFF. The last usable word is at 0xFFFFC;
+  `tests/programs/faults/store_out_of_range.s` stores there and then at
+  0x100000, which faults.
+* **No alignment requirement**: a halfword or word may start at any
+  address (`tests/programs/memory/misaligned.s`).
 
-## Likely code changes
+## 5. The decoder
 
-| Change | Where |
-|--------|-------|
-| add an instruction | an entry in a table in `isa/` with a `compute` function; the assembler picks it up |
-| add a whole extension | a new `isa/*.c` with a `register_...()` function, called in `main.c`, and the file added to `SRCS` in the Makefile |
-| add a pseudo-instruction | a `p_...` function and a row in `pseudos[]` in `assembler/asm_instr.c` (its size may depend on the operand text, never on a value that may change between passes) |
-| add a directive | a `d_...` function and a row in `directives[]` in `assembler/assembler.c` |
-| add a syscall | a `case` in `syscall_ecall()` in `isa/syscalls.c` |
-| initialise `sp` to the top of memory instead | set `cpu.regs[2]` after `cpu_reset()` in `main.c` (the register dump changes) |
-| move or resize the stack segment | `STACK_SEGMENT_SIZE` and `locate()` in `core/memory.c` |
-| make `.align` mean 2^n like RARS | `d_align()` in `assembler/assembler.c` |
-| default memory size | `DEFAULT_MEM_SIZE` in `main.c` |
+`decode_instruction(raw, &out, &handler)` in `core/decoder.c`:
+
+1. Cuts the fields that sit at fixed positions in every format: opcode
+   (6:0), rd (11:7), funct3 (14:12), rs1 (19:15), rs2 (24:20), funct7
+   (31:25) and rs3 (31:27).
+2. Looks up `(opcode, funct3, funct7, rs2)` in the registry. No match:
+   `DECODE_UNKNOWN_INSTRUCTION` and a NULL handler.
+3. Rebuilds the immediate according to the format of the entry it found
+   (table in section 2).
+
+It fills a `DecodedInstr`:
+
+```c
+typedef struct {
+    uint32_t opcode;
+    uint32_t funct3;
+    uint32_t funct7;
+    uint32_t rd, rs1, rs2;
+    uint32_t rs3;     /* bits 31:27, FMT_R4 only */
+    int32_t  imm;     /* for FMT_CSR/FMT_CSRI: the 12-bit CSR number */
+    uint32_t raw;
+} DecodedInstr;
+```
+
+The word 0x00000000 has opcode 0, which no entry uses, so zero-filled
+memory is not code. A program without an exit runs into it and stops with
+`ILLEGAL_INSTRUCTION` (`tests/programs/faults/falls_off_end.s`).
+
+## 6. The single-cycle executor
+
+`execute_cycle()` in `core/executor.c` is the whole single-cycle machine:
+fetch, decode, run the handler, commit `next_pc`.
+
+```c
+    DecodedInstr instr;
+    const InstructionHandler *handler;
+    if (decode_instruction(raw, &instr, &handler) != DECODE_OK) {
+        cpu->status = CPU_ILLEGAL_INSTRUCTION;
+        cpu->fault_addr = cpu->pc;
+        snprintf(cpu->fault_msg, sizeof(cpu->fault_msg),
+                 "unknown instruction 0x%08x at pc=0x%08x (no handler registered)",
+                 raw, cpu->pc);
+        return cpu->status;
+    }
+
+    /* Default: fall through to the next instruction. Branch/jump handlers
+     * overwrite cpu->next_pc themselves when they're taken. */
+    cpu->next_pc = cpu->pc + 4;
+
+    handler->execute(cpu, mem, &instr);
+
+    if (cpu->status == CPU_RUNNING) {
+        cpu->pc = cpu->next_pc;
+    }
+    cpu->cycle_count++;
+```
+
+Before this excerpt, a fetch outside memory sets `CPU_MEM_FAULT` and
+returns. So exactly when a cycle is counted:
+
+| What happens in the call | Cycle counted? | `pc` afterwards |
+|---|---|---|
+| the fetch is outside memory | no (returns before `cycle_count++`) | the address that could not be fetched |
+| no handler matches the word | no (returns before `cycle_count++`) | that instruction |
+| the handler faults (load or store outside memory, unknown CSR, invalid rounding mode) | yes | that instruction (not advanced) |
+| the handler is the exit `ecall` | yes | the `ecall` (not advanced) |
+| anything else | yes | `next_pc` |
+
+So with `--single-cycle`, `cycles` is the number of instructions whose
+handler was called, the exit `ecall` and a faulting load or store
+included. Measured on the fault tests:
+
+| Program (`tests/programs/faults/`) | What it does | `cycles` |
+|---|---|---|
+| `illegal_word.s` | `li s0, 5` (2 instructions), then the word 0xffffffff | 2 |
+| `load_out_of_range.s` | 4 instructions (two `li`), then a `lw` outside memory | 5 |
+| `fetch_out_of_range.s` | 5 instructions, the last a `jalr` to 0x00100000 | 5 |
+
+The single-cycle machine is the correctness reference for the pipeline:
+with a hazard unit, the pipeline must end every test program with the
+same registers, `fcsr` and `pc` (`tests/run_tests.py` checks this).
+
+## 7. What a handler looks like
+
+All handlers have the `ExecuteFn` signature and do the whole instruction
+on the `CPUState` they are given. From `isa/rv32i_base.c`:
+
+```c
+static void exec_add(CPUState *c, Memory *m, DecodedInstr *i) { (void)m;
+    cpu_write_reg(c, i->rd, cpu_read_reg(c, i->rs1) + cpu_read_reg(c, i->rs2));
+}
+```
+
+```c
+static void exec_beq(CPUState *c, Memory *m, DecodedInstr *i) { (void)m;
+    if (cpu_read_reg(c, i->rs1) == cpu_read_reg(c, i->rs2)) c->next_pc = c->pc + (uint32_t)i->imm;
+}
+```
+
+```c
+static void exec_lw(CPUState *c, Memory *m, DecodedInstr *i) {
+    uint32_t addr = cpu_read_reg(c, i->rs1) + (uint32_t)i->imm;
+    uint32_t v;
+    if (memory_read_word(m, addr, &v) != MEM_OK) { mem_fault(c, addr, "lw"); return; }
+    cpu_write_reg(c, i->rd, v);
+}
+```
+
+The pattern: read the sources through the accessors, compute, write the
+destination; a branch or jump writes `next_pc` only when it changes the
+flow; a failure sets `status`, `fault_addr` and `fault_msg` (`mem_fault()`
+does that) and returns without writing anything.
+
+Our handlers follow the same pattern:
+
+* `isa/rv32m.c`: the 8 M instructions, all `FMT_R` with funct7 = 1.
+  Division never traps: divide by zero gives -1 (`div`), 2^32 - 1
+  (`divu`) or the dividend (`rem`, `remu`), and `INT32_MIN / -1` gives
+  `INT32_MIN` with remainder 0, special-cased before the C division
+  (which would be undefined behaviour there).
+* `isa/rv32f.c`: the 26 F instructions. Arithmetic runs on the host FPU
+  with the rounding mode set through `<fenv.h>`, and the host's exception
+  flags become `fflags`. A reserved rounding mode makes the instruction
+  illegal.
+* `isa/zicsr.c`: the 6 CSR instructions on `fflags`, `frm` and `fcsr`;
+  any other CSR number makes the instruction illegal.
+
+Because a handler does the whole instruction at once, the pipeline cannot
+call it the way `execute_cycle()` does. Note 02 explains how it reuses
+these same functions in EX (`run_handler()`), and why loads and stores
+bypass them there.
+
+## 8. System calls
+
+```c
+static void exec_ecall(CPUState *c, Memory *m, DecodedInstr *i) { (void)m; (void)i;
+    uint32_t which = cpu_read_reg(c, 17); /* a7 */
+    switch (which) {
+        case 1:
+            printf("%d", (int32_t)cpu_read_reg(c, 10)); /* a0 */
+            fflush(stdout);
+            break;
+        case 10:
+            c->status = CPU_ECALL_EXIT;
+            break;
+        default:
+            fprintf(stderr, "[warning] unhandled ecall a7=%u at pc=0x%08x (ignored)\n", which, c->pc);
+            break;
+    }
+}
+```
+
+* `a7 = 1`: print `a0` as a signed decimal, with no newline, so several
+  prints run together: `tests/reference/lab1_skeleton/s3_control.s`
+  prints 7, 55 and 120, which appear as `755120`.
+* `a7 = 10`: exit. The status becomes `CPU_ECALL_EXIT`.
+* Any other value: a warning on stderr; the program goes on.
+
+There are no other services (no input, no strings). Note that `ecall`
+reads two registers, `a7` and `a0`; in the pipeline that makes it a
+consumer like any other instruction (note 03).
+
+## 9. The assembler, in brief
+
+`assemble_file()` in `assembler/assembler.c` (the course's code) makes two
+passes over the source:
+
+* **Pass 1** gives every label its address. It only needs sizes: 4 bytes
+  per instruction or alias, 8 for `li` and `la`, the element size times
+  the number of values for a data directive, the padding for `.align`.
+* **Pass 2** encodes each line with `encode_instruction()` (the decoder
+  in reverse) and writes it into memory; labels are now all known, so
+  forward references work.
+
+What it does:
+
+* **One address space, in source order, from address 0.** `.text`,
+  `.data` and `.globl` change nothing: whatever comes first in the file
+  is at address 0. `tests/evaluator/sample.s` puts its data first, so its
+  array is at 0 and `main` at 0x20.
+* **`main` is the entry point** (0 if there is no `main`).
+* **Directives**: `.word`, `.half`, `.byte`, `.float` (an IEEE single,
+  rounded by `strtof`), `.align N` (pad with zeros to a multiple of N
+  BYTES, not 2^N: `tests/programs/assembler/align_bytes.s`), `.text`,
+  `.data`, `.globl`, `.global`. Data values may be labels.
+* **Syntax**: comments start with `#` or `//`; mnemonics are not case
+  sensitive; registers are `x0`-`x31`, the ABI names, `fp` (= `s0`),
+  `f0`-`f31` and the FP ABI names; a label may share its line with an
+  instruction; branch and jump operands are labels, turned into
+  pc-relative offsets.
+* **`li` and `la` are always two instructions**, `lui rd, upper` then
+  `addi rd, rd, lower`, even when the value would fit one `addi`. Pass 1
+  must know the size of every line before any value is known (`li t0,
+  label` may name a label defined later), so the size is fixed at 8. The
+  split adds 0x800 before shifting:
+
+  ```c
+  static void li_split(int32_t value, uint32_t *upper20, int32_t *lower12) {
+      int64_t v = value;
+      int64_t upper = (v + 0x800) >> 12;
+      int32_t lower = (int32_t)(v - (upper << 12));
+      *upper20 = (uint32_t)(upper & 0xFFFFF);
+      *lower12 = lower;
+  }
+  ```
+
+  `addi` sign-extends its 12-bit immediate, so the low part must lie in
+  -2048..2047. When bit 11 of the value is set, the low 12 bits read as a
+  negative number, and the upper part has to be one larger to make up
+  for it; adding 0x800 (half of 4096) before the shift rounds the upper
+  part to the nearest multiple of 4096 instead of truncating, which does
+  exactly that. Example from `tests/programs/assembler/alias_words.s`:
+  `li t0, 0x800` is `lui t0, 1` then `addi t0, t0, -2048`
+  (0x1000 - 2048 = 0x800).
+* **Pseudo-instructions**: `li`, `la` (two words each), `mv rd, rs`
+  (`addi rd, rs, 0`), `nop` (`addi x0, x0, 0`), `ret` (`jalr x0,
+  0(ra)`), `j label` (`jal x0, label`).
+* **Aliases** (one real instruction with rewritten operands): `fmv.s`,
+  `fneg.s`, `fabs.s` (the three sign injections with both sources
+  equal), `frcsr`, `fscsr`, `frrm`, `fsrm`, `frflags`, `fsflags`,
+  `fsrmi`, `fsflagsi`, `csrr`, `csrw`, `csrs`, `csrc`, `csrwi`, `csrsi`,
+  `csrci`. `tests/programs/assembler/alias_words.s` checks every
+  pseudo-instruction and alias against the real encoding.
+* **FP extras**: an optional rounding-mode operand (`rne`, `rtz`, `rdn`,
+  `rup`, `rmm`, `dyn`; `dyn` when omitted); CSRs by name (`fflags`,
+  `frm`, `fcsr`) or number.
+
+What it does not have, or does not check:
+
+* No `beqz`, `bnez`, `bgt`, `ble`, `call`, `tail`, `not`, `neg`, no
+  `.string`, `.asciz` or `.space`.
+* **No range checks.** An immediate is masked into its field without a
+  message: `addi t0, x0, 5000` silently becomes `addi t0, x0, 904`
+  (5000 & 0xFFF = 0x388), and a branch to a label out of reach wraps.
+* **No automatic alignment.** After an odd number of data bytes, the next
+  instruction or word starts at an odd address unless the program writes
+  `.align 4` (`tests/programs/assembler/labels.s` pads by hand).
+* **Silent limits per line**: operand text is cut after 255 characters
+  (a value cut in the middle changes) and a data directive keeps at most
+  64 values; the rest of the line is dropped without a message. Long
+  tables are split over several lines, as
+  `tests/programs/timing/predictor_aliasing.s` does.
+
+## 10. SimEngine and main.c
+
+The UI never calls the machines directly. It drives a `SimEngine`
+(`core/sim_engine.h`):
+
+```c
+typedef struct SimEngine {
+    const char *name;      /* shown in banners, e.g. "5-stage pipeline" */
+    CPUState   *cpu;
+    Memory     *mem;
+    void       *ctx;       /* engine-private state (e.g. PipelineState*) */
+
+    /* Advance the machine by exactly one clock cycle. */
+    CPUStatus (*step)(struct SimEngine *e);
+
+    /* Fill `out` with what each stage will work on in the NEXT cycle.
+     * Returns the number of entries written (<= max). */
+    int (*stage_views)(const struct SimEngine *e, PipelineStageView *out, int max);
+
+    /* Optional (may be NULL): human-readable statistics, one item per
+     * line, written into buf. Used by --batch and the REPL "stats" command. */
+    void (*format_stats)(const struct SimEngine *e, char *buf, size_t buf_size);
+} SimEngine;
+```
+
+* `sim_engine_single_cycle()` (`core/sim_engine.c`): `step` is
+  `execute_cycle()`, `stage_views` reports one entry, `EXEC`, and
+  `format_stats` is NULL, so no statistics are printed.
+* `pipeline_make_engine()` (`pipeline/pipeline.c`): `step` is
+  `pipeline_step()`, `stage_views` reports IF, ID, EX, MEM and WB, and
+  `format_stats` prints the statistics block (note 02).
+
+The options, read by `main()`:
+
+| Option | Effect | Default |
+|---|---|---|
+| `--batch` | run to the end, then print the final state | debugger |
+| `--trace` | with `--batch`: one line per cycle; ignored without `--batch` | off |
+| `--single-cycle` | the single-cycle machine | pipeline |
+| `--hazard none\|stall\|forward` | the hazard unit (note 03) | `forward` |
+| `--predictor not-taken\|btfn\|1bit\|2bit` | the branch predictor (note 04) | `2bit` |
+| `--max-cycles N` | stop after N cycles (`--batch` only) | 1000000 |
+| `--mem-size N` | memory size in bytes | 1048576 |
+
+Our one change to `main.c`: an option that is not understood, or an
+unknown hazard unit or predictor name, is a warning on stderr and is
+ignored, instead of ending the program (the course's version printed the
+usage and exited with an error):
+
+```
+$ ./rvsim tests/programs/timing/straight_line.s --batch --foo --hazard bogus
+warning: unrecognized option '--foo' ignored
+warning: unknown hazard unit 'bogus' ignored (available: none, stall, forward)
+assembled 'tests/programs/timing/straight_line.s' ok. entry point = 0x00000000
+...
+```
+
+The run then goes on with the defaults (here the `forward` unit). The
+reason: a stray word on a command line built by a script should not cost
+a whole run.
+
+## 11. The `--batch` dump
+
+`run_batch()` (`ui/cli_display.c`) steps the engine until the status is no
+longer `CPU_RUNNING` or `cycles` reaches `--max-cycles`, then prints the
+state. For the evaluator's sample:
+
+```
+$ ./rvsim tests/evaluator/sample.s --batch
+assembled 'tests/evaluator/sample.s' ok. entry point = 0x00000020
+121
+---------------------------- registers ----------------------------
+x0 /zero=0x00000000  x8 /s0  =0x00000000  x16/a6  =0x00000000  x24/s8  =0xffffffff
+x1 /ra  =0x00000054  x9 /s1  =0x00000005  x17/a7  =0x0000000a  x25/s9  =0x00003931
+x2 /sp  =0x00000000  x10/a0  =0x00000079  x18/s2  =0x00000079  x26/s10 =0x3fd00000
+x3 /gp  =0x00000000  x11/a1  =0x00000011  x19/s3  =0x00003931  x27/s11 =0x00000002
+x4 /tp  =0x00000000  x12/a2  =0x00000001  x20/s4  =0x0000082b  x28/t3  =0x00000007
+x5 /t0  =0x00000005  x13/a3  =0x00000000  x21/s5  =0x00000004  x29/t4  =0xffffffec
+x6 /t1  =0x00000010  x14/a4  =0x00000000  x22/s6  =0xfffffffe  x30/t5  =0x00000014
+x7 /t2  =0x00000064  x15/a5  =0x00000000  x23/s7  =0xfffffffa  x31/t6  =0x00000000
+------------------------- fp registers ----------------------------
+f0 /ft0 =0x00000000  f8 /fs0 =0x3fc00000  f16/fa6 =0x00000000  f24/fs8 =0x7fc00000
+f1 /ft1 =0x00000000  f9 /fs1 =0xbe800000  f17/fa7 =0x00000000  f25/fs9 =0x00000000
+f2 /ft2 =0x00000000  f10/fa0 =0x00000000  f18/fs2 =0x3fa00000  f26/fs10=0x00000000
+f3 /ft3 =0x00000000  f11/fa1 =0x00000000  f19/fs3 =0x3fc80000  f27/fs11=0x00000000
+f4 /ft4 =0x00000000  f12/fa2 =0x00000000  f20/fs4 =0x3fd00000  f28/ft8 =0x00000000
+f5 /ft5 =0x00000000  f13/fa3 =0x00000000  f21/fs5 =0x40800000  f29/ft9 =0x00000000
+f6 /ft6 =0x00000000  f14/fa4 =0x00000000  f22/fs6 =0x402aaaab  f30/ft10=0x00000000
+f7 /ft7 =0x00000000  f15/fa5 =0x00000000  f23/fs7 =0x00000000  f31/ft11=0x00000000
+fcsr =0x00000011  (frm=0  flags: NV NX)
+pc = 0x000000c8
+status = ECALL_EXIT   cycles = 85
+pipeline        = 5-stage, hazard unit 'forward', predictor '2bit'
+retired         = 69
+CPI             = 1.232
+stalls          = 6
+forwards        = 50
+branches        = 5
+mispredicts     = 2
+accuracy        = 60.0%
+jal             = 1
+jalr            = 1
+redirects       = 3
+squashed        = 6
+```
+
+In order:
+
+1. `assembled ... ok. entry point = ...` (from `main()`), then whatever
+   the program printed (`121`). `run_batch()` starts with a newline, which
+   ends the program's last output line (or leaves an empty line if it
+   printed nothing).
+2. The x registers, column by column (x0-x7 down the first column), each
+   as `x<n>/<ABI name>=0x<hex>`.
+3. The f registers as raw bit patterns (0x3fc00000 is 1.5, 0x7fc00000
+   the canonical NaN), then `fcsr` with `frm` and the flags spelled out.
+4. `pc`, then `status` and `cycles`. After a fault the next line is
+   `  -> ` and the message; at the cycle limit it is
+   `  -> stopped: reached max cycle limit (N)` and the status is
+   `RUNNING`.
+5. With the pipeline only, the statistics block of
+   `pipeline_format_stats()` (note 02).
+
+The course's evaluator parses exactly this text: it compares x1-x31 and
+`pc` (and, for floating-point tests, f0-f31 and `fcsr`) and the counters
+`cycles`, `retired`, `stalls`, `branches`, `mispredicts`, `jal`, `jalr`,
+`redirects`, `squashed` (only `cycles` with `--single-cycle`). `forwards`,
+`CPI` and `accuracy` are printed but not graded
+(`tests/evaluator/README.md`).
+
+## 12. `--trace`
+
+With `--batch --trace`, `run_batch()` prints one line before every cycle,
+`print_stage_line()`, which shows what each stage works on in that cycle
+(the number is `cycles + 1`, the cycle about to run):
+
+```
+$ ./rvsim tests/programs/timing/straight_line.s --batch --trace | head -4
+assembled 'tests/programs/timing/straight_line.s' ok. entry point = 0x00000000
+[cycle     1] IF 0x00000000 | ID ---------- | EX ---------- | MEM ---------- | WB ----------
+[cycle     2] IF 0x00000004 | ID 0x00000000 | EX ---------- | MEM ---------- | WB ----------
+[cycle     3] IF 0x00000008 | ID 0x00000004 | EX 0x00000000 | MEM ---------- | WB ----------
+```
+
+Each entry is the pc of the instruction in that stage, or `----------`
+for a bubble. For IF it is the address IF fetches next (`fetch_pc`), shown
+as a bubble once fetching has stopped (note 02). The single-cycle machine
+prints `[cycle     1] EXEC 0x00000000`, the instruction it is about to
+execute. Anything the program prints appears in the middle of the trace,
+right after the cycle in which the `ecall` executed (in the pipeline:
+the cycle it spent in EX).
+
+## 13. The debugger
+
+Without `--batch`, `run_repl()` reads commands. One `step` is one clock
+cycle of whichever machine is running.
+
+| Command | What it does |
+|---|---|
+| `step [n]` | run n cycles (default 1), then print the status and the stage line |
+| `run` | run until the program stops or `pc` equals a breakpoint |
+| `break <addr>` | set a breakpoint (at most 64; hex or decimal) |
+| `clearbreak <addr>` | remove one |
+| `regs` | the register dump (x, f, `fcsr`, `pc`) |
+| `pipe` | the stage line, as `--trace` prints it, for the next cycle |
+| `stats` | the statistics block (pipeline only) |
+| `mem <addr> <len>` | hex dump of memory, 16 bytes per line |
+| `status` | status and cycle count |
+| `help` | list the commands |
+| `quit` / `exit` | leave (end of input does too) |
+
+`run` checks the breakpoints after each step against `cpu->pc`. In the
+single-cycle machine that is the next instruction to execute. In the
+pipeline, `pipeline_step()` sets `cpu->pc` to `fetch_pc` after every
+cycle, so a breakpoint stops the run when IF is about to FETCH that
+address: the instruction has not executed yet, and the instructions ahead
+of it are still in flight. `regs` then shows only what has retired. A
+session on `tests/programs/timing/loop_predictors.s` (input piped in):
+
+```
+$ printf 'break 0xc\nrun\npipe\nstep\nmem 0x0 32\nquit\n' | ./rvsim tests/programs/timing/loop_predictors.s
+assembled 'tests/programs/timing/loop_predictors.s' ok. entry point = 0x00000000
+RISC-V simulator (5-stage pipeline) -- interactive mode ('help' for commands)
+status = RUNNING   cycles = 0
+(sim) breakpoint set at 0x0000000c
+(sim) hit breakpoint at 0x0000000c
+status = RUNNING   cycles = 3
+(sim) [cycle     4] IF 0x0000000c | ID 0x00000008 | EX 0x00000004 | MEM 0x00000000 | WB ----------
+(sim) status = RUNNING   cycles = 4
+[cycle     5] IF 0x00000010 | ID 0x0000000c | EX 0x00000008 | MEM 0x00000004 | WB 0x00000000
+(sim) ------------------------ memory 0x00000000 --------------------------
+0x00000000: 93 02 30 00 13 00 00 00 13 00 00 00 93 82 f2 ff
+0x00000010: 13 00 00 00 13 00 00 00 e3 9a 02 fe 93 08 a0 00
+(sim)
+```
+
+After 3 cycles IF is about to fetch 0xc, and the first instruction,
+`addi t0, x0, 3`, has not reached WB yet: `regs` at this point would show
+`t0 = 0`. The memory dump shows the machine code, little-endian:
+`93 02 30 00` is 0x00300293, `addi t0, x0, 3`, and `13 00 00 00` is
+0x00000013, `nop`. Because the pipeline's breakpoint compares the fetch
+address, it can also stop at an address that is fetched on a wrong path
+and never executed: in `tests/programs/timing/branch_mispredict.s`,
+`break 0x10` stops the pipeline after cycle 4 (IF is about to fetch the
+wrong-path `addi t1, x0, 99`), while with `--single-cycle` the same
+breakpoint is never hit and `run` goes on to the exit.

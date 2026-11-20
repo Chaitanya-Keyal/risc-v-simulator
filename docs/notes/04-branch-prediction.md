@@ -1,337 +1,653 @@
-# Branch prediction - guessing the next pc
+# 04. Control hazards and branch prediction
 
-## In short
+Where the next instruction is becomes certain only in EX, when a branch
+has compared its registers or a `jalr` has added its base register. By
+then IF has already fetched two more instructions. The pipeline does not
+wait: IF pre-decodes every word it fetches and guesses the next address
+(a conditional branch asks the selected predictor, a `jal` goes straight
+to its target, everything else to pc + 4). The guess travels with the
+instruction, and EX compares it with the real next address: if they
+differ, the two younger instructions in ID and IF are squashed and IF
+fetches the right one in the next cycle, a 2-cycle penalty. So `jal`
+costs nothing, a correctly predicted branch costs nothing, and `jalr`
+always costs 2 cycles unless its target happens to be pc + 4. Four
+predictors plug into one interface: `not-taken`, `btfn`, `1bit` and
+`2bit` (the default), the last two with a 64-entry table indexed by
+pc[7:2].
 
-A branch's outcome is known only in EX, two stages after IF has fetched
-past it. The pipeline does not wait: IF guesses, and if EX finds the guess
-wrong, the two younger instructions (in ID and IF) are thrown away and IF
-fetches the right one in the next cycle: **2 cycles per mispredict**
-(simulator lab sheet 4). IF pre-decodes each fetched word, which stands for
-a branch target buffer that always hits: the target of a branch or `jal` is
-known at fetch, so only the **direction** of conditional branches is
-guessed, a correctly predicted taken branch costs nothing, and `jal` is
-free. `jalr` (including `ret`) is never predicted: it costs 2 cycles every
-time.
+## Where the code is
 
-Lab sheet 4's four predictors are `not-taken`, `btfn` (backward taken,
-forward not taken), `1bit` and `2bit` (the default of labs 4 and 5). Three
-more are kept for comparison: `static-nt` (no prediction hardware at all: no
-BTB, so `jal` is also fixed in EX, the pipeline of labs 2 and 3), `static-t`
-and `gshare` (global history, the "next predictor up" of the sheet's last
-section). `./rvsim prog.s --batch --predictor NAME` runs the `forward` pipeline
-with that predictor; plain `--batch` is lab sheet 4's `forward`/`2bit`
-pipeline (the defaults). Only `--lab 2` and `--lab 3`, for those labs'
-sample tests, switch to `static-nt`.
+| File | What | Written by |
+|---|---|---|
+| `pipeline/branch_predictor.h` | `BranchPredictor`, `BPState`, `bp_index()` | course |
+| `pipeline/branch_predictor.c` | `bp_find()`: the table of predictors | course |
+| `pipeline/bp_static.c` | `not-taken` (given) and `btfn` (`predict_btfn()`) | course / ours |
+| `pipeline/bp_dynamic.c` | `1bit` and `2bit`: predict and update functions | ours |
+| `pipeline/pipeline.c` | `predict_next()`, the branch part of `stage_ex()`, the redirect in `stage_id()`/`stage_if()` | ours (`imm_b()`, `imm_j()` given) |
 
-## When the pipeline predicts and when it learns
-
-| Step | Where | What |
-|------|-------|------|
-| predict | `predict_next()` in `stage_if` | for a conditional branch, call `predictor->predict(pc, target)`; fetch the target if it says taken, else pc + 4. `jal` goes to its target, except with `static-nt` (`predictor->sequential`: no BTB), where it goes to pc + 4; `jalr` to pc + 4 |
-| carry | `PipeSlot.predicted_next`, `PipeSlot.prediction` | the guess travels down the pipe with the branch (the sheet's `pred_next`) |
-| resolve | `resolve_control()` in `stage_ex` | real next pc = target if taken, else pc + 4; compare with `predicted_next` |
-| learn | same place | `predictor->update(pc, target, taken, prediction)` for every conditional branch that reaches EX |
-| recover | `p->redirect`, `stage_id`, `stage_if` | ID squashes its instruction; IF squashes what it fetches this cycle and fetches the right address next cycle (`late_redirect`) |
-| count | `count_commit()` in `stage_wb` | branches, mispredicts, `jal`, `jalr`, redirects and squashes count when the branch commits, so nothing fetched after the exit `ecall` counts |
-
-A branch that is itself squashed (fetched down a wrong path) never reaches
-EX, so it never trains the predictor.
-
-The sheet's trace of `t1_counted_loop.s` shows both cases
-(`./rvsim tests/t1_counted_loop.s --batch --trace --predictor 2bit`):
-
-```
-[cycle     7] IF 0x00000018 | ID 0x00000014 | EX 0x00000010 | MEM 0x0000000c | WB 0x00000008
-[cycle     8] IF 0x00000008 | ID ---------- | EX ---------- | MEM 0x00000010 | WB 0x0000000c
-...
-[cycle    11] IF 0x00000008 | ID 0x00000010 | EX 0x0000000c | MEM 0x00000008 | WB ----------
-[cycle    12] IF 0x0000000c | ID 0x00000008 | EX 0x00000010 | MEM 0x0000000c | WB 0x00000008
-[cycle    13] IF 0x00000010 | ID 0x0000000c | EX 0x00000008 | MEM 0x00000010 | WB 0x0000000c
-```
-
-In cycle 7 the `bne` (0x10) is in EX, and IF and ID hold the fall-through
-path, because the counter still said weakly not taken: both are squashed,
-and two bubbles follow. (The trace line does not say "squashed"; `--diagram`
-does, in the rows of 0x14 and 0x18, and so does the debugger's `step`.) By cycle 11 `update` has pushed the counter to
-taken: IF walks 0x08, 0x0c, 0x10, 0x08 with no bubble anywhere.
-
-**Lab sheets 2 and 3** counted 1 cycle per flush: there, IF fetches the
-target in the same cycle EX resolves the branch. `--pipeline` and
-`--pipeline-forward` keep that (`--mispredict-penalty 1`), so their
-figures still hold; everything else uses the 2-cycle redirect.
-
-### The statistics and the two identities
-
-```
-$ ./rvsim tests/t4_calls.s --batch
-...
-status = ECALL_EXIT   cycles = 278
-pipeline        = 5-stage, hazard unit 'forward', predictor '2bit'
-retired         = 219
-CPI             = 1.269
-stalls          = 15
-forwards        = 53
-branches        = 20
-mispredicts     = 2
-accuracy        = 90.0%
-jal             = 33
-jalr            = 18
-redirects       = 20
-squashed        = 40
-```
-
-`branches` are the conditional branches executed, `mispredicts` those whose
-guess was wrong, `jal` are redirected in IF (free), every `jalr` costs 2
-cycles, and `squashed` counts the instructions redirects threw away (2 per
-redirect). The block is the reference implementation's, line for line, so
-the cycles are only on the status line; `--stats` adds the first identity
-(`cycles          = 278 = retired + 4 + 2 x redirects + stalls`):
-
-```
-cycles    = retired + 4 + 2 x redirects + stalls
-redirects = mispredicts + jalr               (static-nt: + jal)
-```
-
-A predictor can only shrink the mispredict term. `tests/run_tests.py`
-checks the first identity on every run.
-
-## The interface
-
-Lab sheet 4's interface (`branch_predictor.h`) is a `BPState` (a 64-entry
-`uint8_t` table owned by the pipeline) and `{name, description, reset,
-predict(const BPState*, pc, target), update(BPState*, pc, target, taken)}`.
-Ours, `pipeline/branch_predictor_interface.h`, has the same idea with the
-table inside the predictor:
+## 1. Predicting in IF: `predict_next()`
 
 ```c
+/* Where to fetch after the word `raw` at `pc`. */
+static inline uint32_t predict_next(const PipelineState *p, uint32_t pc, uint32_t raw) {
+    uint32_t opcode = raw & 0x7F;
+    if (opcode == OPC_BRANCH) {
+        uint32_t target = pc + (uint32_t)imm_b(raw);
+        return p->cfg.predictor->predict(&p->bp, pc, target) ? target : pc + 4;
+    }
+    if (opcode == OPC_JAL) return pc + (uint32_t)imm_j(raw);
+    return pc + 4;
+}
+```
+
+`stage_if()` calls it on every word it fetches and makes the result both
+the word's `pred_next` and the next `fetch_pc`. It needs only the opcode
+and the immediate (`imm_b()`, `imm_j()`): a few gates in hardware,
+standing in for a branch target buffer that always hits. So the target of
+a branch or a `jal` is known in IF, and only the DIRECTION of a
+conditional branch is ever guessed.
+
+* **Conditional branch**: the predictor says taken or not.
+* **`jal`**: always taken, and its target is in the instruction: fetch
+  it next. No guess at all.
+* **Anything else, `jalr` included**: pc + 4. A `jalr`'s target is a
+  register plus an offset; the register's value exists only in EX.
+
+`pred_next` travels with the instruction: IF/ID, then ID/EX (a stall
+leaves IF/ID untouched, so it survives), and EX compares it with the
+real next address.
+
+## 2. Resolving in EX
+
+The handler (through `run_handler()`, note 02) computes the real next
+address, `next_pc`. Then:
+
+```c
+    if (c->is_branch) {
+        p->stats.branches++;
+        if (next_pc != d->pred_next) p->stats.branch_mispredicts++;
+        p->cfg.predictor->update(&p->bp, d->pc, d->pc + (uint32_t)d->instr.imm,
+                                 next_pc != d->pc + 4);
+    } else if (c->is_jump) {
+        if (d->instr.opcode == OPC_JAL) p->stats.jal++;
+        else                            p->stats.jalr++;
+    }
+
+    /* IF guessed wrong (a mispredicted branch, or a jalr, which is never
+     * predicted): the two instructions fetched after this one are on the
+     * wrong path. */
+    if (next_pc != d->pred_next) {
+        o->redirect = 1;
+        o->target = next_pc;
+        p->stats.redirects++;
+    }
+```
+
+* A branch is counted, and is a mispredict if `next_pc` differs from the
+  guess. The predictor learns the outcome, `taken` meaning "did not
+  continue at pc + 4".
+* One comparison covers every case: a wrong branch guess and a `jalr`
+  (guessed pc + 4) both show up as `next_pc != pred_next`. A `jal` never
+  does, since IF already used its real target.
+
+### The redirect: which two instructions, and why 2 cycles
+
+In the cycle a branch is in EX, the instruction fetched right after it
+is in ID and IF is fetching the one after that. On a redirect,
+`pipeline_step()` passes `squash` to `stage_id()`, which turns ID/EX
+into a bubble and counts the instruction in ID as squashed, and
+`stage_if()` counts the instruction at `fetch_pc` as squashed too, fetches
+nothing, and sets `fetch_pc` to the target. The right instruction is
+fetched in the next cycle. `tests/programs/timing/branch_mispredict.s`:
+a taken forward branch, which every predictor gets wrong (`btfn` says
+forward = not taken, the 1-bit table starts at not taken, the 2-bit
+counters at weakly not taken):
+
+```
+                                           1 1 1 1 1
+cycle                    1 2 3 4 5 6 7 8 9 0 1 2 3 4
+  000 addi t0, x0, 1     F D X M W
+  004 nop                  F D X M W
+  008 nop                    F D X M W
+  00c bne t0, x0, target       F D X M W
+x 010 addi t1, x0, 99            F D
+x 014 addi t2, x0, 99              F
+  018 addi a7, x0, 10                F D X M W
+  01c nop                              F D X M W
+  020 nop                                F D X M W
+  024 ecall                                F D X M W
+- 028 (past the code)                        F D
+- 02c (past the code)                          F
+```
+
+The `bne` is fetched in cycle 4 and resolved in EX in cycle 6. The two
+`addi t?, x0, 99` (cycles 5 and 6 in IF) are squashed, and the target is
+fetched in cycle 7. Had IF guessed right, the target would have been
+fetched in cycle 5: 2 cycles lost, which is the 2 in
+`cycles = retired + 4 + stalls + 2 x redirects` (8 + 4 + 2 = 14):
+
+```
+$ ./rvsim tests/programs/timing/branch_mispredict.s --batch | grep -E '^(status|branches|mispredicts|redirects|squashed)'
+status = ECALL_EXIT   cycles = 14
+branches        = 1
+mispredicts     = 1
+redirects       = 1
+squashed        = 2
+```
+
+The same with all four predictors. Why 2: the right next instruction
+should be fetched in the cycle after the branch's IF, but it is known
+only at the end of the branch's EX, two cycles later; the two words
+fetched in between (while the branch was in ID and in EX) are the ones
+thrown away. (A design that resolved branches in ID would lose 1 cycle,
+at the price of a comparator, and forwarding into it, in ID; this
+pipeline resolves everything in EX.)
+
+## 3. `jal` is free, `jalr` costs 2 cycles
+
+`tests/programs/timing/jal_jalr.s` is a call and a return:
+
+```asm
+main:
+    jal  ra, func
+    addi a7, x0, 10
+    nop
+    nop
+    ecall
+func:
+    addi t0, x0, 7
+    nop
+    nop
+    jalr x0, 0(ra)
+```
+
+```
+                                        1 1 1 1 1 1
+cycle                 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5
+  000 jal ra, func    F D X M W
+  014 addi t0, x0, 7    F D X M W
+  018 nop                 F D X M W
+  01c nop                   F D X M W
+  020 jalr x0, 0(ra)          F D X M W
+x 024 (past the code)           F D
+x 028 (past the code)             F
+  004 addi a7, x0, 10               F D X M W
+  008 nop                             F D X M W
+  00c nop                               F D X M W
+  010 ecall                               F D X M W
+- 014 addi t0, x0, 7                        F D
+- 018 nop                                     F
+```
+
+The `jal` is fetched in cycle 1 and `func` in cycle 2: no bubble. (Its
+`rd`, `ra`, is still written the normal way, in WB, from the handler's
+result.) The `jalr` predicts pc + 4 (0x24, past the end), finds its real
+target 0x4 in EX in cycle 7, and the two words behind it are squashed:
+9 retired + 4 + 2 = 15 cycles, under every predictor:
+
+```
+$ ./rvsim tests/programs/timing/jal_jalr.s --batch | grep -E '^(status|jal|jalr|redirects|squashed)'
+status = ECALL_EXIT   cycles = 15
+jal             = 1
+jalr            = 1
+redirects       = 1
+squashed        = 2
+```
+
+(The two `-` rows at the end are `func`'s first words, fetched after the
+final `ecall` and dropped when it reached EX.) `ret` is `jalr x0, 0(ra)`,
+so every return costs 2 cycles.
+
+A `jalr` whose target IS pc + 4 costs nothing, because the guess was
+right by accident: `tests/programs/timing/jalr_to_next.s` jumps through
+`t0` to the next instruction.
+
+```
+                                        1 1 1 1
+cycle                 1 2 3 4 5 6 7 8 9 0 1 2 3
+  000 la t0 (lui)     F D X M W
+  004 la t0 (addi)      F D X M W
+  008 nop                 F D X M W
+  00c nop                   F D X M W
+  010 jalr x0, 0(t0)          F D X M W
+  014 addi a7, x0, 10           F D X M W
+  018 nop                         F D X M W
+  01c nop                           F D X M W
+  020 ecall                           F D X M W
+- 024 (past the code)                   F D
+- 028 (past the code)                     F
+```
+
+```
+$ ./rvsim tests/programs/timing/jalr_to_next.s --batch | grep -E '^(status|jalr|redirects|squashed)'
+status = ECALL_EXIT   cycles = 13
+jalr            = 1
+redirects       = 0
+squashed        = 0
+```
+
+It is counted as a `jalr`, but it is not a redirect: 9 + 4 = 13 cycles.
+This is why `redirects` can be smaller than `mispredicts + jalr`.
+
+## 4. The predictor plug-in interface
+
+```c
+#define BP_TABLE_BITS 6
+#define BP_TABLE_SIZE (1 << BP_TABLE_BITS)   /* 64 entries */
+
 typedef struct {
-    bool taken;
-    uint32_t meta; /* predictor-private, handed back to update() */
-} BranchPrediction;
+    uint8_t table[BP_TABLE_SIZE];
+} BPState;
 
-struct BranchPredictor {
-    const char* name;
-    BranchPrediction (*predict)(BranchPredictor* bp, uint32_t pc, uint32_t target);
-    void (*update)(BranchPredictor* bp, uint32_t pc, uint32_t target,
-                   bool taken, BranchPrediction prediction);
-    void (*destroy)(BranchPredictor* bp);
-    void* state;     /* the predictor's tables */
-    bool sequential; /* no BTB: fetch always continues at pc + 4 */
-};
+/* Branch PCs are word-aligned, so the low 2 bits carry no information:
+ * entry = pc[7:2]. Branches whose PCs differ by a multiple of 256 bytes
+ * share (alias to) the same entry. */
+static inline int bp_index(uint32_t pc) {
+    return (int)((pc >> 2) & (BP_TABLE_SIZE - 1));
+}
+
+typedef struct {
+    const char *name;
+    const char *description;
+    void (*reset)(BPState *s);
+    /* 1 = predict taken. `target` is the branch's taken address. */
+    int  (*predict)(const BPState *s, uint32_t pc, uint32_t target);
+    /* Called in EX once the real outcome is known. */
+    void (*update)(BPState *s, uint32_t pc, uint32_t target, int taken);
+} BranchPredictor;
 ```
 
-| Sheet | Here |
-|---|---|
-| `reset(s)` | the constructor (`bp_two_bit_create()`, ...) fills the table |
-| `predict(const BPState*, ...)`: reads, never writes | `predict` only reads `state` |
-| `update` in EX | `update`, called from `resolve_control()` |
-| the table belongs to the pipeline, no `static` variables | each predictor allocates its own `state`, no `static` variables, so two can coexist |
-| `bp_find(name)` | `branch_predictor_create(name)` in `branch_predictor.c` |
+* A predictor only answers "taken or not" for a conditional branch;
+  where the branch goes is the pre-decoder's job.
+* The pipeline owns the state (`p->bp`), resets it through `reset()` in
+  `pipeline_reset()`, asks `predict()` in IF and calls `update()` in EX.
+  Each predictor decides what an entry means.
+* `bp_find()` picks a predictor by the name given to `--predictor`.
 
-`meta` exists for gshare: it hands the table index it used back to
-`update`. Tables have `BP_ENTRIES` = 64 entries indexed by `BP_INDEX(pc)` =
-pc bits [7:2] (bits 1:0 are always 0), as in the sheet.
+**The table**: 64 one-byte entries, entry = bits 7:2 of the branch's
+pc. The two low bits are always 0 for a word-aligned branch, so they are
+skipped. Two branches whose addresses differ by a multiple of 256 bytes
+(64 words) share an entry: they ALIAS, and each one's outcomes disturb
+the other's predictions. There are no tags to tell them apart.
 
-## The predictors
+## 5. The four predictors
 
-| Name | File | Rule | Learns |
-|------|------|------|--------|
-| `not-taken` | `branch_predictor_static.c` | never taken (`jal` still free) | no |
-| `btfn` | `branch_predictor_static.c` | taken if the target is backwards (`target < pc`): loops go back, ifs go forward | no |
-| `1bit` | `branch_predictor_1bit.c` | repeat the branch's last outcome (one bit per entry, starts not taken) | yes |
-| `2bit` | `branch_predictor_2bit.c` | 2-bit saturating counter per entry, taken if 2 or 3 (starts at 1); **the default** (labs 4 and 5) | yes |
-| `static-nt` | `branch_predictor_static.c` | never taken, and no BTB: `jal` is fixed in EX too (labs 2 and 3) | no |
-| `static-t` | `branch_predictor_static.c` | always taken | no |
-| `gshare` | `branch_predictor_gshare.c` | 2-bit counters indexed by pc XOR the last 6 outcomes | yes |
+### `not-taken`
 
-### 1-bit
+`predict_not_taken()` returns 0: always fall through. No state. Every
+taken branch costs 2 cycles, so every loop back-edge costs 2 cycles per
+iteration.
 
-A loop branch is taken every time except the last. The 1-bit predictor
-mispredicts the exit (it remembers "taken") and then the first iteration of
-the next run of the loop (it remembers "not taken"): 2 misses per loop run.
-A branch that alternates T, N, T, N is mispredicted every time.
-
-### 2-bit saturating counter
-
-```
-        taken         taken         taken
-   0 ---------> 1 ---------> 2 ---------> 3       predict taken in 2 and 3
-     <---------   <---------   <---------
-     not taken     not taken     not taken        (0 and 3 saturate)
-```
-
-It takes two wrong guesses in a row to flip a prediction, so a loop branch
-costs only the exit miss. Counters start at 1 (weakly not taken), so the
-first execution of a loop branch is also a miss. Three details matter:
-saturate, don't wrap (a counter rolling over from 3 to 0 would miss every
-fourth iteration of a regular loop); the threshold is the high bit (`>= 2`:
-top bit = prediction, bottom bit = confidence); and the starting value is a
-choice. Starting at 2 would save every loop's warm-up miss but make every
-first-time forward branch miss; we keep the sheet's 1, so a branch never
-seen is never predicted taken.
-
-### gshare
+### `btfn`: backward taken, forward not taken
 
 ```c
-index = (BP_INDEX(pc) ^ history) & (BP_ENTRIES - 1);   /* predict */
-...
-counter[prediction.meta] += taken ? 1 : -1 (saturating);   /* update */
-history = ((history << 1) | taken) & (BP_ENTRIES - 1);
+static int predict_btfn(const BPState *s, uint32_t pc, uint32_t target) {
+    (void)s;
+    return target < pc;
+}
 ```
 
-`history` holds the outcomes of the last 6 branches resolved (as many bits
-as the table index), so one branch
-uses a different counter depending on the path that led to it. That learns
-patterns (T, N, T, N; every third time) and correlations (branch B repeats
-what branch A just did) that a per-branch counter cannot. History is updated
-at resolve, not at fetch, so `update()` must train the same counter that
-`predict()` read; the index travels with the branch in `meta`.
+Loops close with a backward branch, taken on every iteration but the
+last; forward branches usually skip code that is rarely needed. The
+target is known in IF, so the rule costs no state. A loop costs one
+mispredict per execution (its exit); a forward branch that is usually
+taken is always wrong.
 
-## Measured
+### `1bit`: the last outcome
 
-Accuracy (correct / conditional branches) and CPI, lab sheet 4's pipeline
-(forwarding, 2-cycle mispredicts, the default 1-cycle EX units:
-`./rvsim prog.s --batch --predictor NAME`, the defaults but the predictor):
+```c
+static int predict_1bit(const BPState *s, uint32_t pc, uint32_t target) {
+    (void)target;
+    return s->table[bp_index(pc)];
+}
 
-| program | branches | not-taken | btfn | 1bit | 2bit | static-nt | static-t | gshare |
-|---|---|---|---|---|---|---|---|---|
-| `correlated.s` | 1200 | 41.8% / 1.50 | 58.2% / 1.36 | 16.6% / 1.71 | 24.8% / 1.64 | 41.8% / 1.50 | 58.2% / 1.36 | 94.4% / 1.05 |
-| `early_exit.s` | 60 | 50.0% / 1.33 | 81.7% / 1.18 | 70.0% / 1.23 | 73.3% / 1.22 | 50.0% / 1.36 | 50.0% / 1.33 | 55.0% / 1.30 |
-| `nested_loops.s` | 360 | 37.8% / 1.24 | 62.2% / 1.15 | 24.7% / 1.29 | 61.4% / 1.15 | 37.8% / 1.24 | 62.2% / 1.15 | 91.9% / 1.03 |
-| `patterns.s` | 500 | 28.6% / 1.42 | 48.2% / 1.31 | 43.2% / 1.34 | 60.4% / 1.24 | 28.6% / 1.48 | 71.4% / 1.17 | 79.2% / 1.13 |
-| `bubble_sort.s` | 128 | 39.1% / 1.39 | 71.9% / 1.24 | 64.8% / 1.27 | 73.4% / 1.23 | 39.1% / 1.39 | 60.9% / 1.29 | 67.2% / 1.26 |
-| `insertion_sort.s` | 57 | 64.9% / 1.20 | 84.2% / 1.13 | 70.2% / 1.18 | 80.7% / 1.15 | 64.9% / 1.30 | 35.1% / 1.31 | 64.9% / 1.20 |
-| `binary_search.s` | 78 | 78.2% / 1.23 | 78.2% / 1.23 | 79.5% / 1.22 | 83.3% / 1.20 | 78.2% / 1.40 | 21.8% / 1.49 | 82.1% / 1.21 |
-| `sieve.s` | 315 | 13.3% / 1.62 | 73.7% / 1.26 | 80.0% / 1.22 | 88.3% / 1.17 | 13.3% / 1.64 | 86.7% / 1.18 | 79.7% / 1.23 |
-| `collatz.s` | 555 | 58.7% / 1.32 | 82.5% / 1.14 | 65.8% / 1.27 | 81.4% / 1.15 | 58.7% / 1.52 | 41.3% / 1.44 | 82.0% / 1.15 |
-| `gcd.s` | 43 | 60.5% / 1.34 | 60.5% / 1.34 | 74.4% / 1.26 | 76.7% / 1.24 | 60.5% / 1.73 | 39.5% / 1.47 | 62.8% / 1.33 |
-| `matmul_int.s` | 100 | 22.0% / 1.19 | 78.0% / 1.10 | 56.0% / 1.14 | 74.0% / 1.11 | 22.0% / 1.19 | 78.0% / 1.10 | 75.0% / 1.11 |
-| `fibonacci.s` | 2150 | 50.0% / 1.32 | 50.0% / 1.32 | 61.8% / 1.31 | 50.0% / 1.32 | 50.0% / 1.45 | 50.0% / 1.32 | 84.7% / 1.28 |
-| `sample1_sum_loop.s` | 11 | 90.9% / 1.11 | 90.9% / 1.11 | 90.9% / 1.11 | 90.9% / 1.11 | 90.9% / 1.49 | 9.1% / 1.45 | 90.9% / 1.11 |
-| `t1_counted_loop.s` | 10 | 10.0% / 1.59 | 90.0% / 1.16 | 80.0% / 1.22 | 80.0% / 1.22 | 10.0% / 1.59 | 90.0% / 1.16 | 20.0% / 1.54 |
-| `t2_nested_loops.s` | 16 | 31.2% / 1.50 | 68.8% / 1.27 | 37.5% / 1.46 | 56.2% / 1.35 | 31.2% / 1.50 | 68.8% / 1.27 | 43.8% / 1.42 |
-| `t3_alternating.s` | 16 | 31.2% / 1.52 | 68.8% / 1.28 | 37.5% / 1.48 | 37.5% / 1.48 | 31.2% / 1.68 | 68.8% / 1.28 | 43.8% / 1.44 |
-| `t4_calls.s` | 20 | 90.0% / 1.27 | 90.0% / 1.27 | 85.0% / 1.28 | 90.0% / 1.27 | 90.0% / 1.57 | 10.0% / 1.42 | 90.0% / 1.27 |
+static void update_1bit(BPState *s, uint32_t pc, uint32_t target, int taken) {
+    (void)target;
+    s->table[bp_index(pc)] = taken ? 1 : 0;
+}
+```
+
+Each entry remembers the last outcome of the branch that used it,
+starting at 0 (not taken, `reset_1bit()`). A loop branch is wrong twice
+per execution of the loop: on its exit (it remembers "taken"), and on
+the first iteration of the next execution (it now remembers "not
+taken").
+
+### `2bit`: a saturating counter
+
+```c
+/* One step towards the outcome, stopping at the ends (0 and CTR_MAX). */
+static void update_2bit(BPState *s, uint32_t pc, uint32_t target, int taken) {
+    (void)target;
+    uint8_t *ctr = &s->table[bp_index(pc)];
+    if (taken) {
+        if (*ctr < CTR_MAX) (*ctr)++;
+    } else {
+        if (*ctr > 0) (*ctr)--;
+    }
+}
+```
+
+`predict_2bit()` returns `table[i] >= CTR_WEAK_TAKEN` (2), and
+`reset_2bit()` fills the table with `CTR_WEAK_NOT_TAKEN` (1).
+
+| Counter | Meaning | Predicts | After taken | After not taken |
+|---|---|---|---|---|
+| 0 | strongly not taken | not taken | 1 | 0 |
+| 1 (start) | weakly not taken | not taken | 2 | 0 |
+| 2 | weakly taken | taken | 3 | 1 |
+| 3 | strongly taken | taken | 3 | 2 |
+
+It takes two wrong outcomes in a row to change the prediction from a
+"strong" state. A loop's exit moves a counter from 3 to 2, which still
+predicts taken, so the next execution of the loop starts right: one
+mispredict per execution instead of two, once warmed up. The price: a
+fresh entry starts at 1, so a branch that is always taken is still
+mispredicted once (1 becomes 2) before the counter predicts taken.
+
+## 6. Update in EX, prediction in IF, in the same cycle
+
+`pipeline_step()` runs EX before IF, so when a branch is resolved in EX
+in some cycle, a branch fetched by IF in that same cycle is predicted
+from the table AFTER the update. In hardware terms the table is written
+in the first half of the cycle and read in the second, like the register
+file.
+
+For these four predictors the order can change a count only in a
+contrived case. A correctly predicted branch never moves its entry across
+the taken/not-taken line: a 1-bit entry already holds that outcome, and a
+2-bit counter only moves away from the line (2 to 3, or 1 to 0). A
+wrongly predicted branch redirects, and the redirect discards whatever IF
+fetches in that cycle, prediction and all. The order would matter for a
+predictor whose answer can change after a correct prediction, for example
+one that keeps a history of recent outcomes.
+
+The contrived case: the `taken` passed to `update()` is
+`next_pc != pc + 4`. For a branch whose target is pc + 4 itself, taken
+and not taken lead to the same place, so the pipeline never redirects for
+it, and the predictor is told "not taken" whatever the condition was. If
+its entry said "taken", that update crosses the line without a redirect,
+which can affect another branch sharing the entry (and, in the same
+cycle, one fetched right then). No test program has such a branch.
+
+## 7. The counters
+
+| Counter | Counted | Notes |
+|---|---|---|
+| `branches` | in EX, every conditional branch | wrong-path branches never reach EX and are not counted |
+| `mispredicts` | in EX, a branch with `next_pc != pred_next` | |
+| `accuracy` | `100 x (branches - mispredicts) / branches` | 100.0% if there are no branches; not graded |
+| `jal` | in EX, every `jal` | never a redirect |
+| `jalr` | in EX, every `jalr` | a redirect unless its target is pc + 4 |
+| `redirects` | in EX, every `next_pc != pred_next` | `mispredicts + (jalr with target != pc + 4)` |
+| `squashed` | `stage_id()` and `stage_if()`, on a redirect | always `2 x redirects` (note 02) |
+
+So `mispredicts <= redirects <= mispredicts + jalr`. On the evaluator's
+sample (`tests/evaluator/sample.s`): 5 branches, 2 mispredicts, 1 `jal`,
+1 `jalr` (the return from `square`), 3 redirects = 2 + 1, squashed 6.
+
+## 8. Worked examples
+
+With the default `forward` unit none of these programs stalls (`stalls`
+is 0 in every run below), so `cycles = retired + 4 + 2 x redirects`,
+and every redirect is a mispredicted branch or a `jalr`.
+`python3 tests/run_tests.py tests/programs/timing/` checks every counter
+against the values derived by hand in the programs' comments.
+
+### 8.1 `loop_predictors.s`: one loop, four predictors
+
+```asm
+main:
+    addi t0, x0, 3
+    nop
+    nop
+loop:
+    addi t0, t0, -1
+    nop
+    nop
+    bne  t0, x0, loop
+    addi a7, x0, 10
+    nop
+    nop
+    ecall
+```
+
+The `bne` runs three times: taken, taken, not taken.
+
+```
+$ for p in not-taken btfn 1bit 2bit; do echo "== $p"; ./rvsim tests/programs/timing/loop_predictors.s --batch --predictor $p | grep -E '^(status|mispredicts|redirects)'; done
+== not-taken
+status = ECALL_EXIT   cycles = 27
+mispredicts     = 2
+redirects       = 2
+== btfn
+status = ECALL_EXIT   cycles = 25
+mispredicts     = 1
+redirects       = 1
+== 1bit
+status = ECALL_EXIT   cycles = 27
+mispredicts     = 2
+redirects       = 2
+== 2bit
+status = ECALL_EXIT   cycles = 27
+mispredicts     = 2
+redirects       = 2
+```
+
+| Predictor | 1st (T) | 2nd (T) | 3rd (N) | Mispredicts | Cycles |
+|---|---|---|---|---|---|
+| `not-taken` | N wrong | N wrong | N right | 2 | 19 + 4 + 4 = 27 |
+| `btfn` (backward) | T right | T right | T wrong | 1 | 19 + 4 + 2 = 25 |
+| `1bit` (entry 0, 1, 1) | N wrong | T right | T wrong | 2 | 27 |
+| `2bit` (counter 1, 2, 3) | N wrong | T right | T wrong | 2 | 27 |
+
+With `2bit`: the counter starts at 1 (predict not taken: wrong, becomes
+2), then 2 (taken: right, becomes 3), then 3 (taken: wrong on the exit,
+becomes 2). A loop of three iterations is too short for the counter to
+pay off. The diagram (the same for `1bit`):
+
+```
+                                         1 1 1 1 1 1 1 1 1 1 2 2 2 2 2 2 2 2
+cycle                  1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7
+  000 addi t0, x0, 3   F D X M W
+  004 nop                F D X M W
+  008 nop                  F D X M W
+  00c addi t0, t0, -1        F D X M W
+  010 nop                      F D X M W
+  014 nop                        F D X M W
+  018 bne t0, x0, loop             F D X M W
+x 01c addi a7, x0, 10                F D
+x 020 nop                              F
+  00c addi t0, t0, -1                    F D X M W
+  010 nop                                  F D X M W
+  014 nop                                    F D X M W
+  018 bne t0, x0, loop                         F D X M W
+  00c addi t0, t0, -1                            F D X M W
+  010 nop                                          F D X M W
+  014 nop                                            F D X M W
+  018 bne t0, x0, loop                                 F D X M W
+x 00c addi t0, t0, -1                                    F D
+x 010 nop                                                  F
+  01c addi a7, x0, 10                                        F D X M W
+  020 nop                                                      F D X M W
+  024 nop                                                        F D X M W
+  028 ecall                                                        F D X M W
+- 02c (past the code)                                                F D
+- 030 (past the code)                                                  F
+```
+
+The first `bne` falls through wrongly (the exit code at 0x1c is
+squashed); the second is predicted taken, so IF fetches 0xc right behind
+it with no bubble (a correctly predicted taken branch is free); the
+third is predicted taken but falls through, and the loop body fetched
+behind it is squashed. With `btfn` only that last one happens.
+
+### 8.2 `predictor_aliasing.s`: two branches, one entry
+
+Branch A, `bne t0, x0, far` at 0x00c, is taken (t0 = 1); branch B,
+`beq t0, x0, skip` at 0x10c, is not taken. They are 256 bytes apart (60
+`nop` words are planted between them with `.word`), so both use entry
+(0x00c >> 2) & 63 = (0x10c >> 2) & 63 = 3.
+
+| Predictor | A (taken) | B (not taken) | Mispredicts | Cycles |
+|---|---|---|---|---|
+| `not-taken` | wrong | right | 1 | 13 + 4 + 2 = 19 |
+| `btfn` (both forward) | wrong | right | 1 | 19 |
+| `1bit` | wrong (0), entry becomes 1 | wrong (1 says taken) | 2 | 21 |
+| `2bit` | wrong (1), counter becomes 2 | wrong (2 says taken) | 2 | 21 |
+
+```
+$ for p in not-taken btfn 1bit 2bit; do echo "== $p"; ./rvsim tests/programs/timing/predictor_aliasing.s --batch --predictor $p | grep -E '^(status|mispredicts)'; done
+== not-taken
+status = ECALL_EXIT   cycles = 19
+mispredicts     = 1
+== btfn
+status = ECALL_EXIT   cycles = 19
+mispredicts     = 1
+== 1bit
+status = ECALL_EXIT   cycles = 21
+mispredicts     = 2
+== 2bit
+status = ECALL_EXIT   cycles = 21
+mispredicts     = 2
+```
+
+With its own entry, B would start at "not taken" in both dynamic
+predictors and be predicted right; A's outcome, left in the shared
+entry, makes it wrong. With `2bit`:
+
+```
+                                         1 1 1 1 1 1 1 1 1 1 2 2
+cycle                  1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
+  000 addi t0, x0, 1   F D X M W
+  004 nop                F D X M W
+  008 nop                  F D X M W
+  00c bne t0, x0, far        F D X M W
+x 010 nop (.word)              F D
+x 014 nop (.word)                F
+  100 nop                          F D X M W
+  104 nop                            F D X M W
+  108 nop                              F D X M W
+  10c beq t0, x0, skip                   F D X M W
+x 114 addi a7, x0, 10                      F D
+x 118 nop                                    F
+  110 addi t1, x0, 7                           F D X M W
+  114 addi a7, x0, 10                            F D X M W
+  118 nop                                          F D X M W
+  11c nop                                            F D X M W
+  120 ecall                                            F D X M W
+- 124 (past the code)                                    F D
+- 128 (past the code)                                      F
+```
+
+B is fetched in cycle 10 and predicted from entry 3, which A updated in
+EX in cycle 6: taken, so IF jumps to `skip` (0x114) and the `addi t1` at
+0x110 is skipped until B, in EX in cycle 12, redirects back to it.
+
+### 8.3 The course's `b1_patterns.s` under the four predictors
+
+`tests/reference/lab4_branch/b1_patterns.s` is a catalogue of branch
+patterns: twelve counted loops of 2 to 24 iterations, always-taken,
+never-taken, alternating and period-4 forward branches, a 30-iteration
+loop, two nested loops, eight forward branches executed once each and
+eight more short loops. It prints `703233` under every predictor and
+the final registers are the same; only the timing changes.
+
+```
+$ for p in not-taken btfn 1bit 2bit; do echo "== $p"; ./rvsim tests/reference/lab4_branch/b1_patterns.s --batch --predictor $p | grep -E '^(status|CPI|forwards|mispredicts|accuracy)'; done
+== not-taken
+status = ECALL_EXIT   cycles = 1856
+CPI             = 1.395
+forwards        = 375
+mispredicts     = 261
+accuracy        = 20.4%
+== btfn
+status = ECALL_EXIT   cycles = 1432
+CPI             = 1.077
+forwards        = 401
+mispredicts     = 49
+accuracy        = 85.1%
+== 1bit
+status = ECALL_EXIT   cycles = 1506
+CPI             = 1.132
+forwards        = 399
+mispredicts     = 86
+accuracy        = 73.8%
+== 2bit
+status = ECALL_EXIT   cycles = 1476
+CPI             = 1.110
+forwards        = 400
+mispredicts     = 71
+accuracy        = 78.4%
+```
+
+| Predictor | Cycles | Mispredicts | Accuracy | CPI | Squashed |
+|---|---|---|---|---|---|
+| `not-taken` | 1856 | 261 | 20.4% | 1.395 | 522 |
+| `btfn` | 1432 | 49 | 85.1% | 1.077 | 98 |
+| `1bit` | 1506 | 86 | 73.8% | 1.132 | 172 |
+| `2bit` | 1476 | 71 | 78.4% | 1.110 | 142 |
+
+In every run: 1330 retired, 328 branches, 4 `jal`, 0 `jalr`, 0 stalls,
+and redirects = mispredicts. So `cycles = 1330 + 4 + 2 x mispredicts`
+(for `btfn`: 1334 + 98 = 1432), and `--single-cycle` takes 1330 cycles.
+These figures are exactly the course's (the comment at the top of the
+program, and its `expected/` outputs; `tests/check_reference.py` checks
+them).
+
+**Where the mispredicts come from.** Counted per branch from the
+`--trace` output: a branch was mispredicted when, in the cycle after it
+was in EX, both ID and EX are empty. For one branch, `alt`'s `beq` at
+0x180:
+
+```
+$ for p in not-taken btfn 1bit 2bit; do echo "$p: $(./rvsim tests/reference/lab4_branch/b1_patterns.s --batch --trace --predictor $p | grep -A1 'EX 0x00000180' | grep -c 'ID ---------- | EX ----------')"; done
+not-taken: 4
+btfn: 4
+1bit: 8
+2bit: 4
+```
+
+Done for every branch and grouped:
+
+| Branches | Executions | `not-taken` | `btfn` | `1bit` | `2bit` |
+|---|---|---|---|---|---|
+| 12 counted loops, 2 to 24 iterations (`lp0`-`lp11`) | 117 | 105 | 12 | 24 | 24 |
+| the back-edges of the five single-loop blocks (`fwd_t`, `fwd_n`, `alt`, `per4`, `long_lp`) | 70 | 65 | 5 | 10 | 8 |
+| forward, always taken (`fwd_t`'s `beq`) | 6 | 6 | 6 | 1 | 0 |
+| forward, never taken (`fwd_n`'s `beq`) | 6 | 0 | 0 | 0 | 0 |
+| forward, alternating T N T N (`alt`'s `beq`) | 8 | 4 | 4 | 8 | 4 |
+| forward, period 4: N N N T (`per4`'s `beq`) | 20 | 5 | 5 | 9 | 5 |
+| eight forward branches, never taken, once each (`cold0`-`cold7`) | 8 | 0 | 0 | 0 | 1 |
+| two nested loops, inner and outer branches | 49 | 40 | 9 | 18 | 13 |
+| eight short loops, 9 down to 2 iterations (`desc0`-`desc7`) | 44 | 36 | 8 | 16 | 16 |
+| total | 328 | 261 | 49 | 86 | 71 |
 
 What it shows:
 
-* **On lab sheet 4's four programs `btfn` is the best**: one comparison, no
-  table, no training. The dynamic predictors pay a warm-up miss per branch,
-  and these programs are too short to earn it back.
-* **Alternating branches defeat 1-bit and 2-bit predictors.**
-  `correlated.s` tests `i & 1` every iteration: T, N, T, N. A 1-bit
-  predictor is wrong every time; a 2-bit counter that starts at 1 oscillates
-  between 1 and 2 and is also always wrong. gshare sees the history and gets
-  94%. (`t3_alternating.s` is too short for gshare to learn.)
-* **Loops favour anything that predicts "taken"** for backward branches
-  (`static-t`, `btfn`, `2bit`). 1-bit pays twice per loop run, which hurts in
-  `nested_loops.s` and `t2_nested_loops.s`, where the inner loops run only
-  3-5 times.
-* **gshare needs history to warm up.** On short programs (`early_exit.s`,
-  `gcd.s`, the sorts) its counters are spread over many history values and
-  it does worse than a plain 2-bit counter. On long ones with patterns
-  (`correlated.s`, `nested_loops.s`, `fibonacci.s`) it wins clearly. With
-  only 64 entries, 6 bits of history is all it gets.
-* **Accuracy matters less than it looks for CPI** when branches are rare or
-  other stalls dominate: with `--latency hp`, `gcd.s` is mostly `remu`, a
-  25-cycle divide, and its CPI only moves between 2.24 and 2.73 across
-  the predictors.
-* **A BTB matters as much as the direction.** `static-nt` and `not-taken`
-  guess the same direction, but on `sample1_sum_loop.s` CPI is 1.49 against
-  1.11: without a BTB every `j loop` costs 2 cycles.
-* `2bit` is the textbook baseline: close to the best on loops, and never far
-  behind on anything.
-
-The course's sample tests run the same four predictors
-(`tests/reference/lab4_branch/`), and every figure in the reference
-implementation's goldens comes out exactly here: `b2_adversarial.s` with
-`2bit` is 4985 cycles, 4185 forwards, 121 mispredicts (66.8%). Lab sheet
-4's own figures all match too, except the `forwards = 12` it shows for
-`t1_counted_loop.s` (23 here); since every `forwards` in the goldens
-matches, the goldens decide.
-
-## Why `jalr` always mispredicts here
-
-A `jalr` target comes from a register that is read in ID and possibly
-forwarded in EX, so IF cannot know it. It is predicted as pc + 4, which is
-never right for `ret`. In `fibonacci.s` with the default `2bit` all 2150
-`ret`s redirect (`jalr = 2150`, `redirects = 3224` = 1074 mispredicts +
-2150) while the 2150 `call`s (`jal`, target known at fetch) cost nothing.
-With `static-nt` the `call`s redirect too. In lab sheet 4's `t4_calls.s`
-the 18 returns cost 36 cycles whichever predictor runs, which is why all
-four score about the same there. Real processors keep a return address
-stack for this; see the changes below.
-
-## Demo
-
-```bash
-./rvsim tests/t1_counted_loop.s --batch --predictor not-taken | grep -E '^status|^mispred'  # 59 cycles, 9
-./rvsim tests/t1_counted_loop.s --batch --predictor btfn | grep -E '^status|^mispred'       # 43 cycles, 1
-./rvsim tests/t1_counted_loop.s --batch --trace | grep -E '^.cycle +[78]\]'  # a mispredict: 2 bubbles
-./rvsim tests/t2_nested_loops.s --batch --predictor 1bit | grep -E '^status|^mispred'      # 76, 10
-./rvsim tests/t2_nested_loops.s --batch --predictor 2bit | grep -E '^status|^mispred'      # 70, 7
-./rvsim tests/t4_calls.s --batch | grep -E '^jal|^redirects'  # 33 jal free, 18 jalr cost 36 cycles
-./rvsim tests/t4_calls.s --batch --predictor static-nt | grep status  # 344: every jal costs 2 too
-./rvsim tests/programs/branches/correlated.s --batch --predictor gshare | grep accuracy  # 94.4%
-./rvsim docs/examples/hazards.s --batch --diagram   # squashed rows after the loop branch
-```
-
-## Likely viva questions
-
-* **What does a misprediction cost and why?** 2 cycles. The branch resolves
-  in EX; by then IF and ID hold two instructions from the wrong path, which
-  are squashed, and IF starts again at the right address in the next cycle.
-  (Lab sheets 2 and 3 redirect IF in the same cycle EX resolves, so only
-  the ID instruction is lost: 1 cycle, `--pipeline`.)
-* **What does `redirects` count?** Every time EX sends IF elsewhere:
-  conditional-branch mispredicts plus every `jalr` (plus every `jal` with
-  `static-nt`). cycles = retired + 4 + 2 x redirects + stalls.
-* **Why is `jal` free but `jalr` not?** IF pre-decodes the word: a `jal`'s
-  target is pc + immediate, right there in the bits. A `jalr`'s target is a
-  register, which IF cannot read.
-* **Why does `static-nt` lose on jumps too?** It stands for no prediction
-  hardware: without a BTB, IF does not know a `jal`'s target and fetches
-  pc + 4 like for anything else. On `t4_calls.s` that is 344 cycles against
-  278 for `not-taken`, which guesses the same directions.
-* **Why does `btfn` beat the dynamic predictors on the lab's programs?** It
-  knows from the address arithmetic what they must learn: a backward
-  branch is a loop. Each dynamic predictor spends a warm-up miss per branch.
-* **Which branches alias, and why does it matter?** pc[7:2] indexes 64
-  entries, so branches 256 bytes apart share one, with no tag: one loop's
-  exit can make another mispredict. No lab program is long enough to show
-  it.
-* **Why does a 2-bit counter beat a 1-bit one on loops?** One unusual outcome
-  (the loop exit) moves a 2-bit counter from 3 to 2, which still predicts
-  taken, so the next loop run starts right. A 1-bit predictor flips at once
-  and misses again.
-* **What does gshare XOR, and why XOR?** The branch's pc bits and the global
-  history register. XOR spreads (branch, history) pairs over the table with
-  one cheap gate, so the same branch can have different counters on
-  different paths.
-* **Why is the history updated at resolve and not at fetch?** Simplicity: no
-  repair is needed after a misprediction. The cost is that a few branches
-  fetched in between see slightly old history. Because of that, the index
-  is saved with the branch so the update trains the counter that was read.
-* **Where is the branch target buffer?** There is none as a table: IF decodes
-  the fetched word and computes pc + immediate. That is an ideal BTB: it
-  always hits for branches and `jal`, and never for `jalr`. `static-nt`
-  models having none.
-* **Why can't `jalr` be predicted?** Its target is a register value, unknown
-  until ID/EX. A return address stack or a BTB that remembers the last target
-  would fix most cases.
-* **Does the predictor change the program's results?** No. Only timing. A
-  wrong guess is squashed before it writes anything. The tests run every
-  program under all seven predictors and require identical final states.
-
-## Likely code changes
-
-| Change | Where |
-|--------|-------|
-| add a predictor (say, a tournament of 2bit and gshare) | a new `branch_predictor_tournament.c` with a constructor, a row in `predictors[]` in `branch_predictor.c`, the name in `BRANCH_PREDICTOR_NAMES`, the file in the Makefile |
-| change the table size | `BP_INDEX_BITS` in `branch_predictor_interface.h` (also the gshare history length) |
-| mispredict penalty of 1 (redirect IF in the same cycle) | `--mispredict-penalty 1`, or `cfg->late_redirect` in `pipeline_default_config()`; the code is in `stage_if()` |
-| start 2-bit counters at weakly taken | the `= 1` initialisation in `bp_two_bit_create()` / `bp_gshare_create()` |
-| predict `ret` with a return address stack | in `predict_next()`: push pc + 4 on `jal`/`jalr` with `rd = ra`, pop on `jalr x0, 0(ra)`; check it in `resolve_control()` as now |
-| resolve branches in ID (1-cycle penalty) | call `resolve_control()` from `stage_id` after reading operands, and make the hazard check stall a branch whose operands are still being computed |
-| default predictor or hazard unit | `cfg->predictor`, `cfg->hazard` in `pipeline_default_config()` (`pipeline/pipeline_state.c`); what `--lab N` changes is `apply_lab()` in `main.c` |
-| report per-branch accuracy | count hits and misses per pc in `resolve_control()` and print them in `pipeline_print_details()` (with `--stats`; the graded block, `pipeline_format_stats()`, must stay the reference's) |
+* **`btfn` wins on this program** because most branches are loop
+  back-edges of short loops. `btfn` predicts a back-edge right from its
+  first execution and pays only the exit. The dynamic predictors start
+  at "not taken", so a new loop usually costs them a warm-up mispredict
+  as well as the exit: 2 per loop instead of 1 (24 for the 12 counted
+  loops).
+* **`2bit` beats `1bit`** where a pattern has isolated exceptions: the
+  alternating branch (4 against 8), the period-4 branch (5 against 9) and
+  the nested loops (13 against 18), whose inner branch is re-entered
+  after each exit. One odd outcome moves a 2-bit counter only one step.
+* **Aliasing shows up in `2bit`**, in both directions. `fwd_t`'s `beq`
+  at 0x138 shares entry 14 with `lp1`'s `blt` at 0x038, which leaves the
+  counter at 2, so the always-taken `beq` is predicted taken from the
+  start (0 mispredicts, where `1bit` has 1). `cold3`'s `bne` at 0x280
+  shares entry 32 with `alt`'s `beq` at 0x180, which leaves the counter
+  at 2 (weakly taken), so this never-taken branch is mispredicted once.
+* **`forwards` changes with the predictor** (375, 401, 399, 400) though
+  the program is the same. In the `alt` and `per4` blocks, the `andi t4,
+  t2, ...` at the top of the loop reads `t2`, which the `addi t2, t2, 1`
+  two instructions earlier (before the back-edge `blt`) wrote. When the
+  back-edge is predicted right, the `addi` is in WB when the `andi` is in
+  EX: one forward from MEM/WB. When it is mispredicted, the redirect's
+  two bubbles put the `addi` out of the pipeline and the `andi` reads the
+  register file. From the trace: `btfn` predicts all 7 + 19 taken
+  back-edges of those two loops right, `not-taken` none, and
+  401 - 375 = 26 = 7 + 19.

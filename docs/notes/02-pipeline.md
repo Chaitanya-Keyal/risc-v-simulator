@@ -1,606 +1,681 @@
-# Pipeline - five stages, latches and the clock
+# 02. The 5-stage pipeline
 
-## In short
+The pipeline runs the same instructions as the single-cycle machine, split
+over five stages (IF, ID, EX, MEM, WB) joined by four latches. One call of
+`pipeline_step()` is one clock cycle: it first takes a snapshot of the
+latches and asks the hazard unit what to do this cycle, then runs the
+stages backwards, WB first, each reading its input latch and overwriting
+the next one. EX does not re-implement any instruction: it runs the
+instruction's own single-cycle handler on a scratch `CPUState` that holds
+only the instruction's operands. Loads and stores are the exception (EX
+only computes the address; MEM does the access). Faults travel down the
+latches and are raised in WB, so the state stays precise and wrong-path
+instructions never fault. The course gave the latches, the frame of
+`pipeline_step()` and the statistics; the five stage bodies,
+`forward_mux()`, `run_handler()` and `predict_next()` are ours.
 
-`pipeline/` is the classic in-order 5-stage pipeline: IF, ID, EX, MEM, WB,
-with an IF/ID, ID/EX, EX/MEM and MEM/WB latch between them. Each latch is a
-`PipeSlot`: one instruction plus everything later stages need. One call to
-`pipeline_cycle()` is one clock cycle. The stages run back to front (WB, MEM,
-EX, ID, IF); each reads the latch in front of it as it was at the start of
-the cycle (`cur`) and writes the latch behind it (`next`), and at the end
-`cur = next`, like hardware registers loading on one clock edge. EX holds
-four functional units (int, FP add, multiply, divide). By default each takes
-1 cycle, as in lab sheet 5's pipeline; `--latency hp` gives Hennessy &
-Patterson's multi-cycle units (FP add 4, multiply 7, divide 25 cycles, not
-pipelined), and then an instruction can sit in EX for several cycles while
-younger ones pass it. Faults are raised only in WB, so wrong-path
-instructions never fault and the final state always equals the single-cycle
-model's (except with hazard unit `none`, lab 2's pipeline, which reads
-stale registers on purpose, as the reference implementation does).
+## Where the code is
 
-The pipeline is the default model, and by default it is the finished one
-of labs 4 and 5, which the course's evaluator runs: hazard unit `forward`,
-predictor `2bit`, a mispredict costs 2 cycles, lab sheet 5's 1-cycle units.
-Every option is independent (`--hazard stall` alone is `stall` + `2bit`).
-`--lab N` (1-5) is only there to reproduce the course's per-lab sample
-tests, as the reference implementation was a different program in each lab
-(`apply_lab()` in `main.c`):
+| File | What | Written by |
+|---|---|---|
+| `pipeline/pipeline.h` | the latches, `PipelineState`, `PipelineStats` | course |
+| `pipeline/pipeline.c` | `pipeline_step()`, `peek_id_slot()`, fault helpers, `pipeline_format_stats()` | course |
+| `pipeline/pipeline.c` | `stage_wb()`, `stage_mem()`, `stage_ex()`, `run_handler()`, `forward_mux()`, `stage_id()`, `stage_if()`, `predict_next()` | ours |
+| `pipeline/control.c` | `control_from_instr()`: what an instruction reads, writes, accesses (note 03) | ours |
+| `pipeline/hazard_*.c` | the hazard units (note 03) | ours (`hazard_none.c` given) |
+| `pipeline/bp_*.c` | the branch predictors (note 04) | ours (`not-taken` given) |
 
-* `--lab 2`: hazard unit `none` (no stalls, no forwarding, so stale reads
-  are possible) with `static-nt`, and lab 2's statistics block.
-* `--lab 3`: no prediction (`static-nt`: no BTB, so `jal` also costs 2
-  cycles), the hazard unit as given (default `forward`), lab 3's block.
-* `--lab 1` is the single-cycle model, `--lab 4` and `--lab 5` the defaults.
+## 1. The stages
 
-`--single-cycle` is the reference. `./rvsim prog.s --pipeline` runs the
-pipeline of simulator lab sheet 2 (hazard unit `stall` with the sheet's
-3-latch stalling, no prediction, branches and jumps resolved in EX with a
-1-cycle flush, `ecall` reading its registers at WB); `--pipeline-forward`
-adds lab sheet 3's forwarding unit and load-use detection; both reproduce
-their sheet's reference figures exactly. `--hazard none|stall|forward`,
-`--predictor NAME` and `--mispredict-penalty 1|2` pick each part (given
-explicitly they also override what `--lab N` or `--pipeline*` sets). labs.md
-maps the sheets' tasks to this code.
+| Stage | Function | Work |
+|---|---|---|
+| IF | `stage_if()` | fetch the word at `fetch_pc`; pre-decode it to choose the next `fetch_pc` (`predict_next()`, note 04) |
+| ID | `stage_id()` | decode, derive the control signals (`control_from_instr()`), read the source registers |
+| EX | `stage_ex()` | take each operand from the register value or a forwarding latch; compute (through the handler), or compute a load/store address; resolve branches and jumps |
+| MEM | `stage_mem()` | do the load or store |
+| WB | `stage_wb()` | write the destination register; retire; raise a carried fault; end the run on the exit |
 
-## Stages
+## 2. The latches
 
-| Stage | Function in `pipeline_stages.c` | Does |
-|-------|---------------------------------|------|
-| IF | `stage_if` | reads the word at `fetch_pc`, decodes it, asks the predictor (`predict_next`), sets `fetch_pc` to the guess |
-| ID | `stage_id` | resolves the rounding mode, asks the hazard unit (`p->hazard->check`); if clear, reads the operands (`exec_read_operands`; for `ecall`, `a7` and `a0`) into ID/EX; if not, holds the instruction (IF stalls too) |
-| EX | `stage_ex` | applies forwarding (`forward`, also to an `ecall`'s `a7`/`a0`), runs `compute` and ORs its FP flags into `fcsr`, or does a CSR access (`exec_execute`), resolves branches (`resolve_control`), then holds the instruction for its unit's latency |
-| MEM | `stage_mem` | does the load/store (`exec_memory_access`); a bad address becomes a fault in the slot |
-| WB | `stage_wb` | commits: writes the register (`exec_commit`), runs `ecall` (with the `a7`/`a0` it read, `exec_commit_ecall`) or `ebreak`, or raises the slot's fault |
+Each latch has `valid` (0 = bubble), the instruction's `pc` and raw word,
+and a `PipeFault` (`status` is `CPU_RUNNING` when there is no fault). In
+addition:
 
-## The latch: `PipeSlot`
+| Latch | Also carries |
+|---|---|
+| `IF_ID_Latch` | `pred_next`: the address IF fetched next (its prediction) |
+| `ID_EX_Latch` | `handler`, the decoded `instr`, the control signals `ctrl`, `src1_val`/`src2_val`/`src3_val` read in ID, `pred_next` |
+| `EX_MEM_Latch` | `handler` (for the mnemonic in a MEM fault message), `ctrl`, `alu_result` (the result, or a load/store address), `store_val`, `exit_requested` |
+| `MEM_WB_Latch` | `ctrl`, `wb_val` (the ALU result or the loaded value), `exit_requested` |
 
-Defined in `pipeline_state.h`:
+`ctrl` (a `Control`, `pipeline/control.h`) is all the later stages need to
+know about the instruction: the unified numbers of its sources and
+destination, its memory operation and width, and whether it is a branch,
+a jump or an `ecall` (note 03). `PipelineState` holds the four latches,
+`fetch_pc`, `fetch_stopped`, the configuration (hazard unit, predictor),
+the predictor's table `bp` and the statistics. `pipeline_reset()` zeroes
+all of it, so every latch starts as a bubble, then sets `fetch_pc` to the
+entry point and resets the predictor's table.
 
-| Field | Meaning |
-|-------|---------|
-| `valid` | false means a bubble |
-| `seq` | fetch number: program order, used to tell older from younger |
-| `pc`, `raw`, `d`, `h` | the instruction, its decoded fields and its registry entry (`h` is NULL if fetch or decode failed) |
-| `predicted_next` | where IF went after it; EX compares this with the real next pc |
-| `prediction` | what the branch predictor returned, handed back on update |
-| `fault` | a pending fault (fetch, illegal, bad rounding mode, illegal CSR access, memory), raised in WB |
-| `x` | the `ExecCtx`: operand values from ID, results from EX and MEM |
-| `latency`, `ex_done` | how many cycles it needs in EX, and the cycle in which it finishes |
-| `executed`, `fcsr_before` | it has run its EX work, and the `fcsr` it found there (for a fault in an older instruction to restore) |
-
-`Pipeline` (same file) holds `cur` and `next` (the four latches),
-`fu[]` (instructions still inside a functional unit), `fetch_pc`, the hazard
-unit, the predictor, the unit latencies and the statistics.
-
-## The cycle, and why the stages run backwards
+## 3. One clock cycle: `pipeline_step()`
 
 ```c
-stage_wb(p, cpu, mem);   /* may end the program */
-stage_mem(p, mem);
-stage_ex(p, cpu);        /* reads and writes fcsr */
-stage_id(p, cpu);
-stage_if(p, mem);
-p->cur = p->next;        /* the clock edge */
+CPUStatus pipeline_step(PipelineState *p, CPUState *cpu, Memory *mem) {
+    if (cpu->status != CPU_RUNNING) return cpu->status;
+    cpu->cycle_count++;
+
+    /* Start-of-cycle snapshot + hazard unit decision for this cycle. */
+    const PipelineState cur = *p;
+    HazardInput hin;
+    hin.id  = peek_id_slot(&cur.if_id);
+    hin.ex  = slot_of(cur.id_ex.valid,  &cur.id_ex.fault,  &cur.id_ex.ctrl);
+    hin.mem = slot_of(cur.ex_mem.valid, &cur.ex_mem.fault, &cur.ex_mem.ctrl);
+    hin.wb  = slot_of(cur.mem_wb.valid, &cur.mem_wb.fault, &cur.mem_wb.ctrl);
+    HazardDecision hz = {0, FWD_NONE, FWD_NONE, FWD_NONE};
+    p->cfg.hazard->decide(&hin, &hz);
+
+    if (stage_wb(p, cpu)) return cpu->status;
+
+    ExOutcome o = {0, 0, 0};
+    if (stage_mem(p, mem)) {
+        /* A load/store just faulted: the instruction behind it in EX is
+         * younger and must not execute. */
+        p->ex_mem.valid = 0;
+        o.stop = 1;
+    } else {
+        stage_ex(p, cpu, mem, &cur, &hz, &o);
+    }
+
+    /* A redirect or stop squashes ID anyway, so a stall only matters
+     * when neither happened. */
+    int stall = hz.stall && !o.redirect && !o.stop && hin.id.valid;
+    if (stall) p->stats.stalls++;
+
+    stage_id(p, cpu, o.redirect || o.stop, o.redirect, stall);
+    stage_if(p, mem, &o, stall);
+
+    cpu->pc = p->fetch_pc;
+    return cpu->status;
+}
 ```
 
-Two reasons for this order:
+The cycle is counted first, so the last cycle (the one in which WB ends
+the run) is counted too. `ExOutcome` is what EX (or a MEM fault) tells
+the two front stages: `redirect` with a `target` (the instructions in ID
+and IF are on a wrong path), or `stop` (an exit or a fault is on its way
+to WB: squash ID, fetch nothing more).
 
-1. **The register file is written in the first half of a cycle and read in
-   the second.** WB runs first and writes the register file; ID runs later in
-   the same cycle and reads the new value. An instruction can therefore
-   leave ID in the cycle its producer is in WB: the `stall` unit only waits
-   while the producer is in EX or MEM (2 stall cycles right behind it, 1 at
-   distance 2), as in the reference. Lab sheet 2's 3-latch stalling
-   (`--pipeline`, `--pipeline-forward`) does not rely on this and waits
-   until the producer has left WB (3 cycles right behind it).
-2. **Later stages decide things earlier stages need.** EX finds a
-   mispredicted branch and sets `p->redirect`; ID (squash the instruction in
-   ID) and IF (squash what it fetches this cycle and fetch from the right
-   address next cycle, or with a 1-cycle penalty fetch from it at once) run
-   after it.
-   ID also needs to know where every older instruction will be next cycle,
-   which `next` already says once WB, MEM and EX have run.
+### Why the stages run backwards
 
-Because every stage writes `next` and reads `cur`, the order does not leak
-values between stages within a cycle: EX's forwarding reads `cur.ex_mem` and
-`cur.mem_wb`, the instructions in MEM and WB this cycle.
+In hardware all four latches load at the same clock edge: every stage
+reads the value its input latch had during the cycle, and the new values
+appear together. Software updates one latch at a time. Running WB, MEM,
+EX, ID, IF in that order means each stage reads its input latch before
+the stage behind it overwrites it: MEM reads EX/MEM before EX writes it,
+EX reads ID/EX before ID writes it, and so on. Run front to back, IF would
+overwrite IF/ID before ID had read it, and an instruction would move
+through all five stages in one cycle.
 
-## One program, cycle by cycle
+### Why the snapshot `cur`
 
-The examples in these notes use the default pipeline, the forwarding unit
-and the 2-bit predictor (plain `--batch`, the same as `--hazard forward
---predictor 2bit`); `--pipeline` runs lab sheet 2's pipeline, without
-forwarding or prediction. `--diagram` prints the textbook chart (one row
-per instruction in fetch order, one column per cycle) after the dump, for
-`docs/examples/pipeline_basics.s`:
+Running backwards is not enough for two readers that need a latch AFTER
+its writer has already run in this cycle:
 
-```
-$ ./rvsim docs/examples/pipeline_basics.s --batch --diagram
-------------------------- pipeline diagram ------------------------
-first 13 instructions in fetch order, cycles 1-15
-                                  1   2   3   4   5   6   7   8   9   10  11  12  13  14  15
-0004 lui s0, 0x0                  IF  ID  EX  MEM WB
-0008 addi s0, s0, 0                   IF  ID  EX  MEM WB
-000c addi t0, zero, 5                     IF  ID  EX  MEM WB
-0010 addi t1, zero, 7                         IF  ID  EX  MEM WB
-0014 add t2, t0, t1                               IF  ID  EX  MEM WB
-0018 sw t2, 0(s0)                                     IF  ID  EX  MEM WB
-001c lw t3, 0(s0)                                         IF  ID  EX  MEM WB
-0020 addi t4, t3, 1                                           IF  ID  ID  EX  MEM WB
-0024 addi a7, zero, 10                                                IF  ID  EX  MEM WB
-0028 ecall                                                                IF  ID  EX  MEM WB
-002c .word 0x00000000                                                         IF  ID  EX
-0030 .word 0x00000000                                                             IF  ID
-0034 .word 0x00000000                                                                 IF
-```
+* **Forwarding.** EX takes a forwarded operand from EX/MEM (the
+  instruction now in MEM) or MEM/WB (the instruction now in WB). By the
+  time `stage_ex()` runs, `stage_mem()` has already replaced MEM/WB with
+  the instruction moving from MEM to WB, and `stage_ex()` itself clears
+  EX/MEM (`memset`) before it computes its operands. `forward_mux()`
+  therefore reads `cur.ex_mem.alu_result` and `cur.mem_wb.wb_val`, the
+  values as they were at the start of the cycle.
+* **The hazard unit** must judge the stages as they are during this
+  cycle, so it is asked once, before any stage runs, about `cur`.
 
-10 instructions in 15 cycles: 4 to fill the pipeline, 10 commits, and 1 bubble
-for the load-use hazard (`addi t4` sits in ID twice, cycles 9 and 10):
-15 = 10 + 1 stall + 0 flushes + 4. (`la s0, x` is `lui` + `addi`, the
-absolute address, as the reference assembles it. The small constants are
-written `addi rd, zero, N`, one instruction each, as the course's programs
-do: `li` would always be `lui` + `addi`, as in the handout.) The `add` in
-cycle 7 gets `t1` from EX/MEM and `t0` from MEM/WB, and the `ecall` in
-cycle 12 gets `a7` from EX/MEM (it reads `a7` and `a0` like any source
-operand): 6 forwards in all. The last rows are the words after the program: zero
-words, decoded as illegal, that flow on behind the exit `ecall` (as in the
-lab sheet) and never commit, because the run ends when the `ecall` reaches
-WB (see "Precise faults" below). A stall shows as a repeated stage, a
-multi-cycle unit as a repeated `EX`, and a wrong-path instruction ends with
-`squashed`. The chart covers the first 32 instructions and 64 cycles
-(`DIAGRAM_ROWS`, `DIAGRAM_CYCLES` in `pipeline_state.h`).
+### Why the hazard decision comes first
 
-`--trace` prints the same run one cycle per line instead, before the dump.
-Cycles 7-10:
+The decision (stall? forward from where?) depends only on which
+instructions are in which stage, never on data values. Taking it once at
+the start, on the snapshot, is the software version of a combinational
+hazard unit that looks at the pipeline registers during the cycle. The
+pipeline applies it: `stage_ex()` uses `hz.fwd1`-`hz.fwd3`; the stall goes
+to `stage_id()` and `stage_if()`. Note 03 covers the units themselves.
 
-```
-$ ./rvsim docs/examples/pipeline_basics.s --batch --trace
-[cycle     7] IF 0x0000001c | ID 0x00000018 | EX 0x00000014 | MEM 0x00000010 | WB 0x0000000c
-[cycle     8] IF 0x00000020 | ID 0x0000001c | EX 0x00000018 | MEM 0x00000014 | WB 0x00000010
-[cycle     9] IF 0x00000024 | ID 0x00000020 | EX 0x0000001c | MEM 0x00000018 | WB 0x00000014
-[cycle    10] IF 0x00000024 | ID 0x00000020 | EX ---------- | MEM 0x0000001c | WB 0x00000018
+## 4. Stage by stage
+
+### WB: `stage_wb()`
+
+```c
+static int stage_wb(PipelineState *p, CPUState *cpu) {
+    const MEM_WB_Latch *w = &p->mem_wb;
+    if (!w->valid) return 0;
+
+    /* A fault carried this far is on the correct path: it is raised now,
+     * with pc left at the instruction that caused it. */
+    if (has_fault(&w->fault)) {
+        cpu->status = w->fault.status;
+        cpu->fault_addr = w->fault.addr;
+        snprintf(cpu->fault_msg, sizeof(cpu->fault_msg), "%s", w->fault.msg);
+        cpu->pc = w->pc;
+        return 1;
+    }
+
+    if (w->ctrl.dst != REG_NONE) unified_write(cpu, w->ctrl.dst, w->wb_val);
+    p->stats.retired++;
+
+    if (w->exit_requested) {
+        cpu->status = CPU_ECALL_EXIT;
+        cpu->pc = w->pc;
+        return 1;
+    }
+    return 0;
+}
 ```
 
-This line is the course's reference ui/'s (`print_stage_line()` in
-`ui/cli_display.c`), printed before each cycle: the pc each stage holds in
-the coming cycle (`----------` for a bubble), from
-`pipeline_stage_views()` in `pipeline_state.c` (IF is `fetch_pc`; a
-multi-cycle instruction shows in EX while it is in its unit). It has no
-notes: a stall shows as IF and ID keeping their pcs while EX gets a bubble
-(cycles 9 to 10: `lw` is in EX in cycle 9, so `addi` waits in ID). The
-debugger's `step` and `pipe` name it (`ID ... stall: load-use`, `IF ...
-stall`), as `--diagram` does with the repeated `ID`. Without forwarding
-(`--pipeline`) the same program takes 26 cycles (see
-03-hazards-forwarding.md).
+WB is the only stage that writes the register file (`unified_write()`
+picks the x or f file from the unified number, note 03). An instruction
+counts as retired here, after its write. A fault is raised instead of the
+write, so the faulting instruction is not counted as retired. Returning
+1 makes `pipeline_step()` return at once: nothing else happens in that
+last cycle.
 
-A longer chart with a branch loop, squashed wrong-path fetches and the FP
-units comes from `./rvsim docs/examples/hazards.s --batch --latency hp
---diagram`. Two slices of it, cycles 8-21 and 17-36:
+### MEM: `stage_mem()`
 
-```
-                                8   9   10  11  12  13  14  15  16  17  18  19  20  21
-0010 add t2, t1, t1             MEM WB
-0014 addi t3, t2, 1             EX  MEM WB
-0018 addi t4, zero, 3           ID  EX  MEM WB
-001c addi t4, t4, -1            IF  ID  EX  MEM WB
-0020 bne t4, zero, 0x1c             IF  ID  EX  MEM WB
-0024 fcvt.s.w ft0, t2                   IF  ID  squashed
-0028 fcvt.s.w ft1, t3                       IF  squashed
-001c addi t4, t4, -1                            IF  ID  EX  MEM WB
-0020 bne t4, zero, 0x1c                             IF  ID  EX  MEM WB
-001c addi t4, t4, -1                                    IF  ID  EX  MEM WB
-0020 bne t4, zero, 0x1c                                     IF  ID  EX  MEM WB
-001c addi t4, t4, -1                                            IF  ID  squashed
-0020 bne t4, zero, 0x1c                                             IF  squashed
-0024 fcvt.s.w ft0, t2                                                   IF  ID  EX  EX
-0028 fcvt.s.w ft1, t3                                                       IF  ID  EX
+```c
+    w->valid = x->valid;
+    if (!x->valid) return 0;
+    w->pc = x->pc;
+    w->raw = x->raw;
+    w->fault = x->fault;
+    w->ctrl = x->ctrl;
+    w->wb_val = x->alu_result;
+    w->exit_requested = x->exit_requested;
 
-                                17  18  19  20  21  22  23  24  25  26  27  28  29  30  31  32  33  34  35  36
-0024 fcvt.s.w ft0, t2               IF  ID  EX  EX  EX  EX  MEM WB
-0028 fcvt.s.w ft1, t3                   IF  ID  EX  EX  EX  EX  MEM WB
-002c fdiv.s ft2, ft0, ft1                   IF  ID  ID  ID  ID  EX  EX  EX  EX  EX  EX  EX  EX  EX  EX  EX  EX
-0030 fadd.s ft3, ft2, ft2                                   IF  ID  ID  ID  ID  ID  ID  ID  ID  ID  ID  ID  ID
+    /* An instruction that is carrying a fault does nothing. */
+    if (has_fault(&x->fault) || x->ctrl.mem_op == MEMOP_NONE) return 0;
+
+    uint32_t addr = x->alu_result;
+    MemStatus status;
+    if (x->ctrl.mem_op == MEMOP_LOAD) {
+        uint32_t loaded = 0;
+        status = mem_load(mem, addr, x->ctrl.mem_size, &loaded);
+        w->wb_val = extend_load(loaded, x->ctrl.mem_size, x->ctrl.mem_unsigned);
+    } else {
+        status = mem_store(mem, addr, x->ctrl.mem_size, x->store_val);
+    }
+    if (status != MEM_OK) {
+        fault_set(&w->fault, CPU_MEM_FAULT, addr, "%s out of bounds at address 0x%08x",
+                  x->handler->mnemonic, addr);
+        return 1;
+    }
+    return 0;
 ```
 
-The first `bne` is taken (back to the loop) but was predicted not taken
-(the 2-bit counter starts at weakly not taken), so in cycle 11, the cycle
-the `bne` is in EX, the `fcvt.s.w` in ID and the one IF fetches are both
-squashed, and IF fetches the loop's `addi` in cycle 12: two lost cycles.
-The last `bne` falls through but was predicted taken, so the `addi` and
-`bne` fetched behind it are squashed. Each `fcvt.s.w` spends 4 cycles in the
-FP adder (`EX EX EX EX`); the `fdiv.s` waits in ID for both, then occupies
-the divider for 25 cycles while the `fadd.s` waits in ID for its result.
-Without `--latency hp` the first slice is the same, but every FP
-instruction has one `EX`, each gets its operands forwarded like an `add`,
-and the program ends in cycle 27 instead of 56.
+Everything is copied forward and `wb_val` defaults to the ALU result.
+Loads and stores use only `ctrl`: the width (`mem_size` 1, 2 or 4, from
+funct3) and, for loads, sign or zero extension (`mem_unsigned`, set for
+`lbu` and `lhu`); `flw` and `fsw` are 4-byte accesses like `lw` and `sw`.
+An access outside memory sets a fault in MEM/WB, with the same message as
+the single-cycle handlers (`lw out of bounds at address 0x80000000`), and
+returns 1. The memory functions check the bounds before writing, so a
+faulting store changes nothing.
 
-## Multi-cycle EX: functional units
+### EX: `stage_ex()`
 
-Every instruction goes through one of four units (`unit` in its registry
-entry, latencies in `functional_units.c`):
+```c
+static void stage_ex(PipelineState *p, CPUState *cpu, Memory *mem, const PipelineState *cur,
+                     const HazardDecision *hz, ExOutcome *o) {
+    const ID_EX_Latch *d = &p->id_ex;
+    EX_MEM_Latch *x = &p->ex_mem;
 
-| Unit | Instructions | Latency (default / `--latency hp`) | Pipelined |
-|------|--------------|---------|-----------|
-| `int` | integer ALU, loads/stores (address), branches, CSR instructions, FP moves, sign injection, `fclass` | 1 / 1 | yes |
-| `fpadd` | `fadd`, `fsub`, `fmin`, `fmax`, `feq`/`flt`/`fle`, all `fcvt` | 1 / 4 | yes |
-| `mul` | `mul*`, `fmul`, the four fused multiply-adds | 1 / 7 | yes |
-| `div` | `div*`, `rem*`, `fdiv`, `fsqrt` | 1 / 25 | no |
+    memset(x, 0, sizeof(*x));
+    if (!d->valid) return;
+    x->valid = 1;
+    x->pc = d->pc;
+    x->raw = d->raw;
+    x->fault = d->fault;
+    x->handler = d->handler;
+    x->ctrl = d->ctrl;
 
-The default is lab sheet 5's pipeline, where every instruction, FP and M
-included, spends one cycle in EX. `--latency hp` is Hennessy & Patterson's
-(Appendix C) units, an extension beyond the sheet; `--latency U=N,...`
-(1-32) sets single units, and a second `--latency` changes only the units
-it names (`--latency hp --latency div=5`).
+    /* A fetch or decode fault travels on to WB. Whatever was fetched
+     * behind it is not part of the program. */
+    if (has_fault(&d->fault)) {
+        o->stop = 1;
+        return;
+    }
 
-In `stage_ex`, the instruction coming out of ID/EX computes its result at
-once, gets `ex_done = cycle + latency - 1` and is added to `fu[]`. Every cycle
-the instruction whose `ex_done` has arrived moves on to EX/MEM. The result is
-known early, but nobody can use it before it reaches EX/MEM, which is what
-makes the unit take `latency` cycles. ID guarantees that at most one
-instruction finishes per cycle and that an unpipelined unit is never given a
-second instruction (structural hazards, 03-hazards-forwarding.md).
+    const Control *c = &d->ctrl;
+    const uint32_t operand[3] = {
+        forward_mux(d->src1_val, hz->fwd1, cur, &p->stats),
+        forward_mux(d->src2_val, hz->fwd2, cur, &p->stats),
+        forward_mux(d->src3_val, hz->fwd3, cur, &p->stats),
+    };
 
-With all latencies 1 (the default) instructions leave EX in program order
-and the structural, WAW and precise checks below never fire. With
-`--latency`, instructions can finish out of program order: an `addi` issued
-after an `fdiv` reaches WB long before it. That is safe because:
+    /* Loads and stores only compute their address here. The access itself
+     * is the MEM stage's job. */
+    if (c->mem_op != MEMOP_NONE) {
+        x->alu_result = operand[0] + (uint32_t)d->instr.imm;
+        x->store_val = operand[1];
+        return;
+    }
 
-* RAW hazards make any reader wait for its producer;
-* WAW hazards stop a fast instruction from overtaking a slow one that writes
-  the same register;
-* an illegal or unfetchable word and an invalid rounding mode are caught
-  before EX, and ID never lets an instruction finish EX before an older
-  load or store that is still in a unit (`precise` stall, in
-  `hazard_check_common()`), as a load or store only finds a bad address in
-  MEM. With the default latencies, and with `hp`, that cannot happen
-  anyway, as loads and stores take the 1-cycle integer unit; it matters
-  with `--latency int=3` or more, where a 1-cycle `fadd` could otherwise
-  commit before an older faulting `lw` reached WB;
-* `fcsr` is changed in EX, which instructions enter in program order, so the
-  flags never depend on the order instructions finish in.
-
-## Fetch and branch prediction
-
-`predict_next()` decides where to fetch after each instruction:
-
-| Instruction | Next fetch |
-|-------------|------------|
-| `jal` | the target (pc + immediate is known from the bits), except with `static-nt`: pc + 4 |
-| conditional branch | target if the predictor says taken, else pc + 4 |
-| `jalr` | pc + 4 (the target is in a register, unknown at fetch) |
-| anything else | pc + 4 |
-
-`static-nt` stands for no prediction hardware at all, the pipeline of labs
-2 and 3 (`--lab 2`, `--lab 3`, and also `--pipeline` and
-`--pipeline-forward`): without a
-branch target buffer nothing is known at fetch, so IF always continues at
-pc + 4 and EX redirects every taken branch and every jump. The other
-predictors (`not-taken`, `btfn`, `1bit`, `2bit`, `static-t`, `gshare`)
-assume a target buffer that always hits, so `jal` is free; `not-taken`
-guesses the same direction as `static-nt` but keeps the free `jal`.
-
-`resolve_control()` in EX compares the real next pc with `predicted_next`.
-If they differ, it sets `p->redirect` and the branch or jump counts as one
-redirect. What it costs depends on when IF hears about it:
-
-* **2 cycles (the default: labs 2 to 5, lab sheet 4).** The new pc reaches IF at the
-  clock edge, so ID's instruction and the one IF fetches in this cycle are
-  both on the wrong path and squashed; the target is fetched in the next
-  cycle. In the trace (`hazards.s --batch --trace`, the first `bne` is in EX
-  in cycle 11) cycle 12 has two bubbles, and IF is at the target 0x1c:
-
-  ```
-  [cycle    11] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM 0x0000001c | WB 0x00000018
-  [cycle    12] IF 0x0000001c | ID ---------- | EX ---------- | MEM 0x00000020 | WB 0x0000001c
-  ```
-
-  (The debugger's `step` after cycle 11 marks IF and ID `squashed`.)
-
-* **1 cycle (`--pipeline`, `--pipeline-forward`, or `--mispredict-penalty
-  1`).** IF fetches from the right address in the same cycle (as lab sheet
-  2's IF "fetches from redirect_pc if a flush is in progress this cycle"),
-  so only the instruction in ID is lost: in cycle 12 the target 0x1c is
-  already in ID, with one bubble behind it:
-
-  ```
-  $ ./rvsim docs/examples/hazards.s --batch --mispredict-penalty 1 --trace
-  [cycle    11] IF 0x00000028 | ID 0x00000024 | EX 0x00000020 | MEM 0x0000001c | WB 0x00000018
-  [cycle    12] IF 0x00000020 | ID 0x0000001c | EX ---------- | MEM 0x00000020 | WB 0x0000001c
-  ```
-
-`stage_if()` does both (`p->late_redirect` picks). A redirect from WB (after a
-serializing instruction; no handler causes one now) is always taken at once.
-
-## Serializing instructions: `ecall` and `ebreak`
-
-`ecall` and `ebreak` do their work with the old "whole machine" function at
-commit (WB), as the lab sheet's WB calls the registry's handler for `ecall`.
-But `ecall` reads `a7` (the service) and `a0` (its argument) as source
-operands, as the reference implementation does (`slot_sources()` in
-`pipeline_state.c`): in ID, through the hazard unit (they can stall it) and
-forwarding in EX (counted in `forwards`), and the handler uses the values
-read (`exec_commit_ecall()` in `core/exec.c`). With hazard unit `none` they
-can be stale, exactly as in the reference's lab 2. Anything else a handler
-reads (`a1`, `a2`, `fa0`, memory) comes straight from the machine at WB.
-`--pipeline` and `--pipeline-forward` keep the lab sheets' `ecall`, which
-reads `a7` and `a0` at WB too. Rules in `hazard_check_common()` make the
-work at WB safe (the `none` unit keeps only the first,
-`hazard_check_units()`):
-
-1. Such an instruction leaves ID only when no older instruction is still in
-   a functional unit. Older ones in EX/MEM or MEM/WB commit before it
-   reaches WB, so the handler sees exactly the state the single-cycle model
-   would. (With 1-cycle units nothing is ever still in a unit, so this only
-   costs cycles with `--latency`.)
-2. They do not hold younger instructions back (the lab sheet's `ecall` does
-   not either). Only one that reads `a0` or `fa0`, which an `ecall` may
-   write (read int, sbrk, read float, ...), waits until the `ecall` has
-   committed. Memory needs no care: WB runs before MEM within a cycle, so a
-   younger load or store sees what the handler did.
-
-The waiting shows up as `serialize` (or `raw`) stall cycles. When the exit
-`ecall` commits, `pipeline_cycle()` stops right after WB; the instructions
-behind it never commit, and what they cost is not counted.
-
-The CSR instructions (`csrrw` ... `csrrci`, so `fsflags`, `frflags`, `fsrm`,
-`frcsr`, `csrr`, ...) are not serializing any more (lab sheet 5). Their
-registry entry has a `csr` function (`CsrFn`) instead of `compute`: it runs
-in EX, in program order, with the forwarded `rs1`, reads and writes the CSR
-there and leaves the old value in `x.result`, which is written to `rd` in WB
-and forwarded like any result. Nothing waits for them to commit. That works
-because `fcsr` is only ever read and written in EX: FP flags are ORed in
-there too, and the dynamic rounding mode, read in ID, is read after any
-older `fsrm` has run EX (EX runs before ID within a cycle). A CSR read of
-`instret` in EX adds the older instructions still in flight, so it gives the
-single-cycle value.
-
-## Counting cycles: stalls and flushes
-
-Every pipeline batch run (and the debugger's `stats`) prints the reference
-implementation's statistics block (`pipeline_format_stats()` writes it into
-the engine's buffer, the reference ui/'s `run_batch()` prints it), after the
-status line, which has the cycles. The course's evaluator grades the
-counters in it. By default it is the full block; `--lab 2` and `--lab 3`
-print those labs' (`StatsStyle` in `pipeline_state.h`):
-
-| Lab | Block |
-|-----|-------|
-| 2 | `pipeline = 5-stage, no hazard handling`, retired, CPI, redirects, squashed |
-| 3 | `pipeline = 5-stage, hazard unit 'X'`, retired, CPI, stalls, forwards, redirects, squashed |
-| 4, 5 (default) | `pipeline = 5-stage, hazard unit 'X', predictor 'Y'`, retired, CPI, stalls, forwards, branches, mispredicts, accuracy (100.0% with no branches), jal, jalr, redirects, squashed |
-
-`--stats` adds the details after the dump (`pipeline_print_details()`,
-called from `console_batch_extras()` in `app/console.c`: a cycles line with
-the identity below, stall kinds, forwarding paths, EX units, the predictor
-in labs 2 and 3), then lab sheet 3's summary line; `--pipeline` and
-`--pipeline-forward` always print them (in the full block's form). For
-`tests/t1_counted_loop.s --batch --stats` (lab sheet 4's program):
-
-```
-status = ECALL_EXIT   cycles = 45
-pipeline        = 5-stage, hazard unit 'forward', predictor '2bit'
-retired         = 37
-CPI             = 1.216
-stalls          = 0
-forwards        = 23
-branches        = 10
-mispredicts     = 2
-accuracy        = 80.0%
-jal             = 0
-jalr            = 0
-redirects       = 2
-squashed        = 4
-cycles          = 45 = retired + 4 + 2 x redirects + stalls
-stall kinds     = raw 0, load-use 0, waw 0, structural 0, serialize 0, precise 0
-forwarded from  = EX/MEM 13, MEM/WB 10
-EX units        = int 1, fpadd 1, mul 1, div 1 (not pipelined)
-pipeline: mode=forward cycles=45 retired=37 stalls=0 flushes=4 CPI=1.216 fwd_ex=13 fwd_mem=10 load_use=0
+    uint32_t next_pc = run_handler(d, operand, cpu, mem, x, o);
+    if (has_fault(&x->fault)) return;
 ```
 
-and for `tests/sample1_sum_loop.s --pipeline` the summary line is lab sheet
-2's reference figures:
+(the rest, branch and jump bookkeeping, is in note 04). In order:
 
-```
-pipeline: mode=stall cycles=108 retired=53 stalls=40 flushes=11 CPI=2.038 fwd_ex=0 fwd_mem=0 load_use=0
-```
+1. A bubble in ID/EX gives a bubble in EX/MEM.
+2. An instruction that already carries a fault (from IF or ID) does not
+   execute. It sets `stop`: whatever IF fetched behind it is not part of
+   the program (a bad fetch or an illegal word means control went
+   somewhere it should not).
+3. The three operands go through `forward_mux()`:
 
-(`mode` is the hazard unit, `none`, `stall` or `forward`; `flushes` the
-cycles lost to redirects, penalty x redirects; `fwd_ex`/`fwd_mem` count
-operands taken from EX/MEM and MEM/WB, the `ecall`'s `a7` and `a0`
-included, `load_use` the load-use stalls. `squashed` counts only the
-instructions redirects throw away, not those a fault drops. With
-`static-nt` (`--lab 2`, `--lab 3`, `--pipeline*`) there is no BTB, so `jal` is
-fixed in EX too and `redirects` counts mispredicts + jal + jalr.)
-Every cycle either retires an instruction, is lost to a stall (ID held an
-instruction and sent a bubble into EX), is lost to a redirect (wrong-path
-instructions were squashed: 2 cycles each by default, 1 with
-`--pipeline`), or is one of the 4 cycles before the first instruction
-reaches WB, so a program that ends with its exit `ecall` satisfies
+   ```c
+   static inline uint32_t forward_mux(uint32_t from_regfile, ForwardSel sel, const PipelineState *cur,
+                               PipelineStats *stats) {
+       switch (sel) {
+           case FWD_EX_MEM:
+               stats->forwards++;
+               return cur->ex_mem.alu_result;
+           case FWD_MEM_WB:
+               stats->forwards++;
+               return cur->mem_wb.wb_val;
+           case FWD_NONE:
+               break;
+       }
+       return from_regfile;
+   }
+   ```
 
-    cycles = retired + stalls + flushes + 4        (108 = 53 + 40 + 11 + 4, 45 = 37 + 0 + 2 x 2 + 4)
+   This is the multiplexer in front of each ALU input: the value read in
+   ID, or a newer one from a latch, as the hazard unit chose.
+4. A load or store only computes its address, `rs1 + imm`, and keeps
+   the store data (`operand[1]`, i.e. rs2) in `store_val`.
+5. Everything else runs its handler through `run_handler()` (section 5),
+   which returns the address of the next instruction. A conditional
+   branch then updates the predictor and the branch counters, a jump the
+   `jal`/`jalr` counters, and if `next_pc` differs from the `pred_next`
+   IF used, EX asks for a redirect (note 04).
 
-To make that exact, an instruction carries its own cost down the pipeline
-(`PipeSlot.stalls`, `PipeSlot.mispredicted`, `PipeSlot.squashed`) and the counters only grow when it
-commits: an instruction fetched after the exit `ecall` may stall or
-mispredict, but those cycles happen after the end. `tests/run_tests.py`
-checks the identity for every program in every pipeline configuration.
+### ID: `stage_id()`
 
-## Precise faults
+```c
+static void stage_id(PipelineState *p, const CPUState *cpu, int squash, int wrong_path, int stall) {
+    const IF_ID_Latch *f = &p->if_id;
+    ID_EX_Latch *d = &p->id_ex;
 
-A slot that faulted (fetch out of range, unknown word, bad rounding mode, bad
-data address) carries the fault down to WB. In `stage_wb`:
+    memset(d, 0, sizeof(*d));
+    if (squash) {
+        if (wrong_path && f->valid) p->stats.squashed++;
+        return;
+    }
+    if (stall || !f->valid) return;
 
-1. Younger instructions that already ran EX may have changed `fcsr` there
-   (flags, a CSR write). `rollback_fcsr()` puts back the `fcsr` the oldest
-   of them found (`fcsr_before`), which undoes all of them and keeps
-   everything older did (`tests/programs/errors/fcsr_rollback*.s`).
-2. Every younger instruction (`seq` greater) still in a latch or unit is
-   squashed (`squash_younger`; not counted in `squashed`, which is only for
-   redirects, as in the reference) and fetching stops.
-3. Older instructions still in a long-latency unit finish and commit
-   normally ("draining").
-4. When the pipeline is empty, the fault is applied: status, message, and
-   `pc` = the faulting instruction.
+    d->valid = 1;
+    d->pc = f->pc;
+    d->raw = f->raw;
+    d->fault = f->fault;
+    d->pred_next = f->pred_next;
+    if (has_fault(&f->fault)) return; /* never fetched: nothing to decode */
 
-`docs/examples/precise_fault.s` faults on a load while an older `fsqrt` is in
-the divider, so it needs `--latency hp`. Then the fault reaches WB in cycle
-13, the `fsqrt` commits in cycle 34, and the machine stops with `MEM_FAULT`
-at `pc = 0x14`, `ft1 = 3.0` (`--fregs` shows it) and the next `addi` not
-executed. That is the
-single-cycle model's final state. (With the default 1-cycle units the
-`fsqrt` has committed before the load reaches WB, and the run stops in
-cycle 10 in the same state.)
+    if (decode_instruction(f->raw, &d->instr, &d->handler) != DECODE_OK) {
+        fault_set(&d->fault, CPU_ILLEGAL_INSTRUCTION, f->pc,
+                  "unknown instruction 0x%08x at pc=0x%08x (no handler registered)", f->raw, f->pc);
+        return;
+    }
+    control_from_instr(d->handler, &d->instr, &d->ctrl);
 
-A fault on the wrong path is squashed with everything else, so it never
-happens. This matters constantly: after the final `ecall`, IF keeps fetching
-past the end of the program (zero words, illegal), and those slots flow down
-behind the `ecall` until the machine stops (the lab sheet warns about exactly
-this: raise the fault in ID and the program dies before its `ecall` reaches
-WB).
-
-## Watchdog
-
-If no instruction commits for 100,000 cycles (`WATCHDOG_CYCLES`), the
-pipeline must be stuck, which would be a simulator bug, so it stops with
-status `HALTED` (the message "internal error: pipeline made no progress" is
-in `fault_msg`, which the reference ui/ does not print for `HALTED`). No
-test has ever triggered it.
-
-## Stopping at an instruction: the limit and breakpoints
-
-At an arbitrary clock edge the state is not one the single-cycle model is
-ever in: some instructions are half done, and with multi-cycle units
-(`--latency`) a younger `addi` may have committed while an older `div` is
-still in its unit. Breakpoints need such
-a state anyway: ID holds the next instruction instead of issuing it
-(`hold_reason()` in `pipeline_stages.c`), the instructions already issued
-finish, and when nothing is in flight (`pipeline_stopped()`), `cpu->pc` is
-set to the held instruction. Everything before it has committed, nothing
-from it on has started.
-
-* **`--max-cycles N`** does not do this: it counts clock cycles, as the
-  handout says, in both models. The reference ui/'s `run_batch()` steps
-  while the status is `RUNNING` and `cycle_count < N`, then the run stops
-  with status `RUNNING` wherever the pipeline is (half-done instructions
-  included):
-
-  ```
-  $ ./rvsim tests/cli/endless_loop.s --batch --max-cycles 242
-  pc = 0x00000038
-  status = RUNNING   cycles = 242
-    -> stopped: reached max cycle limit (242)
-  pipeline        = 5-stage, hazard unit 'forward', predictor '2bit'
-  retired         = 220
-  CPI             = 1.100
-  ```
-
-  `--single-cycle` also stops after 242 cycles, but at `pc = 0x00000034`
-  with 242 instructions done, so a cycle limit stops the models in
-  different states (`tests/check_cli.py` checks both stop at 242).
-* **Breakpoints** (`break`, then `run` in the debugger):
-  `pipeline_set_breakpoints()` installs them for the run, and an instruction
-  whose pc is one of them is held in ID. `tests/repl/divide_overtaken.s`
-  with `--latency hp` and `break 0x14`: the `addi`s at 0x0c and 0x10
-  finished long before the `div` at 0x08, but the stop waits for the `div`:
-
-  ```
-  hit breakpoint at 0x00000014
-  status = RUNNING   cycles = 31
-  x7 /t2  =0x0000000e ...
-  pc = 0x00000014
-    ID   0x00000014  addi t5, zero, 3                 hold: breakpoint
-    WB   0x00000008  div t2, t0, t1
-  ```
-
-  The single-cycle model stops there after 5 cycles with the same registers.
-  The next `run` lets the held instruction go first (`release`), so a run
-  gets past the breakpoint it stopped at. `step` counts clock cycles and
-  ignores breakpoints. `tests/check_repl.py` checks every stop against the
-  single-cycle model in every configuration.
-
-## Seeing it
-
-| How | Shows |
-|-----|-------|
-| `--diagram` (batch) | the instruction x cycle chart of the first 32 instructions (`pipeline_diagram.c`) |
-| `--trace` (batch) | one line per cycle, the reference ui/'s: the pc each stage holds in the coming cycle, `----------` for a bubble (no notes) |
-| `pipe` (debugger) | what each stage held in the last cycle, with full disassembly and what it noted: stall (and its kind), squashed, redirect, fault, the instructions in units (`hold: breakpoint` in ID while stopping) |
-| `step` (debugger, pipeline) | one cycle, then the same stage view |
-| statistics block | the reference's block (by default CPI, stalls, forwards, branches, mispredicts, accuracy, jal, jalr, redirects, squashed; `--lab 2`/`--lab 3` their labs'); with `--stats` (always with `--pipeline*`) also, after the dump, stall kinds, forwarding paths, EX units and lab sheet 3's summary line |
-
-## Demo
-
-```bash
-./rvsim docs/examples/no_hazards.s --pipeline --diagram       # lab sheet 2's ideal pipeline: 7 + 4 cycles
-./rvsim tests/sample1_sum_loop.s --pipeline                   # lab sheet 2's 108 / 40 / 11
-./rvsim tests/t1_counted_loop.s --batch --stats               # lab sheet 4's block: 45 cycles
-./rvsim docs/examples/pipeline_basics.s --batch --diagram     # the chart above
-./rvsim docs/examples/pipeline_basics.s --batch --trace       # the same, cycle by cycle
-./rvsim docs/examples/hazards.s --batch --diagram             # loop, squashes, 1-cycle FP units
-./rvsim docs/examples/hazards.s --batch --latency hp --diagram   # the H&P FP units
-./rvsim docs/examples/hazards.s --batch --mispredict-penalty 1 --trace   # 1-cycle redirects
-./rvsim docs/examples/precise_fault.s --batch --latency hp --trace | sed -n '/cycle  *10\]/,/cycle  *34\]/p'
-./rvsim docs/examples/precise_fault.s --batch --single-cycle  # same state, 6 cycles
-./rvsim tests/sample1_sum_loop.s            # debugger, the default pipeline; then: step, step, step, pipe, run, stats
+    /* WB has already run this cycle, so these are the values of every
+     * instruction that has retired so far. */
+    if (d->ctrl.src1 != REG_NONE) d->src1_val = unified_read(cpu, d->ctrl.src1);
+    if (d->ctrl.src2 != REG_NONE) d->src2_val = unified_read(cpu, d->ctrl.src2);
+    if (d->ctrl.src3 != REG_NONE) d->src3_val = unified_read(cpu, d->ctrl.src3);
+}
 ```
 
-## Likely viva questions
+* **Squash** (a redirect or a stop): ID/EX becomes a bubble. Only a
+  redirect counts the instruction in `squashed`: it was on a wrong path.
+  The instructions dropped behind an exit or a fault are not counted.
+* **Stall**: ID/EX becomes a bubble and IF/ID is left as it is, so the
+  same instruction is decoded again next cycle and reads the registers
+  again, by then with newer values. That re-read is what makes a stall
+  work.
+* **Decode**: an unknown word becomes an `ILLEGAL_INSTRUCTION` fault
+  carried in the latch (the same message as the single-cycle machine);
+  otherwise the control signals are derived and the sources read.
 
-* **Why simulate the stages in reverse order?** So each stage consumes its
-  input latch before the earlier stage overwrites it, and so WB's register
-  write is visible to ID in the same cycle (first-half write, second-half
-  read). With separate `cur`/`next` latches, the order matters only for the
-  register file and for the redirect signal.
-* **What is in a pipeline register?** Everything later stages need: the
-  instruction and decoded fields, operand values, the ALU result or address,
-  the store value, the prediction, a pending fault. See `PipeSlot`.
-* **How long does the pipeline take to fill, and what is the best CPI?** 4
-  cycles before the first commit; then 1 instruction per cycle, CPI 1.
-* **Why can instructions finish out of order, and why is it still
-  correct?** Only with `--latency`: the units then have different
-  latencies (by default all take 1 cycle and finish in order). RAW and WAW
-  checks in ID preserve the data flow, and nothing may finish before an
-  older load or store that can still fault.
-* **How does the debugger stop at a breakpoint if instructions finish out
-  of order?** The instruction at the breakpoint is not issued until
-  everything older has committed, the way a serializing instruction waits.
-  (`--max-cycles` does not hold anything: it counts clock cycles, so it
-  stops the pipeline mid-flight.)
-* **What makes a fault precise here?** Faults are only raised in WB.
-  Everything younger is discarded, everything older is allowed to finish,
-  and the pc is set to the faulting instruction.
-* **Why does `ecall` have to wait?** `a7` and `a0` it reads in ID like any
-  operand (hazard unit and forwarding), but the handler runs at WB, reads
-  any other register it needs (`a1`, `a2`, `fa0`) directly and may write
-  `a0` or `fa0`. So it starts only when nothing older is still in a
-  functional unit (everything older then commits first), and a younger
-  instruction that reads `a0` or `fa0` waits until it has committed:
-  forwarding cannot help, the value only exists at WB.
-* **Why are CSR instructions not serializing, then?** They only touch the
-  register file through `rs1` and `rd`, like an `add`, so forwarding
-  handles those. The CSR itself (`fcsr`) is read and written only in EX,
-  in program order, so each one sees exactly what every older instruction
-  did to it. A fault in an older instruction restores `fcsr`
-  (`rollback_fcsr()`).
-* **What does a misprediction cost?** By default 2 cycles: the branch
-  resolves in EX, IF only learns the target at the clock edge, so the
-  instructions in ID and IF are both wrong and squashed, and the target is
-  fetched next cycle. With `--pipeline`, `--pipeline-forward` or
-  `--mispredict-penalty 1`, 1 cycle: IF fetches the right one in that same
-  cycle and only ID's instruction is lost.
-* **Why does `cycles = retired + stalls + flushes + 4` hold?** Each cycle
-  is either a commit, a bubble from a stall or a redirect (`flushes` =
-  penalty x redirects), or part of the
-  initial fill; costs are counted when an instruction commits, so nothing
-  after the exit is counted.
+### IF: `stage_if()`
 
-## Likely code changes
+```c
+static void stage_if(PipelineState *p, const Memory *mem, const ExOutcome *o, int stall) {
+    IF_ID_Latch *f = &p->if_id;
 
-| Change | Where |
-|--------|-------|
-| a different latency or an unpipelined unit | `functional_units_default()` in `pipeline/functional_units.c`, or `--latency` (1-32) |
-| a new unit (say, separate FP multiply and integer multiply) | add to `FuncUnit` in `core/isa_registry.h`, give it a row in `functional_units_default()`, set `.unit` in the registry entries |
-| resolve branches in ID (1-cycle penalty) | move `resolve_control()` into `stage_id` after the operand read, and make the hazard check stall a branch until its operands can be read or forwarded into ID |
-| stop fetching past `ecall` | in `stage_if`, set `fetch_blocked` after fetching a serializing instruction |
-| a bigger `--diagram` | `DIAGRAM_ROWS` and `DIAGRAM_CYCLES` in `pipeline/pipeline_state.h` |
-| change the watchdog | `WATCHDOG_CYCLES` in `pipeline/pipeline_stages.c` |
+    if (o->stop) {
+        f->valid = 0;
+        p->fetch_stopped = 1;
+        return;
+    }
+    if (o->redirect) {
+        /* The instruction at fetch_pc, in IF this cycle, is on the wrong
+         * path too: it is squashed without being fetched, and fetch
+         * restarts at the right address in the next cycle. */
+        p->stats.squashed++;
+        f->valid = 0;
+        p->fetch_pc = o->target;
+        return;
+    }
+    if (stall) return; /* IF/ID keeps the instruction that ID could not take */
+    if (p->fetch_stopped) {
+        f->valid = 0;
+        return;
+    }
+
+    uint32_t pc = p->fetch_pc;
+    memset(f, 0, sizeof(*f));
+    f->valid = 1;
+    f->pc = pc;
+    if (memory_read_word(mem, pc, &f->raw) != MEM_OK) {
+        f->raw = 0;
+        fault_set(&f->fault, CPU_MEM_FAULT, pc, "instruction fetch out of bounds at pc=0x%08x", pc);
+    }
+    f->pred_next = predict_next(p, pc, f->raw);
+    p->fetch_pc = f->pred_next;
+}
+```
+
+The order of the tests is the priority: a stop beats a redirect, which
+beats a stall. A fetch outside memory does not stop anything here: the
+fault is carried, because IF may well be on a wrong path. The fetched
+word's prediction is stored with it (`pred_next`) and becomes the next
+`fetch_pc`.
+
+## 5. Reusing the single-cycle handlers: `run_handler()`
+
+```c
+static uint32_t run_handler(const ID_EX_Latch *d, const uint32_t operand[3], CPUState *cpu,
+                            Memory *mem, EX_MEM_Latch *x, ExOutcome *o) {
+    const Control *c = &d->ctrl;
+    CPUState scratch;
+    cpu_reset(&scratch, d->pc);
+    scratch.next_pc = d->pc + 4;
+    scratch.fcsr = cpu->fcsr;
+    if (c->src1 != REG_NONE) unified_write(&scratch, c->src1, operand[0]);
+    if (c->src2 != REG_NONE) unified_write(&scratch, c->src2, operand[1]);
+    if (c->src3 != REG_NONE) unified_write(&scratch, c->src3, operand[2]);
+
+    DecodedInstr instr = d->instr;
+    d->handler->execute(&scratch, mem, &instr);
+
+    if (scratch.status == CPU_ECALL_EXIT) {
+        /* The exit is taken when it retires. Nothing behind it may run. */
+        x->exit_requested = 1;
+        o->stop = 1;
+    } else if (scratch.status != CPU_RUNNING) {
+        fault_set(&x->fault, scratch.status, scratch.fault_addr, "%s", scratch.fault_msg);
+        o->stop = 1;
+        return scratch.next_pc;
+    }
+
+    /* fcsr is read and written here, in EX, in program order: every older
+     * instruction has already been through EX, and no younger one gets
+     * there if this one stops the machine. */
+    cpu->fcsr = scratch.fcsr;
+    if (c->dst != REG_NONE) x->alu_result = unified_read(&scratch, c->dst);
+    return scratch.next_pc;
+}
+```
+
+A handler is written for the single-cycle machine: it reads its sources
+from a `CPUState`, writes its result into it and sets `next_pc`. In EX,
+the real register file is the wrong place to read from (a producer
+ahead may not have written back; the right value may be a forwarded one)
+and the wrong place to write to (only WB may write, in order). So the
+handler gets a scratch `CPUState`:
+
+* **In**: all zeros, except the instruction's declared sources, which
+  hold the operands EX chose (register file or forwarded), `pc` (for
+  `auipc`, `jal`, branches), `next_pc = pc + 4`, and the real `fcsr` (for
+  the dynamic rounding mode and the flags).
+* **Run** the handler unchanged.
+* **Out**: the destination register of the scratch state is the result
+  (into `alu_result`, written to the real file in WB), `next_pc` is the
+  resolved next address (the branch outcome), the scratch `fcsr` holds
+  the new rounding mode and flags, and the status says exit or fault.
+
+Because the scratch state holds only the declared sources, a handler
+cannot read a register the instruction did not declare. That makes the
+declarations in `control_from_instr()` load-bearing: `ecall` must
+declare `a7` and `a0`, `fmadd.s` its third source, or the handler would
+read zeros (note 03).
+
+**`fcsr` is read and written in EX, in program order.** Every older
+instruction has already passed EX, so the `fcsr` an instruction sees is
+exactly the one the single-cycle machine would show it. A younger
+instruction cannot reach EX before an older one, and none reaches EX once
+an older one has stopped the machine; on a fault, the scratch `fcsr` is
+not copied back. No hazard logic is needed for `fcsr`.
+
+**Why loads and stores bypass their handlers.** A load handler does the
+address, the memory access and the register write in one call. Called in
+EX, it would read memory a stage early and have the loaded value ready at
+the end of EX, so the next instruction could take it from EX/MEM and the
+load-use stall would never happen: the cycle counts would no longer be
+those of a 5-stage pipeline, where the data arrives only at the end of
+MEM. A bad address would also be found in EX instead of MEM. So for loads
+and stores EX computes only the address, and `stage_mem()` does the
+access itself, driven by `ctrl.mem_op`, `mem_size` and `mem_unsigned`.
+That also covers `flw`/`fsw`, whose data is an f register: `ctrl` names
+it with a unified number.
+
+## 6. WB writes before ID reads
+
+`stage_wb()` runs first in the cycle and `stage_id()` reads the register
+file later in the same cycle. So a value written back in cycle t is seen
+by an instruction decoded in cycle t: the usual "write in the first half
+of the cycle, read in the second half" register file. Two consequences:
+
+* A consumer three instructions after its producer needs no help at all:
+  when the consumer is in ID, the producer is in WB.
+  `tests/programs/timing/distance_3.s` runs in 12 cycles with 0 stalls
+  under all three hazard units.
+* The stall unit waits only while a producer is in EX or MEM; a producer
+  in WB is already in the register file. Without this ordering every
+  stall would be one cycle longer (note 03).
+
+## 7. Faults: carried, raised in WB
+
+A `PipeFault` (status, address, message) rides in each latch. Where each
+kind is found:
+
+| Fault | Found in | By |
+|---|---|---|
+| fetch outside memory | IF | `stage_if()` (`MEM_FAULT`) |
+| word with no handler | ID | `stage_id()` (`ILLEGAL_INSTRUCTION`) |
+| unknown CSR, reserved rounding mode | EX | the handler, via `run_handler()` (`ILLEGAL_INSTRUCTION`) |
+| load or store outside memory | MEM | `stage_mem()` (`MEM_FAULT`) |
+
+Once an instruction carries a fault it does nothing more (EX does not
+run it, MEM does not access memory), and it is raised only when it
+reaches WB, with `cpu->pc` set to its address. What this guarantees:
+
+* **Wrong-path instructions never fault.** Squashing happens only in IF
+  and ID, so a faulting word that was fetched on a wrong path, or past
+  the end of the program, disappears with its fault. This matters
+  because IF keeps fetching past the final `ecall` into data or zeros.
+* **Precise state.** When the fault is raised, every older instruction
+  has retired (they were ahead of it), and no younger one has changed
+  anything: registers are written only in WB, which younger instructions
+  never reach; memory is written only in MEM; `fcsr` and the print
+  system call act in EX, and no younger instruction gets to EX. The last
+  point needs care for a MEM fault, because the next instruction is in EX
+  in that very cycle: `pipeline_step()` evaluates MEM first, and when MEM
+  faults it does not call `stage_ex()` at all, invalidates EX/MEM and
+  sets `stop`.
+* **The same final state as the single-cycle machine**: the same status,
+  message, `pc`, registers and `fcsr`.
+
+For example, `tests/programs/faults/precise_load_fault.s` has a `lw`
+outside memory followed by a `mul`, an `fcvt.s.w`, an `fdiv.s` by zero
+and an `addi`. Both machines end with `MEM_FAULT` at `pc = 0x00000010`,
+`lw out of bounds at address 0x7ffffff0`, nothing after the load written
+and no DZ flag.
+
+## 8. The exit, and `fetch_stopped`
+
+The exit `ecall` sets `CPU_ECALL_EXIT` in the scratch state.
+`run_handler()` turns that into `exit_requested` in EX/MEM and `stop`:
+
+* in the same cycle, ID is squashed (not counted) and IF stops:
+  `fetch_stopped = 1`;
+* the `ecall` goes through MEM (nothing to do) to WB, where it is counted
+  as retired, `cpu->status` becomes `CPU_ECALL_EXIT` and `cpu->pc` its
+  own address; `pipeline_step()` returns and `run_batch()` stops.
+
+So the run ends exactly in the cycle the `ecall` retires: everything
+ahead of it has finished, and nothing behind it has run.
+
+`fetch_stopped` stays set for the rest of the run, so IF fetches nothing
+more and `pipeline_stage_views()` shows IF as a bubble. The front of the
+pipeline only drains. A fault stops fetching the same way (`o.stop`).
+
+The print system call (`a7 = 1`) is not a stop: it prints in EX and the
+pipeline goes on. That is safe because by the time an instruction is in
+EX, every older instruction is known to complete without a fault (an
+older fault would have stopped it from reaching EX). In
+`tests/programs/timing/ecall_operands.s` the first `ecall` is in EX in
+cycle 5, so its `42` appears in the trace just before the line of
+cycle 6, although that `ecall` retires only in cycle 7.
+
+## 9. What `cpu->pc` shows
+
+| When | `cpu->pc` |
+|---|---|
+| during the run (after each cycle) | `fetch_pc`, the address IF fetches next |
+| after the exit | the exit `ecall` (`stage_wb()`) |
+| after a fault | the faulting instruction (`stage_wb()`); for a fetch fault, the address that could not be fetched |
+| when `--max-cycles` stops the run | `fetch_pc` at that moment |
+
+The first three match the single-cycle machine. The last one does not,
+since the single-cycle machine shows the next instruction to execute.
+With `tests/programs/timing/loop_predictors.s` and `--max-cycles 10`,
+the pipeline prints `pc = 0x00000010` (IF fetched 0xc in cycle 10) and
+the single-cycle machine `pc = 0x00000018`; both say `status = RUNNING`.
+
+## 10. The statistics
+
+`pipeline_format_stats()` prints, after `status` and `cycles`:
+
+| Counter | Meaning | Incremented in | Graded |
+|---|---|---|---|
+| `cycles` | clock cycles | `pipeline_step()`, first thing (`cpu->cycle_count`) | yes |
+| `retired` | instructions that completed WB | `stage_wb()`, after the write; never for a faulting instruction | yes |
+| `CPI` | `cycles / retired` (0 if nothing retired) | computed when printed | no |
+| `stalls` | cycles in which the hazard unit held ID | `pipeline_step()`, only when there is no redirect or stop and ID holds a valid instruction | yes |
+| `forwards` | operands taken from EX/MEM or MEM/WB | `forward_mux()`, once per forwarded operand | no |
+| `branches` | conditional branches resolved | `stage_ex()` | yes |
+| `mispredicts` | branches whose resolved next pc differed from `pred_next` | `stage_ex()` | yes |
+| `accuracy` | `100 x (branches - mispredicts) / branches`, 100.0% with no branches | computed when printed | no |
+| `jal`, `jalr` | jumps resolved | `stage_ex()`, by opcode | yes |
+| `redirects` | EX found `next_pc != pred_next` (mispredicted branches and `jalr`) | `stage_ex()` | yes |
+| `squashed` | wrong-path instructions discarded | `stage_id()` (the one in ID) and `stage_if()` (the one in IF) | yes |
+
+"Graded" is what the course's evaluator compares. Everything counted in
+`stage_ex()` counts only instructions that reach EX, and an instruction
+reaches EX only on the correct path, so wrong-path branches and jumps are
+never counted.
+
+## 11. Two identities
+
+For every pipeline run that reaches its exit:
+
+```
+cycles   = retired + 4 + stalls + 2 x redirects
+squashed = 2 x redirects
+```
+
+Check on the evaluator's sample: 69 + 4 + 6 + 2 x 3 = 85 cycles, and
+squashed = 6 = 2 x 3.
+
+**Why the cycle count adds up.** Look at what WB does in each cycle: it
+retires an instruction or it holds a bubble. The run ends in the cycle the
+exit `ecall` retires, so `cycles = retired + (cycles with a bubble in
+WB)`. Before the `ecall` retires, bubbles reach WB from exactly three
+sources:
+
+1. **Filling the pipeline.** The first instruction is fetched in cycle 1
+   and reaches WB in cycle 5: WB is empty in cycles 1 to 4.
+2. **Stalls.** A stall cycle sends one bubble into EX, which reaches WB
+   two cycles later: one bubble per counted stall.
+3. **Redirects.** A redirect squashes the instructions in ID and IF; they
+   become two bubbles: two per redirect.
+
+Nothing else empties a slot on the correct path: IF fetches in every
+cycle unless it is stalled, redirected or stopped, and the only stop in
+such a run is the `ecall` itself, whose bubbles come after it. This is
+also why `pipeline_step()` does not count a stall in a cycle with a
+redirect or a stop: the redirect has already emptied ID, so there is no
+instruction to hold and no extra bubble; counting it would break the sum.
+(`tests/programs/timing/stall_in_redirect_cycle.s` is that case.)
+
+**Why `squashed` is exactly twice `redirects`.** In a redirect cycle,
+`stage_if()` counts the instruction at `fetch_pc` every time, and
+`stage_id()` counts the one in IF/ID when it is valid. It always is: the
+branch or jump left ID in the previous cycle, so IF fetched the word
+behind it then (a branch cannot leave ID during a stall, and an earlier
+redirect or stop would have squashed the branch itself).
+
+**Runs that end otherwise.** A run that ends in a fault takes one more
+cycle than the formula, `cycles = retired + 5 + stalls + 2 x redirects`,
+because the faulting instruction spends its WB cycle without being
+counted as retired; every run of the programs in
+`tests/programs/faults/` that ends in a fault fits it (for example
+`illegal_word.s`: 2 retired, 7 cycles; `fetch_out_of_range.s`: 5 retired,
+1 redirect, 12 cycles), and `simlib.counter_problems()` checks it on
+every run of the tests that ends in a fault. A run stopped by
+`--max-cycles` fits neither, since instructions are still in flight.
+
+## 12. Reading the pipeline diagrams
+
+Notes 03 and 04 draw the cycle-by-cycle diagrams of the programs in
+`tests/programs/timing/`. They are the `--trace` output turned sideways:
+one row per instruction, one column per cycle, and
+
+```
+F = IF   D = ID   X = EX   M = MEM   W = WB
+a letter repeated   held in that stage (a stall: D D, with F F behind it)
+x in the first column   squashed by a redirect (counted in `squashed`)
+- in the first column   fetched behind the exit and dropped (not counted)
+```
+
+Each row starts with the instruction's address (hex). The straight-line
+program, `tests/programs/timing/straight_line.s`, under any hazard unit:
+
+```
+                                        1 1
+cycle                 1 2 3 4 5 6 7 8 9 0 1
+  000 addi t0, x0, 1  F D X M W
+  004 addi t1, x0, 2    F D X M W
+  008 addi t2, x0, 3      F D X M W
+  00c addi a7, x0, 10       F D X M W
+  010 nop                     F D X M W
+  014 nop                       F D X M W
+  018 ecall                       F D X M W
+- 01c (past the code)               F D
+- 020 (past the code)                 F
+```
+
+7 instructions, 7 + 4 = 11 cycles. In cycle 9 the `ecall` is in EX: it
+stops fetching and squashes the word at 0x1c in ID. In the trace, IF
+still shows 0x20 for that cycle, but `stage_if()` returns at the stop
+test before fetching it, and from cycle 10 on IF is a bubble:
+
+```
+[cycle     9] IF 0x00000020 | ID 0x0000001c | EX 0x00000018 | MEM 0x00000014 | WB 0x00000010
+[cycle    10] IF ---------- | ID ---------- | EX ---------- | MEM 0x00000018 | WB 0x00000014
+[cycle    11] IF ---------- | ID ---------- | EX ---------- | MEM ---------- | WB 0x00000018
+```
+
+Likewise, during a stall the trace keeps showing the held address in IF
+(the `F F` in the diagrams), but `stage_if()` fetches nothing until the
+stall ends.
